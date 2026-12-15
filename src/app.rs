@@ -230,6 +230,8 @@ enum Msg {
     Loaded(PathBuf, Result<Box<Opened>, String>),
     /// A preview render finished on the render thread.
     Rendered(Box<RenderOut>),
+    /// The looks panel's thumbnails, for the photo and presets of this generation.
+    Looks(u64, Vec<ColorImage>),
     Status(String),
     /// A chart profile was fitted off the UI thread: photo generation, profile name, result.
     ChartFit(usize, String, Result<crate::calib::Fit, String>),
@@ -307,6 +309,9 @@ pub(crate) struct Opened {
     auto_base: [f32; 3],
     /// The camera's tone curve for a RAW (empty for other files).
     cam: Vec<[f32; 2]>,
+    /// The preview's render stages, already made with the photo's saved settings when it was read ahead: its
+    /// first picture is then a matter of showing them.
+    warm: Option<Arc<Mutex<develop::Cache>>>,
 }
 
 impl Opened {
@@ -325,12 +330,42 @@ impl Opened {
         develop::apply_cam_curve(&mut shown, &cam);
         let before = to_color_image(&encode(&shown));
         let auto_base = negative::auto_base(&preview);
-        Ok(Opened { full: Arc::new(full), delta: None, preview: Arc::new(preview), draft: Arc::new(draft), before: Arc::new(before), auto_base, cam })
+        Ok(Opened { full: Arc::new(full), delta: None, preview: Arc::new(preview), draft: Arc::new(draft), before: Arc::new(before), auto_base, cam, warm: None })
+    }
+
+    /// The settings `path` opens with: its saved edits, and for a RAW opened the first time its camera's curve.
+    fn first_settings(&self, path: &Path) -> Params {
+        self.with_cam_curve(read_params(path).unwrap_or_default())
+    }
+
+    /// `p` as the photo opens with it: a RAW that has no camera curve yet gets the one measured from it.
+    pub(crate) fn with_cam_curve(&self, mut p: Params) -> Params {
+        if crate::wants_cam_curve(&p) && !self.cam.is_empty() {
+            p.cam_curve = self.cam.clone();
+        }
+        p
+    }
+
+    /// The photo's first picture as the app makes it, for the benchmark.
+    #[cfg(test)]
+    pub(crate) fn first_picture(&self, p: &Params) -> RenderOut {
+        let fresh = Arc::new(Mutex::new(develop::Cache::default()));
+        let cache = self.warm.as_ref().unwrap_or(&fresh);
+        render_preview(&self.preview, self.full.width(), p, None, false, 0, None, false, &mut cache.lock().unwrap())
+    }
+
+    /// Render the preview with `p` and keep the stages, for a photo read ahead. Whatever the settings turn out
+    /// to be when it is opened, the stages they still match are used and the rest is made then.
+    pub(crate) fn warm_up(&mut self, p: &Params) {
+        let mut cache = develop::Cache::default();
+        develop::render_cached(&self.preview, &Params { border: Default::default(), ..p.clone() }, self.preview.width() as f32 / self.full.width() as f32, None, &mut cache);
+        self.warm = Some(Arc::new(Mutex::new(cache)));
     }
 
     /// Memory held, in bytes.
     fn bytes(&self) -> usize {
-        (self.full.as_raw().len() + self.preview.as_raw().len() + self.draft.as_raw().len() + self.before.pixels.len()) * 4
+        let warm = self.warm.as_ref().and_then(|w| Some(w.try_lock().ok()?.bytes())).unwrap_or(0);
+        (self.full.as_raw().len() + self.preview.as_raw().len() + self.draft.as_raw().len() + self.before.pixels.len()) * 4 + warm
     }
 
     /// For the benchmark's output check.
@@ -374,7 +409,9 @@ impl Kept {
         if it.1 != stamp {
             return None; // the file changed since: forget the old picture
         }
-        let o = it.2.clone();
+        let mut it = it;
+        // The stages made ahead go to whoever opens the photo: they become its live ones.
+        let o = Opened { warm: it.2.warm.take(), ..it.2.clone() };
         self.items.insert(0, it);
         Some(o)
     }
@@ -476,6 +513,9 @@ pub struct App {
     kept: Arc<Mutex<Kept>>,
     ahead_of: Option<PathBuf>,
     stepped_back: bool,
+    /// Counts what the looks panel's thumbnails were made for, and whether they are being made.
+    looks_gen: u64,
+    looks_busy: bool,
     /// Why the open frame could not be opened, shown in place of the photo.
     open_error: Option<String>,
     /// Edited / film scan / rating / flag of each photo with a sidecar. Read once per folder, not every frame.
@@ -824,6 +864,12 @@ fn srgb_color_image(img: &Rgb32FImage) -> ColorImage {
     ColorImage::new([img.width() as usize, img.height() as usize], px)
 }
 
+/// Every preset on a small copy of the photo, for the looks panel.
+pub(crate) fn look_thumbs(preview: &Rgb32FImage, presets: &[(String, Params)], params: &Params) -> Vec<ColorImage> {
+    let small = load::fit(preview, 96);
+    presets.par_iter().map(|(_, p)| to_color_image(&develop::render(&small, &params.with_look_of(&Params { border: params.border.clone(), ..p.clone() }), 0.05))).collect()
+}
+
 /// An sRGB-encoded picture as a texture, through the screen's colour profile when one is set.
 fn to_color_image(img: &Rgb32FImage) -> ColorImage {
     if !crate::colour::screen_profile_on() {
@@ -1018,7 +1064,7 @@ impl App {
             presets.extend(user);
         }
         Self {
-            module: Module::Library, shown_module: Module::Library, folder: None, files: vec![], thumbs: Default::default(), thumb_used: Default::default(), thumb_want: Default::default(), thumb_pending: Default::default(), thumb_ready: Default::default(), frame: 0, thumb_gen: Default::default(), load_gen: Default::default(), kept: Default::default(), ahead_of: None, stepped_back: false, open_error: None, meta: Default::default(), lib_rating: 0,
+            module: Module::Library, shown_module: Module::Library, folder: None, files: vec![], thumbs: Default::default(), thumb_used: Default::default(), thumb_want: Default::default(), thumb_pending: Default::default(), thumb_ready: Default::default(), frame: 0, thumb_gen: Default::default(), load_gen: Default::default(), kept: Default::default(), ahead_of: None, stepped_back: false, looks_gen: 0, looks_busy: false, open_error: None, meta: Default::default(), lib_rating: 0,
             subdirs: vec![], tex_scale: 1.0, thumb_size: 190.0, lib_sel: None, lib_query: String::new(),
             lib_filter: [true; 4], lib_status: 0, stack_bursts: false, bursts: vec![], burst_of: Default::default(), burst_open: Default::default(), bursts_key: None, current: None, photo: None, loading: false, params: Params::default(), prev_params: None,
             rendered: None, caches: Default::default(), render_busy: false, photo_gen: 0, tex: None, before_tex: None, last_rgb: None, hover_rgb: None, shown_w: 0.0, bins: [[0.0; 128]; 3], scope: 0, scopes: Default::default(), scope_tex: None, scope_dirty: false, scope_tall: false, darkroom: 0, clip_view: false,
@@ -1312,9 +1358,12 @@ impl App {
             if load_gen.load(std::sync::atomic::Ordering::Relaxed) != mine {
                 return; // another photo was chosen meanwhile: its own load comes first
             }
-            if let Ok(o) = Opened::read(&next)
-                && let Ok(mut k) = k.lock()
-            {
+            let Ok(mut o) = Opened::read(&next) else { return };
+            // Its first picture too, unless another photo was chosen meanwhile (then the cores are that one's).
+            if load_gen.load(std::sync::atomic::Ordering::Relaxed) == mine {
+                o.warm_up(&o.first_settings(&next));
+            }
+            if let Ok(mut k) = k.lock() {
                 k.put(next, at, o, Some(&cur));
             }
         });
@@ -1325,7 +1374,12 @@ impl App {
         self.loading = false;
         match r {
             Ok(o) => {
-                let Opened { full, delta, preview, draft, before, auto_base, cam } = *o;
+                let Opened { full, delta, preview, draft, before, auto_base, cam, warm } = *o;
+                // Stages made while the photo before was on screen take the place of the preview's (a render
+                // of that photo still running keeps the old ones to itself).
+                if let Some(w) = warm {
+                    self.caches[0] = w;
+                }
                 // First open of a RAW: measure the camera's curve once. It's part of the photo, so the
                 // whole history gets it and it isn't an edit. Edits saved before Ferrotype had it were
                 // made on the flat look: those keep it (`main::wants_cam_curve`).
@@ -1347,7 +1401,7 @@ impl App {
                 // The previous photo's picture must not show under this one's name.
                 self.tex = None;
                 self.photo_gen += 1;
-                self.preset_tex.clear();
+                self.drop_looks();
                 self.convert_if_negative();
             }
             Err(e) => {
@@ -1355,6 +1409,12 @@ impl App {
                 self.open_error = Some(e);
             }
         }
+    }
+
+    /// The looks panel's thumbnails are out of date (another photo, another screen, a new preset): make them again.
+    fn drop_looks(&mut self) {
+        self.preset_tex.clear();
+        self.looks_gen += 1;
     }
 
     /// Free the render stages kept for the photo being left (a cache also starts again by itself when it is
@@ -1438,6 +1498,13 @@ impl App {
                         if settled {
                             self.read_ahead();
                         }
+                    }
+                }
+                Msg::Looks(generation, imgs) => {
+                    self.looks_busy = false;
+                    // Thumbnails of a photo that was left meanwhile are dropped; the next frame asks again.
+                    if generation == self.looks_gen {
+                        self.preset_tex = imgs.into_iter().enumerate().map(|(i, img)| ctx.load_texture(format!("preset{i}"), img, TextureOptions::LINEAR)).collect();
                     }
                 }
                 Msg::Status(s) => self.status = s,
@@ -1787,12 +1854,16 @@ impl App {
     fn refresh_render(&mut self, ctx: &egui::Context) {
         self.update_denoise(ctx);
         let Some(photo) = &self.photo else { return };
-        if self.preset_tex.is_empty() {
-            let small = load::fit(&photo.preview, 96);
-            self.preset_tex = self.presets.iter().enumerate().map(|(i, (_, p))| {
-                let q = self.params.with_look_of(&Params { border: self.params.border.clone(), ..p.clone() });
-                ctx.load_texture(format!("preset{i}"), to_color_image(&develop::render(&small, &q, 0.05)), TextureOptions::LINEAR)
-            }).collect();
+        // The looks panel's thumbnails (every preset on this photo): made on another thread once the photo's own
+        // picture is up, so neither the window nor that first picture waits for them.
+        if self.preset_tex.is_empty() && !self.looks_busy && self.rendered.is_some() && !self.presets.is_empty() {
+            self.looks_busy = true;
+            let (preview, presets, params) = (photo.preview.clone(), self.presets.clone(), self.params.clone());
+            let (generation, tx, ctx2) = (self.looks_gen, self.tx.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                let _ = tx.send(Msg::Looks(generation, look_thumbs(&preview, &presets, &params)));
+                ctx2.request_repaint();
+            });
         }
         // While a slider is held, render the small draft; the full preview follows on release.
         let busy = ctx.input(|i| i.pointer.any_down()) || ctx.memory(|m| m.has_focus(egui::Id::NULL.with("caption")));
@@ -4630,7 +4701,7 @@ impl App {
         let name = std::iter::once(clean.clone()).chain((2..).map(|k| format!("{clean} {k}"))).find(|n| !taken(n)).unwrap();
         crate::write_atomic(&dir.join(format!("{name}.json")), serde_json::to_string_pretty(&p).map_err(|e| e.to_string())?.as_bytes()).map_err(|e| e.to_string())?;
         self.presets.push((name.clone(), p));
-        self.preset_tex.clear();
+        self.drop_looks();
         Ok(name)
     }
 
@@ -7246,7 +7317,7 @@ impl App {
         self.rendered = None;
         self.thumbs.clear();
         self.thumb_ready.clear();
-        self.preset_tex.clear();
+        self.drop_looks();
     }
 
     /// Settings that belong to this computer rather than a photo. Screen colour is the only one so far.
@@ -7683,7 +7754,7 @@ mod kept_tests {
 
     fn photo(px: u32) -> Opened {
         let img = |n: u32| Arc::new(Rgb32FImage::new(n, 1));
-        Opened { full: img(px), delta: Some(Arc::new(vec![0.0; 4])), preview: img(1), draft: img(1), before: Arc::new(ColorImage::filled([1, 1], Color32::BLACK)), auto_base: [1.0; 3], cam: vec![] }
+        Opened { full: img(px), delta: Some(Arc::new(vec![0.0; 4])), preview: img(1), draft: img(1), before: Arc::new(ColorImage::filled([1, 1], Color32::BLACK)), auto_base: [1.0; 3], cam: vec![], warm: None }
     }
 
     fn names(k: &Kept) -> Vec<&str> {

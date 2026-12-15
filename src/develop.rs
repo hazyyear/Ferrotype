@@ -1827,7 +1827,6 @@ impl Cache {
     }
 
     /// Memory held, in bytes.
-    #[cfg(test)]
     pub fn bytes(&self) -> usize {
         let img = |i: &Rgb32FImage| i.len() * 4;
         self.base.as_ref().map_or(0, |b| img(&b.1)) + self.neg.as_ref().map_or(0, |b| img(&b.1)) + self.slots.iter().map(Slot::bytes).sum::<usize>()

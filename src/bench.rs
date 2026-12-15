@@ -131,8 +131,35 @@ fn bench_all() {
         kept.put(file.clone(), crate::app::stamp(&file).unwrap(), crate::app::Opened::read(&file).unwrap(), None);
         b.case("open a photo kept decoded", || kept.get(&file, crate::app::stamp(&file).unwrap()).unwrap(), |o| o.check());
     }
+    // Stepping to the next photo in the folder, up to its first picture. It was read ahead, and its preview
+    // rendered with its saved settings, while the photo before was on screen.
+    for (name, p) in [("unedited", Params::default()), ("heavy edits", heavy())] {
+        let name = format!("step to the next photo, {name}");
+        if b.only.as_ref().is_some_and(|o| !name.contains(o.as_str())) {
+            continue;
+        }
+        let at = crate::app::stamp(&file).unwrap();
+        let mut o = crate::app::Opened::read(&file).unwrap();
+        let p = o.with_cam_curve(p);
+        o.warm_up(&p);
+        let mut kept = crate::app::Kept::default();
+        kept.put(file.clone(), at, o, None);
+        b.case(&name, || {
+            let o = kept.get(&file, crate::app::stamp(&file).unwrap()).unwrap();
+            let r = o.first_picture(&p);
+            kept.put(file.clone(), at, o, None); // back for the next run
+            r
+        }, |r| r.check());
+    }
     let prev = b.case("fit 1400", || crate::load::fit(&full, 1400), px).unwrap_or_else(|| crate::load::fit(&full, 1400));
     let draft = crate::load::fit(&full, 700);
+    // The looks panel: every preset rendered small, each time a photo opens.
+    if b.only.as_ref().is_none_or(|o| "preset thumbnails, all looks".contains(o.as_str())) {
+        let small = crate::load::fit(&prev, 96);
+        let looks = crate::presets::builtin();
+        eprintln!("{} looks", looks.len());
+        b.case("preset thumbnails, all looks", || looks.iter().map(|(_, p)| develop::render(&small, &Params::default().with_look_of(&Params { border: Default::default(), ..p.clone() }), 0.05)).collect::<Vec<_>>(), |v| v.iter().flat_map(|i| i.as_raw().iter().copied()).collect());
+    }
 
     // Develop.
     let p0 = Params::default();
