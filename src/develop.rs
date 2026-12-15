@@ -76,6 +76,14 @@ pub struct Params {
     pub hal_amt: f32,
     pub hal_size: f32,
     pub hal_thr: f32,
+    /// Grain model: Classic (procedural, as before) or one of the film-layer simulations in `film`.
+    pub gr_type: crate::film::GrainType,
+    /// Film grain: how separate the three dye layers' grain is, 0 (grey) to 100 (each layer its own).
+    pub gr_color: f32,
+    /// Halation from the film's layers (`film::halation`) instead of the classic glow.
+    pub hal_film: bool,
+    /// Film halation: the anti-halation backing (remjet on cine film) is on. Off = remjet removed, strong glow.
+    pub hal_remjet: bool,
     /// Point curves (x, y in 0..1) for RGB together, then red, green, blue. Empty = straight line.
     pub curves: [Vec<[f32; 2]>; 4],
     /// The RGB point curve changes brightness only, leaving colours as they are (Luminosity mode).
@@ -326,6 +334,7 @@ impl Default for Params {
             t_vert: 0.0, t_hor: 0.0, t_rot: 0.0, t_scale: 100.0, flip_h: false, crop: [0.0; 4],
             vig: 0.0, vig_mid: 50.0, vig_round: 0.0, vig_fea: 50.0, vig_hi: 0.0,
             gr_amt: 0.0, gr_size: 25.0, gr_rough: 50.0, gr_hi: 25.0, hal_amt: 0.0, hal_size: 40.0, hal_thr: 50.0,
+            gr_type: crate::film::GrainType::Classic, gr_color: 60.0, hal_film: false, hal_remjet: true,
             curves: Default::default(), curve_lum: false, lut: String::new(), lut_amt: 100.0, rating: 0, flag: 0,
             cal_sh: 0.0, cal: [[0.0; 2]; 3],
             neg: NegParams::default(),
@@ -357,7 +366,7 @@ pub const PASTE_GROUPS: [(&str, &[&str], bool); 19] = [
     ("Sharpening", &["sh_amt", "sh_rad", "sh_det", "sh_mask"], true),
     ("Noise reduction", &["nr_lum", "nr_det", "nr_col", "ai_nr"], true),
     ("Manual lens corrections", &["o_dist", "o_vig", "o_fringe"], true),
-    ("Effects", &["vig", "vig_mid", "vig_round", "vig_fea", "vig_hi", "gr_amt", "gr_size", "gr_rough", "gr_hi", "hal_amt", "hal_size", "hal_thr"], true),
+    ("Effects", &["vig", "vig_mid", "vig_round", "vig_fea", "vig_hi", "gr_amt", "gr_size", "gr_rough", "gr_hi", "gr_type", "gr_color", "hal_amt", "hal_size", "hal_thr", "hal_film", "hal_remjet"], true),
     ("Colour look (LUT)", &["lut", "lut_amt"], true),
     ("Calibration", &["cal_sh", "cal"], true),
     ("Border", &["border"], true),
@@ -1832,7 +1841,9 @@ fn finish(mut img: Rgb32FImage, p: &Params, scale: f32, full: (u32, u32), off: (
     });
 
     // Halation: highlights above the threshold, blurred wide and added back as a red-orange glow.
-    if p.hal_amt > 0.0 {
+    if p.hal_amt > 0.0 && p.hal_film {
+        crate::film::halation(img.as_mut(), w, h, big_w.max(big_h), p);
+    } else if p.hal_amt > 0.0 {
         let t = 0.15 + p.hal_thr / 100.0 * 0.85;
         let hi: Vec<f32> = px3(&img).par_iter().map(|c| (luma(*c) - t).max(0.0)).collect();
         let sigma = big_w.max(big_h) * (0.002 + p.hal_size / 100.0 * 0.02);
@@ -1876,6 +1887,8 @@ fn finish(mut img: Rgb32FImage, p: &Params, scale: f32, full: (u32, u32), off: (
     let grade_on = p.grade.iter().any(|g| g[1] != 0.0 || g[2] != 0.0);
     let vr_round = p.vig_round / 100.0;
     let grain_px = (1.0 + p.gr_size / 25.0) * scale.max(0.05);
+    // Film-layer grain is its own pass after this stage (`film::grain`).
+    let classic_gr = if p.gr_type == crate::film::GrainType::Classic { p.gr_amt } else { 0.0 };
 
     // The same stage on the GPU when there is one (LUTs stay on the CPU).
     let on_gpu = lut.is_none() && w * h >= crate::gpu::MIN_PIXELS && {
@@ -1886,7 +1899,7 @@ fn finish(mut img: Rgb32FImage, p: &Params, scale: f32, full: (u32, u32), off: (
         prm[8..33].copy_from_slice(&[
             flag(haze.is_some()), p.dehaze, flag(tone_on), flag(big.is_some()), p.clarity, flag(small.is_some()), p.texture,
             flag(sat_on), p.saturation, p.vibrance, flag(curves.is_some()), flag(p.curve_lum), flag(mixer_on), flag(grade_on), mid, g_exp,
-            p.vig, vr_round, p.vig_mid, p.vig_fea, p.vig_hi, p.gr_amt, grain_px, p.gr_rough, p.gr_hi,
+            p.vig, vr_round, p.vig_mid, p.vig_fea, p.vig_hi, classic_gr, grain_px, p.gr_rough, p.gr_hi,
         ]);
         prm[33..42].copy_from_slice(&[p.blacks, p.whites, p.highlights, p.shadows, p.contrast, p.c_sh, p.c_da, p.c_li, p.c_hi]);
         prm[90] = flag(p.agx);
@@ -1916,9 +1929,9 @@ fn finish(mut img: Rgb32FImage, p: &Params, scale: f32, full: (u32, u32), off: (
     let k_vib = p.vibrance / 100.0;
     let k_dh = p.dehaze / 400.0;
     let rough = p.gr_rough / 100.0;
-    let gr_k = p.gr_amt / 100.0 * 0.22;
+    let gr_k = classic_gr / 100.0 * 0.22;
     let gr_hi = 1.0 - p.gr_hi / 100.0;
-    let grain_on = p.gr_amt > 0.0;
+    let grain_on = classic_gr > 0.0;
     // Display encode (Standard, or AgX), then the curves and colour mixer.
     let display = |c: [f32; 3]| {
         let mut e = if p.agx { agx(c) } else { soft_white(c).map(linear_to_srgb) };
@@ -2093,6 +2106,7 @@ fn finish(mut img: Rgb32FImage, p: &Params, scale: f32, full: (u32, u32), off: (
     });
     }
     }
+    crate::film::grain(img.as_mut(), w, (x0, y0), big_w.max(big_h), p);
 
     detail(&mut img, p, scale);
     // A wide-gamut export keeps the negative channels (`colour::to_space` maps them into its gamut).
