@@ -10,7 +10,7 @@ use crate::load::{self, linear_to_srgb};
 use crate::negative::{self, Kind, Look, STOCKS};
 use crate::widgets::*;
 use crate::keys::{self, Keymap};
-use crate::{ExportOpts, save_contact_sheets, denoise, export_file, import_xmp_preset, read_params, scan, write_export, write_params};
+use crate::{ExportOpts, save_contact_sheets, denoise, import_xmp_preset, read_params, scan, write_export, write_params};
 use eframe::egui;
 use egui::{Align, Align2, Color32, ColorImage, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2};
 use image::Rgb32FImage;
@@ -2127,13 +2127,14 @@ impl App {
             let done = std::sync::atomic::AtomicUsize::new(0);
             // One photo at a time: each render already uses every core, and parallel full-size renders
             // of 45 MP RAWs need several GB each.
-            let failed: Vec<String> = files.iter().enumerate().filter_map(|(i, f)| {
+            // (The next photo is read while this one is encoded, which leaves most cores idle: `export_sources`.)
+            let failed: Vec<String> = crate::export_sources(&files, |_, _| {}, |i, f, src| {
                 let out = &jobs[i].0;
-                let r = std::fs::create_dir_all(out).map_err(|e| e.to_string()).and_then(|_| export_file(f, out, &o, i + 1, |_| {}));
+                let r = std::fs::create_dir_all(out).map_err(|e| e.to_string()).and_then(|_| crate::export_prepared(f, &src?, out, &o, i + 1));
                 let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 let _ = tx.send(Msg::Status(format!("Printed {n}/{}", files.len())));
                 r.err().map(|e| format!("{}: {e}", f.display()))
-            }).collect();
+            }).into_iter().flatten().collect();
             let _ = tx.send(Msg::Status(if failed.is_empty() { format!("Printed {} frames", files.len()) } else { format!("{} failed, first: {}", failed.len(), failed[0]) }));
         });
     }
@@ -2155,8 +2156,7 @@ impl App {
                 Some((sub, ExportOpts { ext: "jpg", hdr: false, canvas: *canvas, long_edge: *long, quality: *q, print: [0.0, 0.0, 300.0], ..base.clone() }))
             }).collect();
             // Photo by photo, each decoded once for all its sets (it was decoded again for every set).
-            for (i, f) in files.iter().enumerate() {
-                let src = crate::export_source(f, |_| {});
+            crate::export_sources(&files, |_, _| {}, |i, f, src| {
                 for t in &targets {
                     let ok = match (t, &src) {
                         (Some((sub, o)), Ok(src)) => crate::export_prepared(f, src, sub, o, i + 1).is_ok(),
@@ -2166,7 +2166,7 @@ impl App {
                     done += 1;
                     let _ = tx.send(Msg::Status(format!("Printed {done}/{total}")));
                 }
-            }
+            });
             let _ = tx.send(Msg::Status(if failed == 0 { format!("Printed {total} files into {} folders", sets.len()) } else { format!("{failed} of {total} prints failed") }));
         });
     }

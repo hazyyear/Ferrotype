@@ -259,6 +259,25 @@ fn bench_all() {
     let out = tmp.join("out.jpg");
     let read = |p: &Path| std::fs::read(p).unwrap().iter().map(|v| *v as f32).collect::<Vec<f32>>();
     b.case("export full JPEG heavy", || { let _ = std::fs::remove_file(&out); crate::write_export(&full, &ph, &o, &out, &file).unwrap() }, |_| read(&out));
+    // A batch: four photos one after the other, as Print frames and `ferrotype export` do it.
+    {
+        let files: Vec<PathBuf> = (0..4).map(|i| {
+            let f = tmp.join(format!("batch{i}.NEF"));
+            if !f.exists() {
+                std::fs::copy(&file, &f).unwrap();
+            }
+            let _ = std::fs::remove_file(crate::sidecar(&f));
+            f
+        }).collect();
+        let dir = tmp.join("batch-out");
+        for (name, edits) in [("default edits", false), ("heavy edits", true)] {
+            b.case(&format!("export 4 photos to JPEG, {name}"), || {
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                crate::export_sources(&files, |_, p| if edits { *p = heavy() }, |i, f, src| src.and_then(|s| crate::export_prepared(f, &s, &dir, &o, i + 1)).unwrap())
+            }, |outs: &Vec<PathBuf>| outs.iter().flat_map(|o| read(o)).collect());
+        }
+    }
     let o2 = crate::ExportOpts { long_edge: 2048, ..crate::ExportOpts::default() };
     b.case("export 2048 JPEG heavy", || { let _ = std::fs::remove_file(&out); crate::write_export(&full, &ph, &o2, &out, &file).unwrap() }, |_| read(&out));
     let outt = tmp.join("out.tif");
@@ -304,6 +323,61 @@ fn bench_gpu() {
         b.report(&format!("{name}, without the wait for the GPU"), ours, || px(&r));
     }
     eprintln!("{}", crate::gpu::status());
+}
+
+/// What no build could beat on this machine, to hold the real timings against: how fast memory can be read
+/// and written at all, what a file costs to decode before any of our work, and the passes a render can't do
+/// without. `BENCH_FILE=photo.NEF cargo test --release bench_floors -- --ignored --nocapture --test-threads=1`
+#[test]
+#[ignore]
+fn bench_floors() {
+    use rayon::prelude::*;
+    let Some(file) = std::env::var_os("BENCH_FILE").map(PathBuf::from) else { return };
+    let b = Bench { runs: std::env::var("BENCH_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(7), out: None, only: std::env::var("BENCH_ONLY").ok() };
+    develop_on_cpu();
+    let full = crate::load::load(&file).unwrap();
+    let n = full.as_raw().len();
+    eprintln!("threads {}; {} x {} = {:.1} MP, {:.0} MB as f32 RGB", rayon::current_num_threads(), full.width(), full.height(), n as f64 / 3e6, n as f64 * 4.0 / 1e6);
+    let none = |_: &()| vec![];
+    let tmp = std::env::temp_dir().join("ferrotype-bench");
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // Memory: a stage reads the picture and writes it at least once.
+    let mut dst = full.as_raw().clone();
+    let copy = |dst: &mut [f32], src: &[f32]| dst.par_chunks_mut(1 << 16).zip(src.par_chunks(1 << 16)).for_each(|(o, s)| o.copy_from_slice(s));
+    b.case("floor: copy the full picture, every core", || copy(&mut dst, &full), none);
+    b.case("floor: copy the full picture, one core", || dst.copy_from_slice(&full), none);
+    b.case("floor: a new buffer, written once (full picture)", || { let mut v = vec![0f32; n]; copy(&mut v, &full); drop(v) }, none);
+    b.case("floor: one multiply per value, in place", || dst.par_chunks_mut(1 << 16).for_each(|c| c.iter_mut().for_each(|v| *v *= 1.0001)), none);
+    b.case("floor: display curve alone, full picture", || dst.par_chunks_mut(1 << 16).zip(full.par_chunks(1 << 16)).for_each(|(o, s)| o.iter_mut().zip(s).for_each(|(o, s)| *o = crate::load::linear_to_srgb(*s))), none);
+    b.case("floor: to 8 bits, full picture", || drop(crate::output::rgb8(&full)), none);
+    for size in [1400u32, 700] {
+        let small = std::sync::Arc::new(crate::load::fit(&full, size));
+        let mut d2 = small.as_raw().clone();
+        b.case(&format!("floor: copy a {size} px picture, every core"), || copy(&mut d2, &small), none);
+        // A frame with nothing to redo: the histogram and the 8-bit texture of a picture that is already made.
+        let mut c = develop::Cache::default();
+        let p = Params::default();
+        b.case(&format!("floor: show a finished {size} px picture"), || drop(crate::app::render_preview(&small, full.width(), &p, None, false, 0, None, false, &mut c)), none);
+    }
+
+    // Files: what decoding costs before any of our work, and encoding after it.
+    b.case("floor: read the RAW file (cached by the system)", || drop(std::fs::read(&file).unwrap()), none);
+    b.case("floor: unpack the RAW's sensor data", || {
+        let src = rawler::rawsource::RawSource::new(&file).unwrap();
+        let dec = rawler::get_decoder(&src).unwrap();
+        drop(dec.raw_image(&src, &rawler::decoders::RawDecodeParams::default(), false).unwrap());
+    }, none);
+    let shown = develop::render(&full, &Params::default(), 1.0);
+    let rgb = crate::output::rgb8(&shown);
+    let jpg = tmp.join("floor.jpg");
+    crate::save_output(shown.clone(), &jpg, 92).unwrap();
+    b.case("floor: decode the JPEG to 8 bits", || drop(image::ImageReader::open(&jpg).unwrap().decode().unwrap()), none);
+    b.case("floor: encode the JPEG from 8 bits", || drop(crate::encode_jpeg(&rgb, 92, &Default::default()).unwrap()), none);
+    let tif = tmp.join("floor.tif");
+    crate::save_output(shown.clone(), &tif, 92).unwrap();
+    b.case("floor: decode the 16-bit TIFF", || drop(image::ImageReader::open(&tif).unwrap().decode().unwrap()), none);
+    eprintln!("JPEG {:.1} MB, TIFF {:.1} MB, RAW {:.1} MB", std::fs::metadata(&jpg).unwrap().len() as f64 / 1e6, std::fs::metadata(&tif).unwrap().len() as f64 / 1e6, std::fs::metadata(&file).unwrap().len() as f64 / 1e6);
 }
 
 /// The benchmark measures the CPU pipeline: the GPU path depends on the machine.
