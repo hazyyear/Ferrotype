@@ -142,8 +142,15 @@ pub fn tone_stage(img: &mut [f32], w: usize, y_off: f32, aux: [Option<&[f32]>; 4
     let _guard = g.lock.lock().unwrap_or_else(|e| e.into_inner());
     // Rows per pass, so every buffer fits the adapter's binding limit (aux: four floats a pixel).
     let band = ((g.max_bind / (w as u64 * 16)) as usize).clamp(1, h);
-    let mut out = img.to_vec();
     let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if band >= h {
+            // The whole picture in one pass (up to 16 MP): straight from `img` and back into it. A pass writes
+            // its result only once it is through, so a failed one leaves `img` as it was.
+            (prm[0], prm[1], prm[3]) = (w as f32, h as f32, y_off);
+            return pass(g, img, w, h, 0, &aux, &prm);
+        }
+        // In bands: into a copy, so a pass failing half way down leaves `img` whole for the CPU.
+        let mut out = img.to_vec();
         for y in (0..h).step_by(band) {
             let rows = band.min(h - y);
             prm[0] = w as f32;
@@ -154,11 +161,11 @@ pub fn tone_stage(img: &mut [f32], w: usize, y_off: f32, aux: [Option<&[f32]>; 4
                 return false;
             }
         }
+        img.copy_from_slice(&out);
         true
     }))
     .unwrap_or(false);
-    if ok && !BROKEN.load(Ordering::Relaxed) {
-        img.copy_from_slice(&out);
+    if ok {
         RUNS.fetch_add(1, Ordering::Relaxed);
         true
     } else {
@@ -167,21 +174,49 @@ pub fn tone_stage(img: &mut [f32], w: usize, y_off: f32, aux: [Option<&[f32]>; 4
     }
 }
 
+/// Floats as the bytes a GPU buffer holds: little-endian, which every machine we build for already is, so
+/// nothing is converted. (This used to build a byte vector a float at a time, twice a pass, which cost more
+/// than a fast GPU takes for the stage itself.)
+fn bytes(v: &[f32]) -> std::borrow::Cow<'_, [u8]> {
+    if cfg!(target_endian = "little") {
+        std::borrow::Cow::Borrowed(bytemuck::cast_slice(v))
+    } else {
+        std::borrow::Cow::Owned(v.iter().flat_map(|f| f.to_le_bytes()).collect())
+    }
+}
+
+/// A buffer's bytes back into floats, on every core.
+fn take(dst: &mut [f32], src: &[u8]) {
+    use rayon::prelude::*;
+    dst.par_chunks_mut(1 << 16).zip(src.par_chunks(4 << 16)).for_each(|(f, b)| {
+        for (f, b) in f.iter_mut().zip(b.chunks_exact(4)) {
+            *f = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        }
+    });
+}
+
+/// Time spent waiting for the GPU itself rather than handing data over, for the benchmark.
+#[cfg(test)]
+pub static WAITED_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn pass(g: &Gpu, px: &mut [f32], w: usize, rows: usize, y: usize, aux: &[Option<&[f32]>; 4], prm: &[f32]) -> bool {
-    use wgpu::util::DeviceExt;
     let d = &g.device;
     let n = w * rows;
-    let bytes = |v: &[f32]| v.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>();
-    let storage = |data: &[u8], extra: wgpu::BufferUsages| d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: data, usage: wgpu::BufferUsages::STORAGE | extra });
-    let img_buf = storage(&bytes(px), wgpu::BufferUsages::COPY_SRC);
-    let mut aux_data = vec![0f32; if aux.iter().any(|a| a.is_some()) { 4 * n } else { 4 }];
+    // Storage buffers, filled through the queue: one copy, straight from our memory. A buffer starts out as
+    // zeros, so a plane that isn't there (and isn't read) needs nothing written.
+    let storage = |floats: usize, extra: wgpu::BufferUsages| d.create_buffer(&wgpu::BufferDescriptor { label: None, size: (floats * 4) as u64, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | extra, mapped_at_creation: false });
+    let img_buf = storage(n * 3, wgpu::BufferUsages::COPY_SRC);
+    g.queue.write_buffer(&img_buf, 0, &bytes(px));
+    // The four optional planes one after the other.
+    let plane = if aux.iter().any(|a| a.is_some()) { n } else { 1 };
+    let aux_buf = storage(4 * plane, wgpu::BufferUsages::empty());
     for (k, a) in aux.iter().enumerate() {
         if let Some(a) = a {
-            aux_data[k * n..(k + 1) * n].copy_from_slice(&a[y * w..y * w + n]);
+            g.queue.write_buffer(&aux_buf, (k * plane * 4) as u64, &bytes(&a[y * w..y * w + n]));
         }
     }
-    let aux_buf = storage(&bytes(&aux_data), wgpu::BufferUsages::empty());
-    let prm_buf = storage(&bytes(prm), wgpu::BufferUsages::empty());
+    let prm_buf = storage(prm.len(), wgpu::BufferUsages::empty());
+    g.queue.write_buffer(&prm_buf, 0, &bytes(prm));
     let size = (n * 12) as u64;
     let read = d.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
     let layout = g.pipeline.get_bind_group_layout(0);
@@ -202,16 +237,20 @@ fn pass(g: &Gpu, px: &mut [f32], w: usize, rows: usize, y: usize, aux: &[Option<
         cp.dispatch_workgroups((w as u32).div_ceil(16), (rows as u32).div_ceil(16), 1);
     }
     enc.copy_buffer_to_buffer(&img_buf, 0, &read, 0, size);
+    #[cfg(test)]
+    let started = std::time::Instant::now();
     g.queue.submit([enc.finish()]);
     let (tx, rx) = std::sync::mpsc::channel();
     read.map_async(wgpu::MapMode::Read, .., move |r| { let _ = tx.send(r.is_ok()); });
-    if d.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).is_err() || rx.recv() != Ok(true) {
+    let done = d.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).is_ok() && rx.recv() == Ok(true);
+    #[cfg(test)]
+    WAITED_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    // An error reported meanwhile means the result can't be trusted: leave the picture as it is.
+    if !done || BROKEN.load(Ordering::Relaxed) {
         return false;
     }
     let Ok(view) = read.get_mapped_range(..) else { return false };
-    for (o, b) in px.iter_mut().zip(view.chunks_exact(4)) {
-        *o = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-    }
+    take(px, &view);
     true
 }
 

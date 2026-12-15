@@ -239,6 +239,46 @@ fn bench_all() {
     b.case("export full TIFF default", || { let _ = std::fs::remove_file(&outt); crate::write_export(&full, &p0, &o3, &outt, &file).unwrap() }, |_| read(&outt));
 }
 
+/// The GPU path, timed apart from `bench_all` (which runs with the GPU off, so what it checks doesn't depend on
+/// the machine). `FERROTYPE_GPU=force` is set, so a software GPU (lavapipe) counts. Each case prints the whole
+/// render and the same without the time spent waiting for the GPU: what is left is our own work, including
+/// handing the picture over and fetching it back.
+#[test]
+#[ignore]
+fn bench_gpu() {
+    let Some(file) = std::env::var_os("BENCH_FILE").map(PathBuf::from) else { return };
+    // SAFETY: set before any other thread reads the environment in this test.
+    unsafe { std::env::set_var("FERROTYPE_GPU", "force") };
+    let b = Bench {
+        runs: std::env::var("BENCH_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(5),
+        out: std::env::var_os("BENCH_OUT").map(PathBuf::from),
+        only: std::env::var("BENCH_ONLY").ok(),
+    };
+    let full = crate::load::load(&file).unwrap();
+    let sc = |img: &Rgb32FImage| img.width() as f32 / full.width() as f32;
+    let (prev, draft) = (crate::load::fit(&full, 1400), crate::load::fit(&full, 700));
+    let ph = heavy();
+    let waited = || crate::gpu::WAITED_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
+    for (name, img) in [("GPU: draft 700 heavy", &draft), ("GPU: preview 1400 heavy", &prev), ("GPU: full heavy", &full)] {
+        if b.only.as_ref().is_some_and(|o| !name.contains(o.as_str())) {
+            continue;
+        }
+        let mut r = develop::render(img, &ph, sc(img));
+        waited();
+        let (mut whole, mut ours) = (vec![], vec![]);
+        for _ in 0..b.runs {
+            let s = Instant::now();
+            r = develop::render(img, &ph, sc(img));
+            let t = s.elapsed().as_secs_f64() * 1e3;
+            whole.push(t);
+            ours.push(t - waited());
+        }
+        b.report(name, whole, || px(&r));
+        b.report(&format!("{name}, without the wait for the GPU"), ours, || px(&r));
+    }
+    eprintln!("{}", crate::gpu::status());
+}
+
 /// The benchmark measures the CPU pipeline: the GPU path depends on the machine.
 fn develop_on_cpu() {
     // SAFETY: set before any other thread reads the environment in this test.

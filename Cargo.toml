@@ -6,6 +6,7 @@ license = "GPL-3.0-or-later"
 
 [dependencies]
 ab_glyph = "0.2"
+bytemuck = "1"
 eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "x11", "wayland", "clipboard", "accesskit"] }
 image = "0.25"
 jxl-oxide = { version = "0.12.6", features = ["image"] }
