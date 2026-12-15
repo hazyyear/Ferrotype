@@ -38,11 +38,34 @@ impl Bench {
             r = f();
             times.push(s.elapsed().as_secs_f64() * 1e3);
         }
+        self.report(name, times, || check(&r));
+        Some(r)
+    }
+
+    /// A case made of steps, as when a slider is dragged: `f(i)` is step `i`, each one a change from the one
+    /// before. Step 0 warms up, and is run once more after the timing for the output check, so what is
+    /// checked doesn't depend on how many steps were timed.
+    fn steps<T>(&self, name: &str, mut f: impl FnMut(usize) -> T, check: impl Fn(&T) -> Vec<f32>) {
+        if self.only.as_ref().is_some_and(|o| !name.contains(o.as_str())) {
+            return;
+        }
+        f(0);
+        let mut times = vec![];
+        for i in 1..=self.runs {
+            let s = Instant::now();
+            let r = f(i);
+            times.push(s.elapsed().as_secs_f64() * 1e3);
+            drop(r);
+        }
+        self.report(name, times, || check(&f(0)));
+    }
+
+    fn report(&self, name: &str, mut times: Vec<f64>, check: impl FnOnce() -> Vec<f32>) {
         times.sort_by(f64::total_cmp);
         let med = times[times.len() / 2];
         let mut diff = String::new();
         if let Some(dir) = &self.out {
-            let v = check(&r);
+            let v = check();
             let file = dir.join(format!("{}.f32", name.replace([' ', '/'], "_")));
             match std::fs::read(&file) {
                 Ok(b) => {
@@ -62,8 +85,7 @@ impl Bench {
                 }
             }
         }
-        eprintln!("{name:<32} {med:>9.1} ms   (min {:>8.1})  {diff}", times[0]);
-        Some(r)
+        eprintln!("{name:<46} {med:>9.2} ms   (min {:>8.2})  {diff}", times[0]);
     }
 }
 
@@ -131,6 +153,60 @@ fn bench_all() {
     b.case("auto tone", || develop::auto_tone(&prev, &p0), |p| vec![p.exposure, p.contrast, p.highlights, p.shadows, p.whites, p.blacks]);
     b.case("auto WB", || develop::auto_wb(&prev), |w| vec![w.0, w.1]);
     b.case("scopes", || crate::scopes::build(&shown), |s| s.wave.pixels.iter().chain(&s.parade.pixels).chain(&s.vector.pixels).flat_map(|c| c.to_array().map(f32::from)).collect());
+
+    // One frame of the preview as the app makes it: the render (through the stage cache, as the app's are), the
+    // histogram and the texture pixels. While a slider is dragged that is the 700 px draft, once per step; when
+    // it is let go, the 1400 px preview. Each step changes the one setting, as a drag does.
+    {
+        use std::sync::Arc;
+        let (prev, draft) = (Arc::new(prev.clone()), Arc::new(draft.clone()));
+        let fw = full.width();
+        let frame = |src: &Arc<Rgb32FImage>, p: &Params, c: &mut develop::Cache| crate::app::render_preview(src, fw, p, None, false, 0, None, false, c);
+        let part = |shape| vec![develop::MaskPart { shape, op: develop::MaskOp::Add, invert: false }];
+        let mut pm = heavy();
+        pm.masks = vec![
+            develop::Mask { parts: part(develop::Shape::Linear { a: [0.5, 0.2], b: [0.5, 0.7] }), adj: Params { exposure: -0.6, ..Params::default() }, ..Default::default() },
+            develop::Mask { parts: part(develop::Shape::Radial { c: [0.4, 0.5], rx: 0.25, ry: 0.2, angle: 0.0, feather: 50.0 }), adj: Params { exposure: 0.5, clarity: 20.0, ..Params::default() }, ..Default::default() },
+        ];
+        let mut pneg = Params::default();
+        pneg.neg.enabled = true;
+        (pneg.contrast, pneg.clarity) = (10.0, 10.0);
+        type Set = fn(&mut Params, f32);
+        let drags: [(&str, &Params, Set); 11] = [
+            ("Exposure", &ph, |p, d| p.exposure += d * 0.02),
+            ("Contrast", &ph, |p, d| p.contrast += d),
+            ("Clarity", &ph, |p, d| p.clarity += d),
+            ("Vignette", &ph, |p, d| p.vig += d),
+            ("Sharpening", &ph, |p, d| p.sh_amt += d),
+            ("Rotate", &ph, |p, d| p.t_rot += d * 0.1),
+            ("Exposure, unedited photo", &p0, |p, d| p.exposure += d * 0.02),
+            ("Contrast, unedited photo", &p0, |p, d| p.contrast += d),
+            ("Contrast, negative", &pneg, |p, d| p.contrast += d),
+            ("Contrast, 2 masks", &pm, |p, d| p.contrast += d),
+            ("a mask's Exposure, 2 masks", &pm, |p, d| p.masks[1].adj.exposure += d * 0.02),
+        ];
+        for (name, base, set) in drags {
+            let at = |i: usize| {
+                let mut q = base.clone();
+                set(&mut q, (i % 2) as f32);
+                q
+            };
+            let mut c = develop::Cache::default();
+            b.steps(&format!("drag {name}"), |i| frame(&draft, &at(i), &mut c), |r| r.check());
+        }
+        // Letting go: the 1400 px preview, whose cache holds the picture from before the drag.
+        for (name, base, set) in drags.into_iter().filter(|d| ["Exposure", "Contrast", "Sharpening", "Contrast, unedited photo"].contains(&d.0)) {
+            let at = |i: usize| {
+                let mut q = base.clone();
+                set(&mut q, (i % 2) as f32);
+                q
+            };
+            let mut c = develop::Cache::default();
+            b.steps(&format!("let go of {name}"), |i| frame(&prev, &at(i), &mut c), |r| r.check());
+        }
+        // Opening a photo: nothing kept yet.
+        b.case("first frame, 1400 heavy", || frame(&prev, &ph, &mut develop::Cache::default()), |r| r.check());
+    }
 
     // Building blocks, on a full-size luminance plane.
     let lum: Vec<f32> = full.as_raw().chunks(3).map(|c| develop::luma([c[0], c[1], c[2]])).collect();

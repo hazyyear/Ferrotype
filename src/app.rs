@@ -16,7 +16,7 @@ use egui::{Align, Align2, Color32, ColorImage, FontId, Layout, Pos2, Rect, RichT
 use image::Rgb32FImage;
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 
 const PREVIEW: u32 = 1400;
 /// Smaller copy rendered while a slider is being dragged, so dragging stays smooth (about 4× faster).
@@ -309,16 +309,17 @@ struct Opened {
 
 /// Settings, clipping view, draft, proof, mask overlay, and which source image (the cleaned or denoised one
 /// replaces it in place, so a render of the old one must not count).
-type RenderKey = (Params, bool, bool, usize, Option<usize>, usize, u8);
+type RenderKey = (Params, bool, bool, usize, Option<usize>, usize, u8, bool);
 
 /// What the render thread hands back for the preview.
-struct RenderOut {
+pub(crate) struct RenderOut {
     /// Which photo this is for (see `App::photo_gen`) and the settings it shows.
     generation: usize,
     key: RenderKey,
-    /// For the screen (its colour profile applied), and plain sRGB for colour readouts.
-    image: ColorImage,
-    srgb: ColorImage,
+    /// For the screen (its colour profile applied), and plain sRGB for colour readouts: the same pixels, held
+    /// once, when the screen is sRGB.
+    image: Arc<ColorImage>,
+    srgb: Arc<ColorImage>,
     bins: [[f32; 128]; 3],
     scopes: crate::scopes::Scopes,
     view_map: [f32; 8],
@@ -402,6 +403,9 @@ pub struct App {
     params: Params,
     prev_params: Option<Params>,
     rendered: Option<RenderKey>,
+    /// The stages of the last preview, draft and 1:1 window renders (`develop::Cache`), so the next render
+    /// redoes only what the change touches. Each is used by one render thread at a time.
+    caches: [Arc<Mutex<develop::Cache>>; 3],
     /// A preview render is running on the render thread (only one at a time; the newest settings go next).
     render_busy: bool,
     /// Counts photos opened, so a render of the previous photo that finishes late is dropped.
@@ -409,7 +413,7 @@ pub struct App {
     tex_scale: f32,
     tex: Option<TextureHandle>,
     before_tex: Option<TextureHandle>,
-    last_rgb: Option<ColorImage>,
+    last_rgb: Option<Arc<ColorImage>>,
     hover_rgb: Option<[u8; 3]>,
     shown_w: f32,
     bins: [[f32; 128]; 3],
@@ -593,21 +597,25 @@ fn user_preset_dir() -> Option<PathBuf> {
 }
 
 /// The preview as shown: the photo rendered, the mask overlay and clipping marks, the border, the paper proof.
-/// Runs on the render thread; `key` and `generation` are filled in by the caller.
-fn render_preview(src: &Rgb32FImage, full_w: u32, shown: &Params, overlay: Option<usize>, clip_view: bool, proof: usize, printer: Option<Arc<crate::colour::Proof>>) -> RenderOut {
+/// Runs on the render thread; `key` and `generation` are filled in by the caller. `cache` holds the stages of
+/// the last render of `src`, so only what the change since then touches is redone. `scopes` = the waveform,
+/// parade or vectorscope is on screen (the histogram is always made).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_preview(src: &Arc<Rgb32FImage>, full_w: u32, shown: &Params, overlay: Option<usize>, clip_view: bool, proof: usize, printer: Option<Arc<crate::colour::Proof>>, scopes: bool, cache: &mut develop::Cache) -> RenderOut {
     let tex_scale = src.width() as f32 / full_w as f32;
     // Histogram from the photo alone; the border is added afterwards so it does not skew it.
-    let out = develop::render(src, &Params { border: Default::default(), ..shown.clone() }, tex_scale);
+    let out = develop::render_cached(src, &Params { border: Default::default(), ..shown.clone() }, tex_scale, None, cache);
     let (w, h) = out.dimensions();
     let (cw, ch, ox, oy, _) = develop::border_layout(w, h, &shown.border);
     let (fw, fh, fox, foy) = develop::frame_of(shown, w as usize, h as usize);
-    let bins = histogram_bins(&out);
-    let scopes = crate::scopes::build(&out);
-    let mut out = out;
+    let bins = histogram_bins(out);
+    let scopes = if scopes { crate::scopes::build(out) } else { Default::default() };
+    // The render stays in the cache: only a view that draws on the picture takes a copy of it.
+    let mut drawn: Option<Rgb32FImage> = None;
     // The selected mask in red, like Lightroom's overlay.
     if let Some(m) = overlay.and_then(|i| shown.masks.get(i)) {
-        let wts = develop::mask_weights(m, shown, &out, (w, h), (0, 0));
-        out.par_chunks_mut(3).zip(wts.par_iter()).for_each(|(px, wt)| {
+        let wts = develop::mask_weights(m, shown, out, (w, h), (0, 0));
+        drawn.get_or_insert_with(|| out.clone()).par_chunks_mut(3).zip(wts.par_iter()).for_each(|(px, wt)| {
             let a = wt * 0.5;
             for (k, red) in [0.95, 0.15, 0.15].into_iter().enumerate() {
                 px[k] = px[k] * (1.0 - a) + red * a;
@@ -616,7 +624,7 @@ fn render_preview(src: &Rgb32FImage, full_w: u32, shown: &Params, overlay: Optio
     }
     if clip_view {
         // Mark clipping on the photo only, so a white or black border is not flagged.
-        out.par_chunks_mut(3).for_each(|p| {
+        drawn.get_or_insert_with(|| out.clone()).par_chunks_mut(3).for_each(|p| {
             if p.iter().any(|v| *v >= 254.5 / 255.0) {
                 p.copy_from_slice(&[1.0, 0.16, 0.16]);
             } else if p.iter().all(|v| *v < 0.5 / 255.0) {
@@ -624,33 +632,45 @@ fn render_preview(src: &Rgb32FImage, full_w: u32, shown: &Params, overlay: Optio
             }
         });
     }
-    let mut out = develop::add_border(out, &shown.border);
+    if (cw, ch) != (w, h) {
+        drawn = Some(develop::add_border(drawn.take().unwrap_or_else(|| out.clone()), &shown.border));
+    }
     // `proof` past the papers: the printer profile (+1), with the gamut warning (+2).
     let papers = crate::output::PROOF_PAPERS.len();
     if let Some(pr) = printer.filter(|_| proof > papers) {
+        let img = drawn.get_or_insert_with(|| out.clone());
         // Through the printer profile; the gamut warning marks what the print can't hold in grey-blue.
-        let off = (proof == papers + 2).then(|| pr.out_of_gamut(&out));
-        pr.apply(&mut out);
+        let off = (proof == papers + 2).then(|| pr.out_of_gamut(img));
+        pr.apply(img);
         if let Some(off) = off {
-            out.par_chunks_mut(3).zip(off.par_iter()).for_each(|(p, o)| {
+            img.par_chunks_mut(3).zip(off.par_iter()).for_each(|(p, o)| {
                 if *o {
                     p.copy_from_slice(&[0.45, 0.55, 0.75]);
                 }
             });
         }
     } else if proof > 0 && proof <= papers {
-        crate::output::proof(&mut out, proof - 1);
+        crate::output::proof(drawn.get_or_insert_with(|| out.clone()), proof - 1);
     }
+    let (image, srgb) = screen_and_srgb(drawn.as_ref().unwrap_or(out));
     RenderOut {
         generation: 0,
-        key: (Params::default(), false, false, 0, None, 0, 0),
-        image: to_color_image(&out),
-        srgb: srgb_color_image(&out),
+        key: (Params::default(), false, false, 0, None, 0, 0, false),
+        image,
+        srgb,
         bins,
         scopes,
         view_map: [cw as f32, ch as f32, ox as f32, oy as f32, fw, fh, fox, foy],
         photo_wh: [w as f32, h as f32],
         tex_scale,
+    }
+}
+
+#[cfg(test)]
+impl RenderOut {
+    /// The texture pixels and the histogram, for the benchmark's output check.
+    pub(crate) fn check(&self) -> Vec<f32> {
+        self.image.as_raw().iter().chain(self.srgb.as_raw()).map(|v| *v as f32).chain(self.bins.iter().flatten().copied()).collect()
     }
 }
 
@@ -684,9 +704,9 @@ fn render_darkroom(src: &Rgb32FImage, full_w: u32, shown: &Params, view: u8) -> 
     let (w, h) = out.dimensions();
     RenderOut {
         generation: 0,
-        key: (Params::default(), false, false, 0, None, 0, 0),
-        image: to_color_image(&out),
-        srgb: srgb_color_image(&out),
+        key: (Params::default(), false, false, 0, None, 0, 0, false),
+        image: Arc::new(to_color_image(&out)),
+        srgb: Arc::new(srgb_color_image(&out)),
         bins: histogram_bins(&out),
         scopes: crate::scopes::build(&out),
         view_map: [w as f32, h as f32, 0.0, 0.0, w as f32, h as f32, 0.0, 0.0],
@@ -698,16 +718,27 @@ fn render_darkroom(src: &Rgb32FImage, full_w: u32, shown: &Params, view: u8) -> 
 /// Pixels between ring-around cells.
 const RING_GAP: u32 = 6;
 
-/// An sRGB-encoded picture as 8-bit sRGB pixels (for colour readouts).
+/// An sRGB-encoded picture as 8-bit sRGB pixels (for colour readouts). Straight to texture pixels on every
+/// core: the same values as `ColorImage::from_rgb` of the rounded bytes, which made them on one.
 fn srgb_color_image(img: &Rgb32FImage) -> ColorImage {
-    let bytes: Vec<u8> = img.par_iter().map(|v| (v * 255.0 + 0.5) as u8).collect();
-    ColorImage::from_rgb([img.width() as usize, img.height() as usize], &bytes)
+    let px: Vec<Color32> = develop::px3(img).par_iter().map(|c| Color32::from_rgb((c[0] * 255.0 + 0.5) as u8, (c[1] * 255.0 + 0.5) as u8, (c[2] * 255.0 + 0.5) as u8)).collect();
+    ColorImage::new([img.width() as usize, img.height() as usize], px)
 }
 
 /// An sRGB-encoded picture as a texture, through the screen's colour profile when one is set.
 fn to_color_image(img: &Rgb32FImage) -> ColorImage {
+    if !crate::colour::screen_profile_on() {
+        // An sRGB screen: the picture's own pixels, opaque.
+        return srgb_color_image(img);
+    }
     let bytes: Vec<u8> = img.par_iter().map(|v| (v * 255.0 + 0.5) as u8).collect();
     ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], &crate::colour::for_screen(&bytes))
+}
+
+/// `to_color_image` and `srgb_color_image` of one picture: one set of pixels for both when the screen is sRGB.
+fn screen_and_srgb(img: &Rgb32FImage) -> (Arc<ColorImage>, Arc<ColorImage>) {
+    let srgb = Arc::new(srgb_color_image(img));
+    if crate::colour::screen_profile_on() { (Arc::new(to_color_image(img)), srgb) } else { (srgb.clone(), srgb) }
 }
 
 fn encode(img: &Rgb32FImage) -> Rgb32FImage {
@@ -891,7 +922,7 @@ impl App {
             module: Module::Library, shown_module: Module::Library, folder: None, files: vec![], thumbs: Default::default(), thumb_used: Default::default(), thumb_want: Default::default(), thumb_pending: Default::default(), thumb_ready: Default::default(), frame: 0, thumb_gen: Default::default(), load_gen: Default::default(), open_error: None, meta: Default::default(), lib_rating: 0,
             subdirs: vec![], tex_scale: 1.0, thumb_size: 190.0, lib_sel: None, lib_query: String::new(),
             lib_filter: [true; 4], lib_status: 0, stack_bursts: false, bursts: vec![], burst_of: Default::default(), burst_open: Default::default(), bursts_key: None, current: None, photo: None, loading: false, params: Params::default(), prev_params: None,
-            rendered: None, render_busy: false, photo_gen: 0, tex: None, before_tex: None, last_rgb: None, hover_rgb: None, shown_w: 0.0, bins: [[0.0; 128]; 3], scope: 0, scopes: Default::default(), scope_tex: None, scope_dirty: false, scope_tall: false, darkroom: 0, clip_view: false,
+            rendered: None, caches: Default::default(), render_busy: false, photo_gen: 0, tex: None, before_tex: None, last_rgb: None, hover_rgb: None, shown_w: 0.0, bins: [[0.0; 128]; 3], scope: 0, scopes: Default::default(), scope_tex: None, scope_dirty: false, scope_tall: false, darkroom: 0, clip_view: false,
             history: vec![Params::default()], hist_pos: 0, copied: None, view: View::After, holding_before: false, picking_base: false, picking_greys: false,
             status: String::new(), presets, preset_tex: vec![], last_preset: None, preset_mix: None, preset_amt: 100.0, preset_name: String::new(), stock_query: String::new(), my_stocks: negative::custom_stocks(), my_stock_name: String::new(), proof: 0,
             stock_tab: 0, mixer_tab: 0, open: [true, false, false, false, false, false, false, false, false, false, false, false, false, false], tool: Tool::None,
@@ -1105,6 +1136,7 @@ impl App {
         self.lib_sel = Some(path.clone());
         self.photo = None;
         self.rendered = None;
+        self.drop_stages();
         self.loading = true;
         self.open_error = None;
         self.picking_base = false;
@@ -1143,6 +1175,16 @@ impl App {
             let _ = tx.send(Msg::Loaded(path, r));
             ctx2.request_repaint();
         });
+    }
+
+    /// Free the render stages kept for the photo being left (a cache also starts again by itself when it is
+    /// handed another picture; this gives the memory back sooner). One still in use by a render is left to that.
+    fn drop_stages(&self) {
+        for c in &self.caches {
+            if let Ok(mut c) = c.try_lock() {
+                c.clear();
+            }
+        }
     }
 
     fn step(&mut self, ctx: &egui::Context, d: isize) {
@@ -1608,7 +1650,9 @@ impl App {
         let shown = if matches!(self.tool, Tool::Crop | Tool::Chart) { Params { crop: [0.0; 4], border: Default::default(), ..self.params.clone() } } else { self.params.clone() };
         let overlay = (self.tool == Tool::Mask && self.mask_ui.overlay && self.mask_ui.sel < shown.masks.len()).then_some(self.mask_ui.sel);
         let darkroom = self.darkroom_view();
-        let key = (shown.clone(), self.clip_view, draft, self.proof, overlay, Arc::as_ptr(&photo.preview) as usize, darkroom);
+        // The scopes are only built while one is on screen; switching to one renders again (from the cache).
+        let scopes = self.scope != 0;
+        let key = (shown.clone(), self.clip_view, draft, self.proof, overlay, Arc::as_ptr(&photo.preview) as usize, darkroom, scopes);
         if self.rendered.as_ref() == Some(&key) {
             return;
         }
@@ -1622,9 +1666,10 @@ impl App {
         let full_w = photo.full.width();
         let (proof, clip_view, generation, tx, ctx2) = (self.proof, self.clip_view, self.photo_gen, self.tx.clone(), ctx.clone());
         let printer = self.printer.clone();
+        let cache = self.caches[draft as usize].clone();
         std::thread::spawn(move || {
             let out = match darkroom {
-                0 => render_preview(&src, full_w, &shown, overlay, clip_view, proof, printer),
+                0 => render_preview(&src, full_w, &shown, overlay, clip_view, proof, printer, scopes, &mut cache.lock().unwrap_or_else(|e| e.into_inner())),
                 v => render_darkroom(&src, full_w, &shown, v),
             };
             let _ = tx.send(Msg::Rendered(Box::new(RenderOut { generation, key, ..out })));
@@ -1642,8 +1687,8 @@ impl App {
         self.scopes = r.scopes;
         self.scope_dirty = true;
         match &mut self.tex {
-            Some(t) => t.set(r.image.clone(), TextureOptions::LINEAR),
-            None => self.tex = Some(ctx.load_texture("preview", r.image.clone(), TextureOptions::LINEAR)),
+            Some(t) => t.set(r.image, TextureOptions::LINEAR),
+            None => self.tex = Some(ctx.load_texture("preview", r.image, TextureOptions::LINEAR)),
         }
         self.last_rgb = Some(r.srgb);
         let darkroom = r.key.6;
@@ -3192,6 +3237,7 @@ impl App {
                 z.busy = true;
                 let (full, tx, ctx) = (ph.full.clone(), self.tx.clone(), ui.ctx().clone());
                 let preview = (p.neg.enabled && p.neg.levels.is_none()).then(|| ph.preview.clone());
+                let cache = self.caches[2].clone();
                 std::thread::spawn(move || {
                     let mut zp = p.clone();
                     if let Some(pv) = preview {
@@ -3199,11 +3245,12 @@ impl App {
                         let (b, l) = negative::analyse(&develop::geometry(&pv, &zp), &zp.neg);
                         (zp.neg.base, zp.neg.levels) = (Some(b), Some(l));
                     }
-                    let mut img = develop::render_window(&full, &zp, 1.0, Some(win));
-                    if rscale < 1.0 {
-                        img = load::fit(&img, ((win[2].max(win[3]) as f32 * rscale).ceil() as u32).max(1));
-                    }
-                    let _ = tx.send(Msg::Zoomed(p, win, rscale, to_color_image(&img)));
+                    // The same window again (a setting changed while zoomed in) starts from the stages it kept.
+                    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+                    let img = develop::render_cached(&full, &zp, 1.0, Some(win), &mut cache);
+                    let ci = if rscale < 1.0 { to_color_image(&load::fit(img, ((win[2].max(win[3]) as f32 * rscale).ceil() as u32).max(1))) } else { to_color_image(img) };
+                    drop(cache);
+                    let _ = tx.send(Msg::Zoomed(p, win, rscale, ci));
                     ctx.request_repaint();
                 });
             } else {

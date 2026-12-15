@@ -211,6 +211,11 @@ pub fn set_screen(s: &Screen) -> Option<String> {
     t.and(screen_profile(s).map(|p| p.0))
 }
 
+/// A screen profile is set: pictures go through `for_screen` on their way to a texture.
+pub fn screen_profile_on() -> bool {
+    SCREEN.read().is_ok_and(|g| g.is_some())
+}
+
 /// sRGB-encoded 8-bit RGB → RGBA as the screen should get it.
 pub fn for_screen(rgb: &[u8]) -> Vec<u8> {
     let mut rgba: Vec<u8> = rgb.chunks_exact(3).flat_map(|c| [c[0], c[1], c[2], 255]).collect();

@@ -1666,6 +1666,289 @@ pub fn render_window(src: &Rgb32FImage, p: &Params, scale: f32, win: Option<Wind
     if win.is_some() { img } else { add_border(img, &p.border) }
 }
 
+// ---------- stage cache (interactive renders) ----------
+
+/// The settings each stage of a render depends on, as the settings themselves with everything reset that
+/// the stage and those before it don't read. Written by taking away what is known not to matter, so a setting
+/// added later counts for every stage (a slower render, never a stale one) until it is sorted in here.
+struct StageKeys {
+    /// Geometry, lens and colour profile, healing.
+    base: Params,
+    /// + the negative conversion.
+    neg: Params,
+    /// + white balance, exposure, camera curve and profile, calibration, black and white, halation.
+    lin: Params,
+    /// + tone, colour, effects.
+    tone: Params,
+    /// + detail: everything a render reads.
+    out: Params,
+}
+
+impl Params {
+    fn stage_keys(&self) -> StageKeys {
+        let d = Params::default();
+        // What no render reads (library details, snapshots, AI denoise and infrared cleaning, which change the
+        // source itself), and what `render_cached` handles outside the stages (masks, the border).
+        let out = Params {
+            rating: 0, flag: 0, label: 0, keywords: vec![], title: String::new(), caption: String::new(), gps: None, snapshots: vec![],
+            ai_nr: d.ai_nr, ir_clean: d.ir_clean, process: d.process, strip_frame: false,
+            masks: vec![], grads: vec![], brushes: vec![], border: Border::default(),
+            ..self.clone()
+        };
+        let tone = Params { sh_amt: d.sh_amt, sh_rad: d.sh_rad, sh_det: d.sh_det, sh_mask: d.sh_mask, nr_lum: d.nr_lum, nr_det: d.nr_det, nr_col: d.nr_col, o_fringe: d.o_fringe, ..out.clone() };
+        let lin = Params {
+            contrast: d.contrast, highlights: d.highlights, shadows: d.shadows, whites: d.whites, blacks: d.blacks,
+            texture: d.texture, clarity: d.clarity, dehaze: d.dehaze, vibrance: d.vibrance, saturation: d.saturation,
+            c_hi: d.c_hi, c_li: d.c_li, c_da: d.c_da, c_sh: d.c_sh, hsl: d.hsl, agx: d.agx, grade: d.grade, g_blend: d.g_blend, g_bal: d.g_bal,
+            vig: d.vig, vig_mid: d.vig_mid, vig_round: d.vig_round, vig_fea: d.vig_fea, vig_hi: d.vig_hi,
+            gr_amt: d.gr_amt, gr_size: d.gr_size, gr_rough: d.gr_rough, gr_hi: d.gr_hi, gr_type: d.gr_type, gr_color: d.gr_color,
+            curves: Default::default(), curve_lum: d.curve_lum, lut: String::new(), lut_amt: d.lut_amt,
+            ..tone.clone()
+        };
+        let neg = Params {
+            temp: d.temp, tint: d.tint, exposure: d.exposure, cam_curve: vec![], dcp: String::new(), dcp_tone: d.dcp_tone,
+            cal: d.cal, cal_sh: d.cal_sh, o_vig: d.o_vig, bw: d.bw, bw_mix: d.bw_mix,
+            hal_amt: d.hal_amt, hal_size: d.hal_size, hal_thr: d.hal_thr, hal_film: d.hal_film, hal_remjet: d.hal_remjet,
+            ..lin.clone()
+        };
+        // The linear stage reads `neg.enabled` (no camera curve or profile on a negative), so `lin` keeps it.
+        let base = Params { neg: NegParams::default(), ..neg.clone() };
+        StageKeys { base, neg, lin, tone, out }
+    }
+}
+
+/// What makes a mask's weights: its shapes and edges, the crop they are placed against, where the render sits,
+/// and (for shapes that read the picture) which finished global render they were read from.
+#[derive(PartialEq)]
+struct WeightsKey {
+    parts: Vec<MaskPart>,
+    feather: f32,
+    opacity: f32,
+    invert: bool,
+    crop: [f32; 4],
+    at: Place,
+    shown: u64,
+}
+
+/// One set of settings (the photo's own, or the photo's with a mask's added) through the three stages of `finish`.
+#[derive(Default)]
+struct Slot {
+    lin: Option<(Params, Rgb32FImage)>,
+    aux: Aux,
+    tone: Option<(Params, Rgb32FImage)>,
+    out: Option<((Params, bool), Rgb32FImage)>,
+}
+
+impl Slot {
+    fn bytes(&self) -> usize {
+        let img = |i: &Rgb32FImage| i.len() * 4;
+        self.lin.as_ref().map_or(0, |l| img(&l.1)) + self.aux.bytes() + self.tone.as_ref().map_or(0, |t| img(&t.1)) + self.out.as_ref().map_or(0, |o| img(&o.1))
+    }
+}
+
+/// How many times each stage ran in the last `render_cached` (for tests and the benchmark).
+#[derive(Default, Clone, Copy, PartialEq, Debug)]
+pub struct Ran {
+    pub base: u32,
+    pub neg: u32,
+    pub lin: u32,
+    pub tone: u32,
+    pub detail: u32,
+    pub weights: u32,
+}
+
+/// Results of a render's stages, kept between renders of the same picture so the next one redoes only the
+/// stages after the first whose settings changed: dragging Sharpening reruns the detail stage alone, Contrast the
+/// tone stage and detail, Exposure everything after the geometry. The picture a cached render makes is the
+/// same, bit for bit, as `render_window`'s: every stage runs the same code on a copy of the stage before.
+///
+/// Costs memory (up to seven copies of the picture per set of settings), so it is for the preview sizes and the
+/// 1:1 window, not for exports.
+#[derive(Default)]
+pub struct Cache {
+    /// The picture the stages were made from, its scale and window. Holding the picture keeps its address from
+    /// being reused by another one while this cache could mistake it.
+    src: Option<(std::sync::Arc<Rgb32FImage>, u32, Option<Window>)>,
+    base: Option<(Params, Rgb32FImage)>,
+    neg: Option<(Params, Rgb32FImage)>,
+    /// The photo's own settings, then one per mask that shows.
+    slots: Vec<Slot>,
+    weights: Vec<Option<(WeightsKey, Vec<f32>)>>,
+    /// The photo with its masks blended in, and with its border: only when there are any.
+    blend: Option<Rgb32FImage>,
+    bordered: Option<Rgb32FImage>,
+    /// Counts the finished global renders, for mask shapes that read the picture.
+    shown: u64,
+    pub ran: Ran,
+}
+
+/// Most memory a cache keeps for masks' in-between stages (their finished pictures are always kept).
+const CACHE_MASK_BUDGET: usize = 384 << 20;
+
+/// A copy of `from` in the buffer `old` held when it is the same size (its memory is already mapped: a fresh
+/// buffer this size costs about as much in page faults as the copy itself), copied on every core.
+fn copy_reusing<K>(old: Option<(K, Rgb32FImage)>, from: &Rgb32FImage) -> Rgb32FImage {
+    let mut img = match old {
+        Some((_, i)) if i.dimensions() == from.dimensions() => i,
+        _ => Rgb32FImage::new(from.width(), from.height()),
+    };
+    img.par_chunks_mut(1 << 16).zip(from.par_chunks(1 << 16)).for_each(|(o, s)| o.copy_from_slice(s));
+    img
+}
+
+impl Cache {
+    /// Forget everything (and free it): for when the photo is closed.
+    pub fn clear(&mut self) {
+        *self = Cache::default();
+    }
+
+    /// Memory held, in bytes.
+    #[cfg(test)]
+    pub fn bytes(&self) -> usize {
+        let img = |i: &Rgb32FImage| i.len() * 4;
+        self.base.as_ref().map_or(0, |b| img(&b.1)) + self.neg.as_ref().map_or(0, |b| img(&b.1)) + self.slots.iter().map(Slot::bytes).sum::<usize>()
+            + self.weights.iter().flatten().map(|w| w.1.len() * 4).sum::<usize>() + self.blend.as_ref().map_or(0, img) + self.bordered.as_ref().map_or(0, img)
+    }
+}
+
+/// `finish` for one set of settings, starting from the first stage whose settings differ from what `slot`
+/// holds. `input` is the picture after geometry and the negative conversion. True when the result is new.
+fn finish_cached(slot: &mut Slot, input: &Rgb32FImage, p: &Params, k: &StageKeys, at: Place, keep_gamut: bool, ran: &mut Ran) -> bool {
+    if slot.out.as_ref().is_some_and(|o| o.0.0 == k.out && o.0.1 == keep_gamut && o.1.dimensions() == input.dimensions()) {
+        return false;
+    }
+    if !slot.tone.as_ref().is_some_and(|t| t.0 == k.tone) {
+        if !slot.lin.as_ref().is_some_and(|l| l.0 == k.lin) {
+            let mut img = copy_reusing(slot.lin.take(), input);
+            slot.aux = Aux::default();
+            linear_stage(&mut img, p, at);
+            slot.lin = Some((k.lin.clone(), img));
+            ran.lin += 1;
+        }
+        let lin = &slot.lin.as_ref().expect("made above").1;
+        slot.aux.fill(lin, p, at);
+        let mut img = copy_reusing(slot.tone.take(), lin);
+        tone_stage(&mut img, &slot.aux, p, at);
+        slot.tone = Some((k.tone.clone(), img));
+        ran.tone += 1;
+    }
+    let mut img = copy_reusing(slot.out.take(), &slot.tone.as_ref().expect("made above").1);
+    detail_stage(&mut img, p, at.scale, keep_gamut);
+    slot.out = Some(((k.out.clone(), keep_gamut), img));
+    ran.detail += 1;
+    true
+}
+
+/// `render_window`, keeping each stage's result in `cache` and starting from the first stage that the change
+/// since the last call touches. The same picture as `render_window(src, p, scale, win)`, bit for bit. The
+/// result stays in the cache: copy it to change it.
+pub fn render_cached<'c>(src: &std::sync::Arc<Rgb32FImage>, p: &Params, scale: f32, win: Option<Window>, cache: &'c mut Cache) -> &'c Rgb32FImage {
+    let migrated;
+    let p = if p.grads.is_empty() && p.brushes.is_empty() {
+        p
+    } else {
+        let mut q = p.clone();
+        q.migrate();
+        migrated = q;
+        &migrated
+    };
+    if !cache.src.as_ref().is_some_and(|(s, sc, w)| std::sync::Arc::ptr_eq(s, src) && *sc == scale.to_bits() && *w == win) {
+        cache.clear();
+        cache.src = Some((src.clone(), scale.to_bits(), win));
+    }
+    let mut ran = Ran::default();
+    let (full_w, full_h) = output_size(src.width(), src.height(), p);
+    let at = Place { scale, full: (full_w, full_h), off: win.map_or((0, 0), |v| (v[0] as usize, v[1] as usize)) };
+    let keep_gamut = KEEP_GAMUT.with(|k| k.get());
+    let keys = p.stage_keys();
+    let Cache { base, neg, slots, weights, blend, bordered, shown, .. } = cache;
+    if !base.as_ref().is_some_and(|b| b.0 == keys.base) {
+        *base = None;
+        *base = Some((keys.base.clone(), heal_window(src, p, win, (full_w, full_h))));
+        ran.base += 1;
+    }
+    let geo = &base.as_ref().expect("made above").1;
+    let input = if p.neg.enabled {
+        if !neg.as_ref().is_some_and(|n| n.0 == keys.neg) {
+            let mut img = copy_reusing(neg.take(), geo);
+            negative::convert(&mut img, &p.neg);
+            *neg = Some((keys.neg.clone(), img));
+            ran.neg += 1;
+        }
+        &neg.as_ref().expect("made above").1
+    } else {
+        *neg = None;
+        geo
+    };
+    let masks: Vec<&Mask> = p.masks.iter().filter(|m| !m.hidden && !m.parts.is_empty() && m.opacity > 0.0).collect();
+    slots.resize_with(1 + masks.len(), Slot::default);
+    weights.resize_with(masks.len(), || None);
+    if finish_cached(&mut slots[0], input, p, &keys, at, keep_gamut, &mut ran) {
+        *shown += 1;
+    }
+    let (first, rest) = slots.split_at_mut(1);
+    let global = &first[0].out.as_ref().expect("finished above").1;
+    let mut result = global;
+    if masks.is_empty() {
+        *blend = None;
+    } else {
+        // Each mask: the photo rendered with the mask's settings, blended in where the mask is on.
+        let mut img = match blend.take() {
+            Some(mut b) if b.dimensions() == global.dimensions() => {
+                b.par_chunks_mut(1 << 16).zip(global.par_chunks(1 << 16)).for_each(|(o, s)| o.copy_from_slice(s));
+                b
+            }
+            _ => global.clone(),
+        };
+        for (i, m) in masks.iter().enumerate() {
+            let reads_shown = m.parts.iter().any(|part| match &part.shape {
+                Shape::Luminance { .. } | Shape::Color { .. } => true,
+                Shape::Brush { dabs } => dabs.iter().any(|d| d[3].abs() > 1.5),
+                _ => false,
+            });
+            let wk = WeightsKey { parts: m.parts.clone(), feather: m.feather, opacity: m.opacity, invert: m.invert, crop: crop_of(p), at, shown: if reads_shown { *shown } else { 0 } };
+            if !weights[i].as_ref().is_some_and(|w| w.0 == wk && w.1.len() == global.len() / 3) {
+                weights[i] = None;
+                weights[i] = Some((wk, mask_weights(m, p, global, (full_w, full_h), at.off)));
+                ran.weights += 1;
+            }
+            let wts = &weights[i].as_ref().expect("made above").1;
+            if wts.iter().all(|v| *v <= 0.0) {
+                continue;
+            }
+            let q = p.with_mask(&m.adj);
+            finish_cached(&mut rest[i], input, &q, &q.stage_keys(), at, keep_gamut, &mut ran);
+            let alt = &rest[i].out.as_ref().expect("finished above").1;
+            px3_mut(&mut img).par_iter_mut().zip(px3(alt).par_iter()).zip(wts.par_iter()).for_each(|((o, a), w)| {
+                for k in 0..3 {
+                    o[k] += (a[k] - o[k]) * w;
+                }
+            });
+        }
+        *blend = Some(img);
+        result = blend.as_ref().expect("set above");
+        // Masks' in-between stages are the first to go when the cache grows large; their finished pictures stay.
+        let mut held: usize = rest.iter().map(Slot::bytes).sum();
+        for s in rest.iter_mut().rev() {
+            if held <= CACHE_MASK_BUDGET {
+                break;
+            }
+            let before = s.bytes();
+            (s.lin, s.tone, s.aux) = (None, None, Aux::default());
+            held -= before - s.bytes();
+        }
+    }
+    let b = &p.border;
+    if win.is_none() && !(b.width <= 0.0 && b.aspect <= 0.0 && b.caption.trim().is_empty()) {
+        *bordered = Some(add_border(result.clone(), b));
+        result = bordered.as_ref().expect("set above");
+    } else {
+        *bordered = None;
+    }
+    cache.ran = ran;
+    result
+}
+
 /// How strongly mask `m` applies at each pixel of a render (0–1), given that render's global result `shown`
 /// (display values; luminance and colour ranges are read from it). `full` is the whole output's size and
 /// `off` where this render sits in it.
@@ -1793,12 +2076,35 @@ fn cam_gain(cc: &[[f32; 2]], y: f32) -> f32 {
     (a[1] + (b[1] - a[1]) * (y - a[0]) / (b[0] - a[0])) / y
 }
 
+/// Where a render sits in the whole output: this image's scale (its width / the full-resolution width), the
+/// whole output's size, and this image's place in it (they differ from the image's own only for a 1:1 window).
+#[derive(Clone, Copy, PartialEq)]
+struct Place {
+    scale: f32,
+    full: (u32, u32),
+    off: (usize, usize),
+}
+
 /// Everything after geometry and negative conversion, for one set of settings: tone, colour, effects, detail.
+/// Three stages, each reading only the one before, so a cached render (`render_cached`) can start from the
+/// first whose settings changed.
 fn finish(mut img: Rgb32FImage, p: &Params, scale: f32, full: (u32, u32), off: (usize, usize)) -> Rgb32FImage {
-    let (full_w, full_h) = full;
-    let (x0, y0) = off;
+    let at = Place { scale, full, off };
+    linear_stage(&mut img, p, at);
+    let mut aux = Aux::default();
+    aux.fill(&img, p, at);
+    tone_stage(&mut img, &aux, p, at);
+    detail_stage(&mut img, p, scale, KEEP_GAMUT.with(|k| k.get()));
+    img
+}
+
+/// Stage 1, on linear light: white balance, exposure, the camera's curve and profile, calibration, manual lens
+/// vignetting and black and white, then halation.
+fn linear_stage(img: &mut Rgb32FImage, p: &Params, at: Place) {
+    let ((full_w, full_h), (x0, y0)) = (at.full, at.off);
     let (w, h) = (img.width() as usize, img.height() as usize);
     let (big_w, big_h) = (full_w as f32, full_h as f32);
+    let img: &mut [f32] = img;
 
     // Linear stage: white balance, calibration, exposure, manual lens vignetting.
     let ev = 2f32.powf(p.exposure);
@@ -1842,35 +2148,74 @@ fn finish(mut img: Rgb32FImage, p: &Params, scale: f32, full: (u32, u32), off: (
 
     // Halation: highlights above the threshold, blurred wide and added back as a red-orange glow.
     if p.hal_amt > 0.0 && p.hal_film {
-        crate::film::halation(img.as_mut(), w, h, big_w.max(big_h), p);
+        crate::film::halation(img, w, h, big_w.max(big_h), p);
     } else if p.hal_amt > 0.0 {
         let t = 0.15 + p.hal_thr / 100.0 * 0.85;
-        let hi: Vec<f32> = px3(&img).par_iter().map(|c| (luma(*c) - t).max(0.0)).collect();
+        let hi: Vec<f32> = px3(img).par_iter().map(|c| (luma(*c) - t).max(0.0)).collect();
         let sigma = big_w.max(big_h) * (0.002 + p.hal_size / 100.0 * 0.02);
         let (near, far) = (blur(&hi, w, h, sigma * 0.4), blur(&hi, w, h, sigma));
         let k = p.hal_amt / 100.0 * 3.0;
-        px3_mut(&mut img).par_iter_mut().enumerate().for_each(|(i, px)| {
+        px3_mut(img).par_iter_mut().enumerate().for_each(|(i, px)| {
             let g = (near[i] * 0.4 + far[i] * 0.6) * k;
             px[0] += g;
             px[1] += g * 0.22;
             px[2] += g * 0.06;
         });
     }
+}
 
-    // Local-contrast inputs (only computed when used).
-    let lp: Vec<f32> = if p.clarity != 0.0 || p.texture != 0.0 {
-        let mut lp: Vec<f32> = px3(&img).par_iter().map(|c| luma(*c)).collect();
-        lp.par_chunks_mut(1 << 12).for_each(|c| fpow_slice(c, 1.0 / 2.2));
-        lp
-    } else {
-        vec![]
-    };
-    let big = (p.clarity != 0.0).then(|| blur(&lp, w, h, big_w.max(big_h) / 60.0));
-    let small = (p.texture != 0.0).then(|| blur(&lp, w, h, 4.0 * scale.max(0.25)));
-    let haze = (p.dehaze != 0.0).then(|| {
-        let dark: Vec<f32> = px3(&img).par_iter().map(|c| c[0].min(c[1]).min(c[2])).collect();
-        blur(&dark, w, h, big_w.max(big_h) / 80.0)
-    });
+/// The blurred planes the tone stage reads, made from the linear stage's result: perceptual luminance and its
+/// wide and narrow blurs (Clarity, Texture), and the blurred dark channel (Dehaze).
+#[derive(Default)]
+struct Aux {
+    lp: Option<Vec<f32>>,
+    big: Option<Vec<f32>>,
+    small: Option<Vec<f32>>,
+    haze: Option<Vec<f32>>,
+}
+
+impl Aux {
+    /// Make what `p` needs and isn't here yet (only computed when used). What is here already was made from
+    /// the same `img`: the planes depend on which of the three settings are on, not on their amounts.
+    fn fill(&mut self, img: &Rgb32FImage, p: &Params, at: Place) {
+        let (w, h) = (img.width() as usize, img.height() as usize);
+        let (big_w, big_h) = (at.full.0 as f32, at.full.1 as f32);
+        let scale = at.scale;
+        if (p.clarity != 0.0 || p.texture != 0.0) && self.lp.is_none() {
+            let mut lp: Vec<f32> = px3(img).par_iter().map(|c| luma(*c)).collect();
+            lp.par_chunks_mut(1 << 12).for_each(|c| fpow_slice(c, 1.0 / 2.2));
+            self.lp = Some(lp);
+        }
+        if p.clarity != 0.0 && self.big.is_none() {
+            self.big = Some(blur(self.lp.as_deref().unwrap_or(&[]), w, h, big_w.max(big_h) / 60.0));
+        }
+        if p.texture != 0.0 && self.small.is_none() {
+            self.small = Some(blur(self.lp.as_deref().unwrap_or(&[]), w, h, 4.0 * scale.max(0.25)));
+        }
+        if p.dehaze != 0.0 && self.haze.is_none() {
+            let dark: Vec<f32> = px3(img).par_iter().map(|c| c[0].min(c[1]).min(c[2])).collect();
+            self.haze = Some(blur(&dark, w, h, big_w.max(big_h) / 80.0));
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        [&self.lp, &self.big, &self.small, &self.haze].into_iter().flatten().map(|v| v.len() * 4).sum()
+    }
+}
+
+/// Stage 2: tone, local contrast, colour, the display encode, curves, mixer, grading, LUT, vignette and grain,
+/// from linear light to display values. `aux` was filled for `p` from this same `img`.
+fn tone_stage(img: &mut Rgb32FImage, aux: &Aux, p: &Params, at: Place) {
+    let ((full_w, full_h), (x0, y0), scale) = (at.full, at.off, at.scale);
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let (big_w, big_h) = (full_w as f32, full_h as f32);
+    let (cx, cy) = (big_w / 2.0, big_h / 2.0);
+    let img: &mut [f32] = img;
+    // A plane left from when its setting was on is not used once it is off.
+    let lp: &[f32] = if p.clarity != 0.0 || p.texture != 0.0 { aux.lp.as_deref().unwrap_or(&[]) } else { &[] };
+    let big: Option<&[f32]> = if p.clarity != 0.0 { aux.big.as_deref() } else { None };
+    let small: Option<&[f32]> = if p.texture != 0.0 { aux.small.as_deref() } else { None };
+    let haze: Option<&[f32]> = if p.dehaze != 0.0 { aux.haze.as_deref() } else { None };
     let curves = curve_tables(p);
     let lut = (!p.lut.is_empty() && p.lut_amt > 0.0).then(|| load_cube(&p.lut)).flatten();
 
@@ -1915,8 +2260,8 @@ fn finish(mut img: Rgb32FImage, p: &Params, scale: f32, full: (u32, u32), off: (
                 prm[128 + k * 256..128 + (k + 1) * 256].copy_from_slice(&t[k]);
             }
         }
-        let lpo = (big.is_some() || small.is_some()).then_some(lp.as_slice());
-        crate::gpu::tone_stage(img.as_mut(), w, y0 as f32, [lpo, big.as_deref(), small.as_deref(), haze.as_deref()], prm)
+        let lpo = (big.is_some() || small.is_some()).then_some(lp);
+        crate::gpu::tone_stage(img, w, y0 as f32, [lpo, big.as_deref(), small.as_deref(), haze.as_deref()], prm)
     };
     if !on_gpu {
     // The same per-pixel maths as before, in blocks of pixels with one step at a time, so that the steps without
@@ -2106,13 +2451,16 @@ fn finish(mut img: Rgb32FImage, p: &Params, scale: f32, full: (u32, u32), off: (
     });
     }
     }
-    crate::film::grain(img.as_mut(), w, (x0, y0), big_w.max(big_h), p);
+    crate::film::grain(img, w, (x0, y0), big_w.max(big_h), p);
+}
 
-    detail(&mut img, p, scale);
-    // A wide-gamut export keeps the negative channels (`colour::to_space` maps them into its gamut).
-    let lo = if KEEP_GAMUT.with(|k| k.get()) { -1.0 } else { 0.0 };
+/// Stage 3: noise reduction, defringe and sharpening on the display-encoded image, then the clip to the
+/// displayable range. `keep_gamut` (a wide-gamut export) keeps the negative channels: `colour::to_space` maps
+/// them into its gamut.
+fn detail_stage(img: &mut Rgb32FImage, p: &Params, scale: f32, keep_gamut: bool) {
+    detail(img, p, scale);
+    let lo = if keep_gamut { -1.0 } else { 0.0 };
     img.par_chunks_mut(1 << 16).for_each(|c| c.iter_mut().for_each(|v| *v = v.clamp(lo, 1.0)));
-    img
 }
 
 thread_local! {
@@ -3007,5 +3355,272 @@ mod edge_fuzz {
                 }
             }
         }
+    }
+}
+
+/// The stage cache must never show a stale picture: whatever changes, a cached render is the plain render.
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use serde_json::Value;
+    use std::sync::Arc;
+
+    fn picture() -> Arc<Rgb32FImage> {
+        // Gradients, a bright lamp (halation), texture (sharpening, clarity), a dust speck (healing).
+        Arc::new(Rgb32FImage::from_fn(96, 64, |x, y| {
+            let (u, v) = (x as f32 / 96.0, y as f32 / 64.0);
+            let lamp = if (x as i32 - 70).pow(2) + (y as i32 - 20).pow(2) < 16 { 3.0 } else { 0.0 };
+            let tex = ((x * 7 + y * 13) % 11) as f32 / 110.0;
+            let dust = if (40..43).contains(&x) && (30..33).contains(&y) { 0.0 } else { 1.0 };
+            image::Rgb([(0.05 + u * 0.6 + tex + lamp) * dust, (0.08 + v * 0.5 + tex * 0.5 + lamp) * dust, (0.3 - u * 0.2 + v * 0.3 + lamp) * dust])
+        }))
+    }
+
+    fn cube() -> String {
+        let path = std::env::temp_dir().join(format!("ferrotype-cache-test-{}.cube", std::process::id()));
+        let mut text = String::from("LUT_3D_SIZE 2\n");
+        for b in 0..2 {
+            for g in 0..2 {
+                for r in 0..2 {
+                    text += &format!("{} {} {}\n", r as f32 * 0.9, g as f32 * 0.8 + 0.1, b);
+                }
+            }
+        }
+        std::fs::write(&path, text).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    /// An edit with every stage busy: geometry, healing, halation, local contrast, colour, grain, detail, masks.
+    fn busy() -> Params {
+        let mut p = Params::default();
+        (p.temp, p.tint, p.exposure, p.contrast, p.highlights, p.shadows, p.whites, p.blacks) = (6100.0, 8.0, 0.4, 20.0, -30.0, 25.0, 8.0, -6.0);
+        (p.texture, p.clarity, p.dehaze, p.vibrance, p.saturation) = (20.0, 30.0, 15.0, 20.0, 5.0);
+        (p.c_hi, p.c_li, p.c_da, p.c_sh) = (5.0, -6.0, 7.0, -8.0);
+        p.hsl[0] = [10.0, 10.0, -5.0];
+        p.hsl[5] = [-12.0, 20.0, 6.0];
+        p.grade[0] = [200.0, 20.0, 4.0];
+        p.grade[3] = [40.0, 10.0, -3.0];
+        (p.sh_amt, p.sh_mask, p.nr_lum, p.nr_col, p.o_fringe) = (60.0, 20.0, 30.0, 25.0, 10.0);
+        (p.o_dist, p.o_vig, p.t_vert, p.t_hor, p.t_rot, p.t_scale) = (6.0, 10.0, 4.0, -3.0, 2.0, 104.0);
+        p.crop = [0.04, 0.03, 0.05, 0.02];
+        (p.vig, p.vig_round, p.vig_hi, p.gr_amt, p.hal_amt) = (-20.0, 10.0, 20.0, 30.0, 30.0);
+        p.curves[0] = vec![[0.0, 0.03], [0.5, 0.56], [1.0, 0.97]];
+        p.curves[2] = vec![[0.0, 0.0], [0.4, 0.45], [1.0, 1.0]];
+        (p.cal_sh, p.cal) = (5.0, [[4.0, 6.0], [-3.0, 5.0], [2.0, -4.0]]);
+        p.cam_curve = vec![[0.01, 0.012], [0.1, 0.16], [0.5, 0.7], [1.0, 1.0]];
+        p.profile = Some(crate::calib::ColorProfile { name: "t".into(), m: [[1.02, -0.01, -0.01], [0.01, 0.97, 0.02], [0.0, 0.03, 0.97]] });
+        p.spots = vec![Spot { x: 0.43, y: 0.49, r: 0.04, sx: 0.55, sy: 0.6, ..Default::default() }];
+        p.border = Border { width: 3.0, white: true, aspect: 0.0, caption: String::new() };
+        p.masks = vec![
+            Mask { parts: vec![MaskPart { shape: Shape::Linear { a: [0.5, 0.1], b: [0.5, 0.9] }, op: MaskOp::Add, invert: false }], adj: Params { exposure: 0.8, contrast: 10.0, ..Default::default() }, feather: 10.0, ..Default::default() },
+            Mask { parts: vec![MaskPart { shape: Shape::Luminance { lo: 0.3, hi: 0.8, soft: 0.1 }, op: MaskOp::Add, invert: false }, MaskPart { shape: Shape::Radial { c: [0.6, 0.5], rx: 0.3, ry: 0.2, angle: 10.0, feather: 40.0 }, op: MaskOp::Intersect, invert: false }], adj: Params { saturation: 30.0, sh_amt: 70.0, temp: 5200.0, ..Default::default() }, opacity: 80.0, ..Default::default() },
+        ];
+        p
+    }
+
+    /// Every way to change one thing in `v`: each number moved, each switch flipped, each text and empty value
+    /// replaced, each list one longer and one shorter. With the path of what changed.
+    fn changes(v: &Value, path: &str, out: &mut Vec<(String, Value)>, root: &Value) {
+        let put = |new: Value| {
+            let mut r = root.clone();
+            *r.pointer_mut(path).unwrap() = new;
+            r
+        };
+        match v {
+            Value::Number(n) => {
+                let x = n.as_f64().unwrap();
+                let moved = if n.is_f64() { serde_json::json!(if x.abs() <= 1.0 { x + 0.07 } else { x * 1.1 + 1.0 }) } else { serde_json::json!(n.as_i64().unwrap() + 1) };
+                out.push((path.into(), put(moved)));
+            }
+            Value::Bool(b) => out.push((path.into(), put(Value::Bool(!b)))),
+            Value::String(s) => {
+                for t in ["x", "colour", "cubic", "Frontier", "Linear", "ektar100", "hp5"] {
+                    if t != s {
+                        out.push((format!("{path}={t}"), put(Value::String(t.into()))));
+                    }
+                }
+            }
+            Value::Null => {
+                out.push((format!("{path}=base"), put(serde_json::json!([0.8, 0.5, 0.3]))));
+                out.push((format!("{path}=levels"), put(serde_json::json!([[0.1, 1.2], [0.2, 1.4], [0.3, 1.6]]))));
+            }
+            Value::Array(a) => {
+                for (i, e) in a.iter().enumerate() {
+                    changes(e, &format!("{path}/{i}"), out, root);
+                }
+                if let Some(first) = a.first() {
+                    let mut longer = a.clone();
+                    longer.push(first.clone());
+                    out.push((format!("{path}+"), put(Value::Array(longer))));
+                    out.push((format!("{path}-"), put(Value::Array(a[..a.len() - 1].to_vec()))));
+                }
+            }
+            Value::Object(o) => {
+                for (k, e) in o {
+                    changes(e, &format!("{path}/{k}"), out, root);
+                }
+            }
+        }
+    }
+
+    fn same(a: &Rgb32FImage, b: &Rgb32FImage) -> bool {
+        a.dimensions() == b.dimensions() && a.as_raw().iter().zip(b.as_raw()).all(|(x, y)| x.to_bits() == y.to_bits())
+    }
+
+    /// From `start`, change each setting in turn and back, rendering through one cache all the way: every
+    /// cached picture must be the plain render's, bit for bit.
+    fn sweep(start: &Params, scale: f32, win: Option<Window>) -> usize {
+        let src = picture();
+        let mut cache = Cache::default();
+        let root = serde_json::to_value(start).unwrap();
+        let mut list = vec![];
+        changes(&root, "", &mut list, &root);
+        let plain0 = render_window(&src, start, scale, win);
+        let mut tried = 0;
+        for (what, v) in list {
+            // Not every edit of the saved form is a valid setting (an unknown film type, say): those are skipped.
+            let Ok(q) = serde_json::from_value::<Params>(v) else { continue };
+            if q == *start {
+                continue;
+            }
+            // Old-style filters only render as the masks they become; a window can't analyse a negative.
+            if !q.grads.is_empty() || !q.brushes.is_empty() {
+                continue;
+            }
+            let cached = render_cached(&src, &q, scale, win, &mut cache).clone();
+            assert!(same(&cached, &render_window(&src, &q, scale, win)), "stale after changing {what}");
+            let back = render_cached(&src, start, scale, win, &mut cache).clone();
+            assert!(same(&back, &plain0), "stale after changing {what} back");
+            tried += 1;
+        }
+        tried
+    }
+
+    #[test]
+    fn cached_render_is_the_plain_render_whatever_changes() {
+        let mut p = busy();
+        p.lut = cube();
+        p.lut_amt = 60.0;
+        assert!(sweep(&p, 0.5, None) > 250);
+        // Film-layer grain and halation, AgX, black and white, luminosity curve, no masks, no border.
+        let mut f = busy();
+        (f.gr_type, f.hal_film, f.hal_remjet, f.agx, f.bw, f.curve_lum) = (crate::film::GrainType::Colour, true, false, true, true, true);
+        f.bw_mix[2] = 30.0;
+        (f.masks, f.border) = (vec![], Border::default());
+        assert!(sweep(&f, 1.0, None) > 150);
+        // A plain unedited photo.
+        assert!(sweep(&Params::default(), 1.0, None) > 150);
+        let _ = std::fs::remove_file(cube());
+    }
+
+    #[test]
+    fn cached_negative_is_the_plain_render_whatever_changes() {
+        let mut n = Params::default();
+        n.neg.enabled = true;
+        (n.neg.density, n.neg.contrast, n.neg.cy, n.neg.print_exp) = (10.0, 15.0, 8.0, 0.3);
+        n.neg.greys = vec![[0.4, 0.3, 0.2], [0.2, 0.12, 0.07]];
+        (n.exposure, n.contrast, n.clarity) = (0.2, 10.0, 15.0);
+        n.spots = vec![Spot { x: 0.43, y: 0.49, r: 0.04, sx: 0.55, sy: 0.6, ..Default::default() }];
+        assert!(sweep(&n, 0.5, None) > 150);
+        // Roll lock (base and levels set), as a 1:1 window needs.
+        (n.neg.base, n.neg.levels) = (Some([0.9, 0.6, 0.4]), Some([[0.05, 1.3], [0.1, 1.5], [0.2, 1.8]]));
+        assert!(sweep(&n, 1.0, Some([20, 10, 50, 40])) > 150);
+    }
+
+    #[test]
+    fn cached_window_is_the_plain_window_whatever_changes() {
+        assert!(sweep(&busy(), 1.0, Some([30, 12, 40, 36])) > 250);
+    }
+
+    #[test]
+    fn cache_reruns_only_the_stages_a_change_touches() {
+        let src = picture();
+        let mut c = Cache::default();
+        let mut p = Params { clarity: 20.0, hal_amt: 20.0, t_rot: 1.0, ..Default::default() };
+        let run = |p: &Params, c: &mut Cache| {
+            let out = render_cached(&src, p, 1.0, None, c).clone();
+            assert!(same(&out, &render(&src, p, 1.0)));
+            c.ran
+        };
+        assert_eq!(run(&p, &mut c), Ran { base: 1, neg: 0, lin: 1, tone: 1, detail: 1, weights: 0 });
+        // Nothing changed, or only what no render reads: nothing runs.
+        assert_eq!(run(&p, &mut c), Ran::default());
+        (p.rating, p.flag, p.label, p.keywords, p.title) = (4, 1, 2, vec!["a".into()], "t".into());
+        assert_eq!(run(&p, &mut c), Ran::default());
+        p.sh_amt = 80.0;
+        assert_eq!(run(&p, &mut c), Ran { detail: 1, ..Default::default() });
+        p.contrast = 30.0;
+        assert_eq!(run(&p, &mut c), Ran { tone: 1, detail: 1, ..Default::default() });
+        p.clarity = 45.0;
+        assert_eq!(run(&p, &mut c), Ran { tone: 1, detail: 1, ..Default::default() });
+        p.vig = -30.0;
+        assert_eq!(run(&p, &mut c), Ran { tone: 1, detail: 1, ..Default::default() });
+        p.exposure = 0.5;
+        assert_eq!(run(&p, &mut c), Ran { lin: 1, tone: 1, detail: 1, ..Default::default() });
+        p.hal_size = 60.0;
+        assert_eq!(run(&p, &mut c), Ran { lin: 1, tone: 1, detail: 1, ..Default::default() });
+        p.t_rot = 2.0;
+        assert_eq!(run(&p, &mut c), Ran { base: 1, lin: 1, tone: 1, detail: 1, ..Default::default() });
+        p.neg.enabled = true;
+        assert_eq!(run(&p, &mut c), Ran { neg: 1, lin: 1, tone: 1, detail: 1, ..Default::default() });
+        p.neg.density = 20.0;
+        assert_eq!(run(&p, &mut c), Ran { neg: 1, lin: 1, tone: 1, detail: 1, ..Default::default() });
+        p.contrast = 10.0;
+        assert_eq!(run(&p, &mut c), Ran { tone: 1, detail: 1, ..Default::default() });
+        // A border is added to the finished picture: no stage runs.
+        p.border.width = 4.0;
+        assert_eq!(run(&p, &mut c), Ran::default());
+    }
+
+    #[test]
+    fn dragging_a_masks_setting_leaves_the_rest_alone() {
+        let src = picture();
+        let mut c = Cache::default();
+        let part = |shape: Shape| vec![MaskPart { shape, op: MaskOp::Add, invert: false }];
+        let mut p = Params { contrast: 10.0, ..Default::default() };
+        p.masks = vec![
+            Mask { parts: part(Shape::Linear { a: [0.5, 0.0], b: [0.5, 1.0] }), adj: Params { exposure: 0.5, ..Default::default() }, ..Default::default() },
+            Mask { parts: part(Shape::Luminance { lo: 0.2, hi: 0.9, soft: 0.1 }), adj: Params { saturation: 20.0, ..Default::default() }, ..Default::default() },
+        ];
+        let run = |p: &Params, c: &mut Cache| {
+            let out = render_cached(&src, p, 1.0, None, c).clone();
+            assert!(same(&out, &render(&src, p, 1.0)));
+            c.ran
+        };
+        assert_eq!(run(&p, &mut c), Ran { base: 1, neg: 0, lin: 3, tone: 3, detail: 3, weights: 2 });
+        // One mask's own setting: that mask alone, from the stage the setting belongs to.
+        p.masks[0].adj.exposure = 0.9;
+        assert_eq!(run(&p, &mut c), Ran { lin: 1, tone: 1, detail: 1, ..Default::default() });
+        p.masks[1].adj.saturation = 35.0;
+        assert_eq!(run(&p, &mut c), Ran { tone: 1, detail: 1, ..Default::default() });
+        // Moving a mask: its weights only.
+        p.masks[0].parts = part(Shape::Linear { a: [0.4, 0.0], b: [0.6, 1.0] });
+        assert_eq!(run(&p, &mut c), Ran { weights: 1, ..Default::default() });
+        // A setting of the whole photo: every set of settings, and the mask that reads the picture.
+        p.contrast = 25.0;
+        assert_eq!(run(&p, &mut c), Ran { tone: 3, detail: 3, weights: 1, ..Default::default() });
+        // Hiding a mask drops it.
+        p.masks[0].hidden = true;
+        let _ = run(&p, &mut c);
+        assert_eq!(c.slots.len(), 2);
+    }
+
+    #[test]
+    fn cache_starts_again_for_another_picture() {
+        let (a, b) = (picture(), Arc::new(Rgb32FImage::from_pixel(96, 64, image::Rgb([0.2, 0.3, 0.4]))));
+        let p = Params { exposure: 0.3, ..Default::default() };
+        let mut c = Cache::default();
+        let first = render_cached(&a, &p, 1.0, None, &mut c).clone();
+        // Same size and settings, another picture (and another scale, another window): nothing is reused.
+        assert!(same(&render_cached(&b, &p, 1.0, None, &mut c).clone(), &render(&b, &p, 1.0)));
+        assert_eq!(c.ran.base, 1);
+        assert!(same(&render_cached(&a, &p, 1.0, None, &mut c).clone(), &first));
+        assert!(same(&render_cached(&a, &p, 0.5, None, &mut c).clone(), &render(&a, &p, 0.5)));
+        assert_eq!(c.ran.base, 1);
+        assert!(same(&render_cached(&a, &p, 0.5, Some([8, 8, 40, 30]), &mut c).clone(), &render_window(&a, &p, 0.5, Some([8, 8, 40, 30]))));
+        assert_eq!(c.ran.base, 1);
+        assert!(c.bytes() > 0);
+        c.clear();
+        assert_eq!(c.bytes(), 0);
     }
 }
