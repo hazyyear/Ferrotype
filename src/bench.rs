@@ -206,6 +206,10 @@ fn bench_all() {
         }
         // Opening a photo: nothing kept yet.
         b.case("first frame, 1400 heavy", || frame(&prev, &ph, &mut develop::Cache::default()), |r| r.check());
+        // Stepping to the next photo: nothing kept of this picture, but the buffers of the one before.
+        let twins = [prev.clone(), Arc::new(prev.as_ref().clone())];
+        let mut c = develop::Cache::default();
+        b.steps("first frame of the next photo, 1400 heavy", |i| frame(&twins[i % 2], &ph, &mut c), |r| r.check());
     }
 
     // Building blocks, on a full-size luminance plane.

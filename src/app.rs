@@ -1180,9 +1180,10 @@ impl App {
     /// Free the render stages kept for the photo being left (a cache also starts again by itself when it is
     /// handed another picture; this gives the memory back sooner). One still in use by a render is left to that.
     fn drop_stages(&self) {
-        for c in &self.caches {
+        for (i, c) in self.caches.iter().enumerate() {
             if let Ok(mut c) = c.try_lock() {
-                c.clear();
+                // The preview's and the draft's buffers serve the next photo; the 1:1 window's are freed.
+                if i < 2 { c.recycle() } else { c.clear() }
             }
         }
     }

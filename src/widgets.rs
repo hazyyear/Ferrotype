@@ -583,12 +583,27 @@ pub fn histogram(ui: &mut Ui, bins: &[[f32; 128]; 3]) {
 }
 
 pub fn histogram_bins(img: &image::Rgb32FImage) -> [[f32; 128]; 3] {
-    let mut raw = [[0f32; 128]; 3];
-    for px in img.chunks(3).step_by(2) {
-        for c in 0..3 {
-            raw[c][((px[c] * 127.99) as usize).min(127)] += 1.0;
+    // Every second pixel, counted on every core. A part holds an even number of pixels, so the same pixels are
+    // counted as in one pass over the picture. The counts are whole numbers; as `f32` they stop at 2^24, as
+    // adding one at a time did.
+    use rayon::prelude::*;
+    let counts = img.par_chunks(3 * 2 * 8192).map(|part| {
+        let mut n = [[0u32; 128]; 3];
+        for px in part.chunks(3).step_by(2) {
+            for c in 0..3 {
+                n[c][((px[c] * 127.99) as usize).min(127)] += 1;
+            }
         }
-    }
+        n
+    }).reduce(|| [[0u32; 128]; 3], |mut a, b| {
+        for c in 0..3 {
+            for i in 0..128 {
+                a[c][i] += b[c][i];
+            }
+        }
+        a
+    });
+    let raw = counts.map(|b| b.map(|n| n.min(1 << 24) as f32));
     // Light smoothing, then normalise to the tallest bin (the square root below keeps small bins visible).
     let smooth = raw.map(|b| std::array::from_fn::<f32, 128, _>(|i| {
         let (a, z) = (i.saturating_sub(2), (i + 2).min(127));

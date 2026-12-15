@@ -1779,27 +1779,51 @@ pub struct Cache {
     bordered: Option<Rgb32FImage>,
     /// Counts the finished global renders, for mask shapes that read the picture.
     shown: u64,
+    /// Buffers of the stages of the picture before this one, for this one's stages.
+    spare: Vec<Vec<f32>>,
     pub ran: Ran,
 }
+
+/// Most buffers a cache keeps from the picture before.
+const CACHE_SPARES: usize = 8;
 
 /// Most memory a cache keeps for masks' in-between stages (their finished pictures are always kept).
 const CACHE_MASK_BUDGET: usize = 384 << 20;
 
-/// A copy of `from` in the buffer `old` held when it is the same size (its memory is already mapped: a fresh
-/// buffer this size costs about as much in page faults as the copy itself), copied on every core.
-fn copy_reusing<K>(old: Option<(K, Rgb32FImage)>, from: &Rgb32FImage) -> Rgb32FImage {
-    let mut img = match old {
-        Some((_, i)) if i.dimensions() == from.dimensions() => i,
-        _ => Rgb32FImage::new(from.width(), from.height()),
+/// A copy of `from` in the buffer `old` held, or else in a spare one. Their memory is already mapped: a fresh
+/// buffer this size costs more in page faults than the copy itself. Copied on every core.
+fn copy_reusing<K>(old: Option<(K, Rgb32FImage)>, from: &Rgb32FImage, spare: &mut Vec<Vec<f32>>) -> Rgb32FImage {
+    let n = from.as_raw().len();
+    let mut buf = match old {
+        Some((_, i)) => i.into_raw(),
+        None => spare.pop().unwrap_or_default(),
     };
-    img.par_chunks_mut(1 << 16).zip(from.par_chunks(1 << 16)).for_each(|(o, s)| o.copy_from_slice(s));
-    img
+    if buf.capacity() < n {
+        buf = vec![0.0; n];
+    } else {
+        buf.resize(n, 0.0);
+    }
+    buf.par_chunks_mut(1 << 16).zip(from.par_chunks(1 << 16)).for_each(|(o, s)| o.copy_from_slice(s));
+    Rgb32FImage::from_raw(from.width(), from.height(), buf).expect("sized for it above")
 }
 
 impl Cache {
     /// Forget everything (and free it): for when the photo is closed.
     pub fn clear(&mut self) {
         *self = Cache::default();
+    }
+
+    /// Forget everything, keeping the stages' buffers for the next picture's.
+    pub fn recycle(&mut self) {
+        let mut spare = std::mem::take(&mut self.spare);
+        let stages = self.slots.drain(..).flat_map(|s| [s.lin.map(|l| l.1), s.tone.map(|t| t.1), s.out.map(|o| o.1)]);
+        let rest = [self.neg.take().map(|n| n.1), self.blend.take(), self.base.take().map(|b| b.1)];
+        for img in stages.chain(rest).flatten() {
+            if spare.len() < CACHE_SPARES {
+                spare.push(img.into_raw());
+            }
+        }
+        *self = Cache { spare, ..Cache::default() };
     }
 
     /// Memory held, in bytes.
@@ -1813,13 +1837,13 @@ impl Cache {
 
 /// `finish` for one set of settings, starting from the first stage whose settings differ from what `slot`
 /// holds. `input` is the picture after geometry and the negative conversion. True when the result is new.
-fn finish_cached(slot: &mut Slot, input: &Rgb32FImage, p: &Params, k: &StageKeys, at: Place, keep_gamut: bool, ran: &mut Ran) -> bool {
+fn finish_cached(slot: &mut Slot, input: &Rgb32FImage, p: &Params, k: &StageKeys, at: Place, keep_gamut: bool, spare: &mut Vec<Vec<f32>>, ran: &mut Ran) -> bool {
     if slot.out.as_ref().is_some_and(|o| o.0.0 == k.out && o.0.1 == keep_gamut && o.1.dimensions() == input.dimensions()) {
         return false;
     }
     if !slot.tone.as_ref().is_some_and(|t| t.0 == k.tone) {
         if !slot.lin.as_ref().is_some_and(|l| l.0 == k.lin) {
-            let mut img = copy_reusing(slot.lin.take(), input);
+            let mut img = copy_reusing(slot.lin.take(), input, spare);
             slot.aux = Aux::default();
             linear_stage(&mut img, p, at);
             slot.lin = Some((k.lin.clone(), img));
@@ -1827,12 +1851,12 @@ fn finish_cached(slot: &mut Slot, input: &Rgb32FImage, p: &Params, k: &StageKeys
         }
         let lin = &slot.lin.as_ref().expect("made above").1;
         slot.aux.fill(lin, p, at);
-        let mut img = copy_reusing(slot.tone.take(), lin);
+        let mut img = copy_reusing(slot.tone.take(), lin, spare);
         tone_stage(&mut img, &slot.aux, p, at);
         slot.tone = Some((k.tone.clone(), img));
         ran.tone += 1;
     }
-    let mut img = copy_reusing(slot.out.take(), &slot.tone.as_ref().expect("made above").1);
+    let mut img = copy_reusing(slot.out.take(), &slot.tone.as_ref().expect("made above").1, spare);
     detail_stage(&mut img, p, at.scale, keep_gamut);
     slot.out = Some(((k.out.clone(), keep_gamut), img));
     ran.detail += 1;
@@ -1853,7 +1877,7 @@ pub fn render_cached<'c>(src: &std::sync::Arc<Rgb32FImage>, p: &Params, scale: f
         &migrated
     };
     if !cache.src.as_ref().is_some_and(|(s, sc, w)| std::sync::Arc::ptr_eq(s, src) && *sc == scale.to_bits() && *w == win) {
-        cache.clear();
+        cache.recycle();
         cache.src = Some((src.clone(), scale.to_bits(), win));
     }
     let mut ran = Ran::default();
@@ -1861,7 +1885,7 @@ pub fn render_cached<'c>(src: &std::sync::Arc<Rgb32FImage>, p: &Params, scale: f
     let at = Place { scale, full: (full_w, full_h), off: win.map_or((0, 0), |v| (v[0] as usize, v[1] as usize)) };
     let keep_gamut = KEEP_GAMUT.with(|k| k.get());
     let keys = p.stage_keys();
-    let Cache { base, neg, slots, weights, blend, bordered, shown, .. } = cache;
+    let Cache { base, neg, slots, weights, blend, bordered, shown, spare, .. } = cache;
     if !base.as_ref().is_some_and(|b| b.0 == keys.base) {
         *base = None;
         *base = Some((keys.base.clone(), heal_window(src, p, win, (full_w, full_h))));
@@ -1870,7 +1894,7 @@ pub fn render_cached<'c>(src: &std::sync::Arc<Rgb32FImage>, p: &Params, scale: f
     let geo = &base.as_ref().expect("made above").1;
     let input = if p.neg.enabled {
         if !neg.as_ref().is_some_and(|n| n.0 == keys.neg) {
-            let mut img = copy_reusing(neg.take(), geo);
+            let mut img = copy_reusing(neg.take(), geo, spare);
             negative::convert(&mut img, &p.neg);
             *neg = Some((keys.neg.clone(), img));
             ran.neg += 1;
@@ -1883,7 +1907,7 @@ pub fn render_cached<'c>(src: &std::sync::Arc<Rgb32FImage>, p: &Params, scale: f
     let masks: Vec<&Mask> = p.masks.iter().filter(|m| !m.hidden && !m.parts.is_empty() && m.opacity > 0.0).collect();
     slots.resize_with(1 + masks.len(), Slot::default);
     weights.resize_with(masks.len(), || None);
-    if finish_cached(&mut slots[0], input, p, &keys, at, keep_gamut, &mut ran) {
+    if finish_cached(&mut slots[0], input, p, &keys, at, keep_gamut, spare, &mut ran) {
         *shown += 1;
     }
     let (first, rest) = slots.split_at_mut(1);
@@ -1893,13 +1917,7 @@ pub fn render_cached<'c>(src: &std::sync::Arc<Rgb32FImage>, p: &Params, scale: f
         *blend = None;
     } else {
         // Each mask: the photo rendered with the mask's settings, blended in where the mask is on.
-        let mut img = match blend.take() {
-            Some(mut b) if b.dimensions() == global.dimensions() => {
-                b.par_chunks_mut(1 << 16).zip(global.par_chunks(1 << 16)).for_each(|(o, s)| o.copy_from_slice(s));
-                b
-            }
-            _ => global.clone(),
-        };
+        let mut img = copy_reusing(blend.take().map(|b| ((), b)), global, spare);
         for (i, m) in masks.iter().enumerate() {
             let reads_shown = m.parts.iter().any(|part| match &part.shape {
                 Shape::Luminance { .. } | Shape::Color { .. } => true,
@@ -1917,7 +1935,7 @@ pub fn render_cached<'c>(src: &std::sync::Arc<Rgb32FImage>, p: &Params, scale: f
                 continue;
             }
             let q = p.with_mask(&m.adj);
-            finish_cached(&mut rest[i], input, &q, &q.stage_keys(), at, keep_gamut, &mut ran);
+            finish_cached(&mut rest[i], input, &q, &q.stage_keys(), at, keep_gamut, spare, &mut ran);
             let alt = &rest[i].out.as_ref().expect("finished above").1;
             px3_mut(&mut img).par_iter_mut().zip(px3(alt).par_iter()).zip(wts.par_iter()).for_each(|((o, a), w)| {
                 for k in 0..3 {
