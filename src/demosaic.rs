@@ -85,15 +85,18 @@ fn to_srgb(raw: &RawImage, planes: &[Vec<f32>; 3], w: usize, (cx, cy, cw, ch): (
     let cam2rgb = pseudo_inverse(rgb2cam);
     let wb = if raw.wb_coeffs[0].is_nan() { [1.0; 4] } else { raw.wb_coeffs };
     let mut out = vec![0f32; cw * ch * 3];
-    out.par_chunks_mut(cw * 3).enumerate().for_each(|(y, row)| for (x, px) in row.chunks_exact_mut(3).enumerate() {
-        let i = (cy + y) * w + cx + x;
-        let c = [planes[0][i] * wb[0], planes[1][i] * wb[1], planes[2][i] * wb[2]];
-        let mut s = [0, 1, 2].map(|k| cam2rgb[k][0] * c[0] + cam2rgb[k][1] * c[1] + cam2rgb[k][2] * c[2]);
-        // Values past white are kept (highlight headroom): `develop` blends them to white at the display end.
-        if s[0] + s[1] + s[2] < 0.0 {
-            s = [0.0; 3];
+    let m = cam2rgb;
+    out.par_chunks_mut(cw * 3).enumerate().for_each(|(y, row)| {
+        let i0 = (cy + y) * w + cx;
+        let (pr, pg, pb) = (&planes[0][i0..i0 + cw], &planes[1][i0..i0 + cw], &planes[2][i0..i0 + cw]);
+        for (x, px) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            let c = [pr[x] * wb[0], pg[x] * wb[1], pb[x] * wb[2]];
+            let s0 = m[0][0] * c[0] + m[0][1] * c[1] + m[0][2] * c[2];
+            let s1 = m[1][0] * c[0] + m[1][1] * c[1] + m[1][2] * c[2];
+            let s2 = m[2][0] * c[0] + m[2][1] * c[1] + m[2][2] * c[2];
+            // Values past white are kept (highlight headroom): `develop` blends them to white at the display end.
+            *px = if s0 + s1 + s2 < 0.0 { [0.0; 3] } else { [s0, s1, s2] };
         }
-        px.copy_from_slice(&s);
     });
     Some(out)
 }
@@ -149,18 +152,7 @@ pub fn reconstruct_highlights(data: &mut [f32], pattern: &[u8], w: usize, h: usi
     };
     // The edge of the clipped areas: unclipped photosites within 3 of a clipped one (separable dilation).
     const R: usize = 3;
-    let mut rows = vec![false; w * h];
-    rows.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
-        let src = &clipped[y * w..][..w];
-        for x in 0..w {
-            row[x] = src[x.saturating_sub(R)..(x + R + 1).min(w)].iter().any(|&c| c);
-        }
-    });
-    let near: Vec<bool> = (0..w * h).into_par_iter().map(|i| {
-        let (x, y) = (i % w, i / w);
-        (y.saturating_sub(R)..(y + R + 1).min(h)).any(|yy| rows[yy * w + x])
-    }).collect();
-    drop(rows);
+    let near = dilate(&clipped, w, h, R);
     // Colour correction per channel: how each colour compares with its opposed colours along that edge.
     let (sum, cnt) = (0..w * h).into_par_iter().filter(|&i| near[i] && !clipped[i] && data[i] > 0.2).fold(|| ([0f64; 3], [0u64; 3]), |(mut s, mut n), i| {
         let k = pattern[i] as usize;
@@ -193,6 +185,33 @@ pub fn reconstruct_highlights(data: &mut [f32], pattern: &[u8], w: usize, h: usi
         data[i] = v;
     }
     fixed.len()
+}
+
+/// Each place within `r` (a square) of a `true` one in `on`: separable, a sliding count along rows then an OR
+/// down columns.
+fn dilate(on: &[bool], w: usize, h: usize, r: usize) -> Vec<bool> {
+    let mut rows = vec![false; w * h];
+    rows.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        // How many clipped photosites lie within r either side, kept as the window slides along the row.
+        let src = &on[y * w..][..w];
+        let mut n = src[..r.min(w)].iter().filter(|&&c| c).count();
+        for x in 0..w {
+            if x + r < w && src[x + r] {
+                n += 1;
+            }
+            if x > r && src[x - r - 1] {
+                n -= 1;
+            }
+            row[x] = n > 0;
+        }
+    });
+    let mut near = vec![false; w * h];
+    near.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        for yy in y.saturating_sub(r)..(y + r + 1).min(h) {
+            row.iter_mut().zip(&rows[yy * w..][..w]).for_each(|(o, r)| *o |= *r);
+        }
+    });
+    near
 }
 
 /// Every pixel's colour from its own and its neighbours' samples, simply (fills the borders the real
@@ -255,10 +274,13 @@ pub fn rcd(cfa: &[f32], pattern: &[u8], w: usize, h: usize) -> [Vec<f32>; 3] {
     let intp = |a: f32, b: f32, c: f32| a * (b - c) + c;
     let green = |i: usize| pattern[i] == 1;
 
-    // Step 1: vertical / horizontal direction from high-pass colour differences.
-    let mut hpf_v = vec![0f32; w * h];
-    let mut hpf_h = vec![0f32; w * h];
-    hpf_v.par_chunks_mut(w).zip(hpf_h.par_chunks_mut(w)).enumerate().for_each(|(y, (v, hh))| {
+    // Step 1: vertical / horizontal direction from high-pass colour differences. The high-pass values are only
+    // read from the row above to the row below, so each band of rows works them out for itself (one row more each
+    // side) instead of keeping two full-size planes: the same values, far less memory traffic.
+    const BAND: usize = 64;
+    let hpf_row = |y: usize, v: &mut [f32], hh: &mut [f32]| {
+        v.fill(0.0);
+        hh.fill(0.0);
         if y < 3 || y >= h - 3 {
             return;
         }
@@ -268,24 +290,35 @@ pub fn rcd(cfa: &[f32], pattern: &[u8], w: usize, h: usize) -> [Vec<f32>; 3] {
             v[x] = sq((at(i, -w3) - at(i, -w1) - at(i, w1) + at(i, w3)) - 3.0 * (at(i, -w2) + at(i, w2)) + 6.0 * c);
             hh[x] = sq((at(i, -3) - at(i, -1) - at(i, 1) + at(i, 3)) - 3.0 * (at(i, -2) + at(i, 2)) + 6.0 * c);
         }
-    });
+    };
     let mut vh = vec![0.5f32; w * h];
-    vh.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
-        if y < 4 || y >= h - 4 {
-            return;
+    vh.par_chunks_mut(w * BAND).enumerate().for_each_init(|| (vec![0f32; (BAND + 2) * w], vec![0f32; (BAND + 2) * w]), |(hv, hh), (band, out)| {
+        let (y0, rows) = (band * BAND, out.len() / w);
+        // Local row k holds image row y0 + k - 1.
+        for k in 0..rows + 2 {
+            let y = (y0 + k).wrapping_sub(1);
+            if y < h {
+                hpf_row(y, &mut hv[k * w..(k + 1) * w], &mut hh[k * w..(k + 1) * w]);
+            }
         }
-        for x in 4..w - 4 {
-            let i = y * w + x;
-            let v = (hpf_v[i - w] + hpf_v[i] + hpf_v[i + w]).max(EPSSQ);
-            let hz = (hpf_h[i - 1] + hpf_h[i] + hpf_h[i + 1]).max(EPSSQ);
-            row[x] = v / (v + hz);
+        for (r, row) in out.chunks_mut(w).enumerate() {
+            let y = y0 + r;
+            if y < 4 || y >= h - 4 {
+                continue;
+            }
+            let k = r + 1;
+            for x in 4..w - 4 {
+                let j = k * w + x;
+                let v = (hv[j - w] + hv[j] + hv[j + w]).max(EPSSQ);
+                let hz = (hh[j - 1] + hh[j] + hh[j + 1]).max(EPSSQ);
+                row[x] = v / (v + hz);
+            }
         }
     });
-    drop((hpf_v, hpf_h));
 
-    // Step 2: low-pass filter at red and blue sites.
-    let mut lpf = vec![0f32; w * h];
-    lpf.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+    // Step 2: low-pass filter at red and blue sites (worked out per band too: read two rows up and down).
+    let lpf_row = |y: usize, row: &mut [f32]| {
+        row.fill(0.0);
         if y < 2 || y >= h - 2 {
             return;
         }
@@ -296,13 +329,25 @@ pub fn rcd(cfa: &[f32], pattern: &[u8], w: usize, h: usize) -> [Vec<f32>; 3] {
             }
             row[x] = cfa[i] + 0.5 * (cfa[i - w] + cfa[i + w] + cfa[i - 1] + cfa[i + 1]) + 0.25 * (cfa[i - w - 1] + cfa[i - w + 1] + cfa[i + w - 1] + cfa[i + w + 1]);
         }
-    });
+    };
 
     // Step 3: green at red and blue sites (written in place: it reads only the mosaic and the maps above).
-    rgb[1].par_chunks_mut(w).enumerate().for_each(|(y, grow)| {
-        if y < 4 || y >= h - 4 {
-            return;
+    rgb[1].par_chunks_mut(w * BAND).enumerate().for_each_init(|| vec![0f32; (BAND + 4) * w], |lp, (band, out)| {
+        let (y0, rows) = (band * BAND, out.len() / w);
+        // Local row k holds image row y0 + k - 2.
+        for k in 0..rows + 4 {
+            let y = (y0 + k).wrapping_sub(2);
+            if y < h {
+                lpf_row(y, &mut lp[k * w..(k + 1) * w]);
+            }
         }
+        for (r, grow) in out.chunks_mut(w).enumerate() {
+        let y = y0 + r;
+        if y < 4 || y >= h - 4 {
+            continue;
+        }
+        // lpf[i + d] for this row's pixel x.
+        let lpf = |x: usize, dy: isize, dx: isize| lp[((r as isize + 2 + dy) as usize) * w + (x as isize + dx) as usize];
         for x in 4..w - 4 {
             let i = y * w + x;
             if green(i) {
@@ -316,22 +361,22 @@ pub fn rcd(cfa: &[f32], pattern: &[u8], w: usize, h: usize) -> [Vec<f32>; 3] {
             let s_g = EPS + (at(i, -w1) - at(i, w1)).abs() + (c - at(i, w2)).abs() + (at(i, w1) - at(i, w3)).abs() + (at(i, w2) - at(i, w4)).abs();
             let w_g = EPS + (at(i, -1) - at(i, 1)).abs() + (c - at(i, -2)).abs() + (at(i, -1) - at(i, -3)).abs() + (at(i, -2) - at(i, -4)).abs();
             let e_g = EPS + (at(i, -1) - at(i, 1)).abs() + (c - at(i, 2)).abs() + (at(i, 1) - at(i, 3)).abs() + (at(i, 2) - at(i, 4)).abs();
-            let l = lpf[i];
-            let n_e = at(i, -w1) * (l + l) / (EPS + l + lpf[i - 2 * w]);
-            let s_e = at(i, w1) * (l + l) / (EPS + l + lpf[i + 2 * w]);
-            let w_e = at(i, -1) * (l + l) / (EPS + l + lpf[i - 2]);
-            let e_e = at(i, 1) * (l + l) / (EPS + l + lpf[i + 2]);
+            let l = lpf(x, 0, 0);
+            let n_e = at(i, -w1) * (l + l) / (EPS + l + lpf(x, -2, 0));
+            let s_e = at(i, w1) * (l + l) / (EPS + l + lpf(x, 2, 0));
+            let w_e = at(i, -1) * (l + l) / (EPS + l + lpf(x, 0, -2));
+            let e_e = at(i, 1) * (l + l) / (EPS + l + lpf(x, 0, 2));
             let v_est = (s_g * n_e + n_g * s_e) / (n_g + s_g);
             let h_est = (w_g * e_e + e_g * w_e) / (e_g + w_g);
             grow[x] = intp(disc, h_est, v_est);
         }
+        }
     });
-    drop(lpf);
 
-    // Step 4.1: diagonal direction at red and blue sites.
-    let mut p_hpf = vec![0f32; w * h];
-    let mut q_hpf = vec![0f32; w * h];
-    p_hpf.par_chunks_mut(w).zip(q_hpf.par_chunks_mut(w)).enumerate().for_each(|(y, (p, q))| {
+    // Step 4.1: diagonal direction at red and blue sites, the high-pass values per band as in step 1.
+    let pq_row = |y: usize, p: &mut [f32], q: &mut [f32]| {
+        p.fill(0.0);
+        q.fill(0.0);
         if y < 3 || y >= h - 3 {
             return;
         }
@@ -344,20 +389,30 @@ pub fn rcd(cfa: &[f32], pattern: &[u8], w: usize, h: usize) -> [Vec<f32>; 3] {
             p[x] = sq((at(i, -w3 - 3) - at(i, -w1 - 1) - at(i, w1 + 1) + at(i, w3 + 3)) - 3.0 * (at(i, -w2 - 2) + at(i, w2 + 2)) + 6.0 * c);
             q[x] = sq((at(i, -w3 + 3) - at(i, -w1 + 1) - at(i, w1 - 1) + at(i, w3 - 3)) - 3.0 * (at(i, -w2 + 2) + at(i, w2 - 2)) + 6.0 * c);
         }
-    });
+    };
     let mut pq = vec![0.5f32; w * h];
-    pq.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
-        if y < 4 || y >= h - 4 {
-            return;
+    pq.par_chunks_mut(w * BAND).enumerate().for_each_init(|| (vec![0f32; (BAND + 2) * w], vec![0f32; (BAND + 2) * w]), |(ph, qh), (band, out)| {
+        let (y0, rows) = (band * BAND, out.len() / w);
+        for k in 0..rows + 2 {
+            let y = (y0 + k).wrapping_sub(1);
+            if y < h {
+                pq_row(y, &mut ph[k * w..(k + 1) * w], &mut qh[k * w..(k + 1) * w]);
+            }
         }
-        for x in 4..w - 4 {
-            let i = y * w + x;
-            let p = (p_hpf[i - w - 1] + p_hpf[i] + p_hpf[i + w + 1]).max(EPSSQ);
-            let q = (q_hpf[i - w + 1] + q_hpf[i] + q_hpf[i + w - 1]).max(EPSSQ);
-            row[x] = p / (p + q);
+        for (r, row) in out.chunks_mut(w).enumerate() {
+            let y = y0 + r;
+            if y < 4 || y >= h - 4 {
+                continue;
+            }
+            let k = r + 1;
+            for x in 4..w - 4 {
+                let j = k * w + x;
+                let p = (ph[j - w - 1] + ph[j] + ph[j + w + 1]).max(EPSSQ);
+                let q = (qh[j - w + 1] + qh[j] + qh[j + w - 1]).max(EPSSQ);
+                row[x] = p / (p + q);
+            }
         }
     });
-    drop((p_hpf, q_hpf));
 
     // Step 4.2: the missing one of red and blue at blue and red sites (diagonal colour differences). Reads the
     // other colour's own raw samples on the diagonals, so it writes in place.
@@ -397,12 +452,14 @@ pub fn rcd(cfa: &[f32], pattern: &[u8], w: usize, h: usize) -> [Vec<f32>; 3] {
     }
     drop(pq);
 
-    // Step 4.3: red and blue at green sites, from their now complete red and blue neighbours.
-    let (r_src, b_src) = (rgb[0].clone(), rgb[2].clone());
+    // Step 4.3: red and blue at green sites, from their now complete red and blue neighbours. It writes only green
+    // sites and reads red and blue only at the others (odd offsets from a green site), so it can work in place:
+    // no copy of the two planes, and the same values as reading from one.
     {
         let [rp, gp, bp] = &mut rgb;
         let g = &*gp;
-        rp.par_chunks_mut(w).zip(bp.par_chunks_mut(w)).enumerate().for_each(|(y, (rrow, brow))| {
+        let (r_src, b_src) = (Shared(rp.as_mut_ptr(), rp.len()), Shared(bp.as_mut_ptr(), bp.len()));
+        (0..h).into_par_iter().for_each(|y| {
             if y < 4 || y >= h - 4 {
                 return;
             }
@@ -417,23 +474,45 @@ pub fn rcd(cfa: &[f32], pattern: &[u8], w: usize, h: usize) -> [Vec<f32>; 3] {
                 let g1 = g[i];
                 let idx = |d: isize| (i as isize + d) as usize;
                 for (c, rc) in [(0usize, &r_src), (2, &b_src)] {
-                    let n_g = EPS + (g1 - g[idx(-w2)]).abs() + (rc[idx(-w1)] - rc[idx(w1)]).abs() + (rc[idx(-w1)] - rc[idx(-w3)]).abs();
-                    let s_g = EPS + (g1 - g[idx(w2)]).abs() + (rc[idx(w1)] - rc[idx(-w1)]).abs() + (rc[idx(w1)] - rc[idx(w3)]).abs();
-                    let w_g = EPS + (g1 - g[idx(-2)]).abs() + (rc[idx(-1)] - rc[idx(1)]).abs() + (rc[idx(-1)] - rc[idx(-3)]).abs();
-                    let e_g = EPS + (g1 - g[idx(2)]).abs() + (rc[idx(1)] - rc[idx(-1)]).abs() + (rc[idx(1)] - rc[idx(3)]).abs();
-                    let n_e = rc[idx(-w1)] - g[idx(-w1)];
-                    let s_e = rc[idx(w1)] - g[idx(w1)];
-                    let w_e = rc[idx(-1)] - g[idx(-1)];
-                    let e_e = rc[idx(1)] - g[idx(1)];
+                    // SAFETY: every row writes only its own green sites and reads only non-green ones, so no place
+                    // is both written and read, or written twice; the planes outlive this loop.
+                    let rc = |k: usize| unsafe { rc.get(k) };
+                    let n_g = EPS + (g1 - g[idx(-w2)]).abs() + (rc(idx(-w1)) - rc(idx(w1))).abs() + (rc(idx(-w1)) - rc(idx(-w3))).abs();
+                    let s_g = EPS + (g1 - g[idx(w2)]).abs() + (rc(idx(w1)) - rc(idx(-w1))).abs() + (rc(idx(w1)) - rc(idx(w3))).abs();
+                    let w_g = EPS + (g1 - g[idx(-2)]).abs() + (rc(idx(-1)) - rc(idx(1))).abs() + (rc(idx(-1)) - rc(idx(-3))).abs();
+                    let e_g = EPS + (g1 - g[idx(2)]).abs() + (rc(idx(1)) - rc(idx(-1))).abs() + (rc(idx(1)) - rc(idx(3))).abs();
+                    let n_e = rc(idx(-w1)) - g[idx(-w1)];
+                    let s_e = rc(idx(w1)) - g[idx(w1)];
+                    let w_e = rc(idx(-1)) - g[idx(-1)];
+                    let e_e = rc(idx(1)) - g[idx(1)];
                     let v_est = (n_g * s_e + s_g * n_e) / (n_g + s_g);
                     let h_est = (e_g * w_e + w_g * e_e) / (e_g + w_g);
                     let v = g1 + intp(disc, h_est, v_est);
-                    if c == 0 { rrow[x] = v } else { brow[x] = v }
+                    // SAFETY: as above; `i` is a green site of this row.
+                    unsafe { if c == 0 { r_src.set(i, v) } else { b_src.set(i, v) } }
                 }
             }
         });
     }
     rgb
+}
+
+/// A plane shared between rows that touch disjoint places of it (see RCD step 4.3).
+#[derive(Clone, Copy)]
+struct Shared(*mut f32, usize);
+unsafe impl Send for Shared {}
+unsafe impl Sync for Shared {}
+impl Shared {
+    /// SAFETY: no other thread may write `k`.
+    unsafe fn get(&self, k: usize) -> f32 {
+        assert!(k < self.1);
+        unsafe { *self.0.add(k) }
+    }
+    /// SAFETY: no other thread may read or write `k`.
+    unsafe fn set(&self, k: usize, v: f32) {
+        assert!(k < self.1);
+        unsafe { *self.0.add(k) = v }
+    }
 }
 
 /// X-Trans (6×6 pattern) demosaicing: directional green, edge-aware colour differences, green refinement.
@@ -574,6 +653,22 @@ mod tests {
         let over = img.chunks(3).filter(|c| c[0].max(c[1]).max(c[2]) > 1.0).count();
         let max = img.iter().cloned().fold(0.0, f32::max);
         eprintln!("load {:.0} ms, {:.3}% past white, max {max:.2}", t.elapsed().as_secs_f64() * 1e3, over as f64 / (img.len() / 3) as f64 * 100.0);
+    }
+
+    #[test]
+    fn dilate_matches_brute_force() {
+        let (w, h) = (37, 23);
+        let mut seed = 7u32;
+        let on: Vec<bool> = (0..w * h).map(|_| { seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); seed >> 28 == 0 }).collect();
+        for r in [0, 1, 3, 40] {
+            let got = dilate(&on, w, h, r);
+            for y in 0..h {
+                for x in 0..w {
+                    let want = (y.saturating_sub(r)..(y + r + 1).min(h)).any(|yy| (x.saturating_sub(r)..(x + r + 1).min(w)).any(|xx| on[yy * w + xx]));
+                    assert_eq!(got[y * w + x], want, "r {r} at {x},{y}");
+                }
+            }
+        }
     }
 
     #[test]

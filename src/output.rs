@@ -632,6 +632,32 @@ pub fn write_png(img: &image::RgbImage, path: &Path, e: &Embed) -> Result<(), St
     w.finish().map_err(|e| e.to_string())
 }
 
+/// What `image` does to turn a float sample into an integer one (`normalize_float`): NaN and anything from 1 up
+/// is white, below 0 black, rounded half away from zero.
+#[inline]
+fn quantize(v: f32, max: f32) -> f32 {
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
+    let c = if !(v < 1.0) { 1.0 } else { v.max(0.0) };
+    (c * max).round()
+}
+
+/// `DynamicImage::ImageRgb32F(img).to_rgb8()`, the same values, on every core (that runs on one: a sixth of a
+/// full-size JPEG export).
+pub fn rgb8(img: &image::Rgb32FImage) -> image::RgbImage {
+    use rayon::prelude::*;
+    let mut out = vec![0u8; img.len()];
+    out.par_chunks_mut(1 << 16).zip(img.par_chunks(1 << 16)).for_each(|(o, s)| o.iter_mut().zip(s).for_each(|(o, v)| *o = quantize(*v, 255.0) as u8));
+    image::RgbImage::from_raw(img.width(), img.height(), out).expect("size matches")
+}
+
+/// `DynamicImage::ImageRgb32F(img).to_rgb16()`, the same values, on every core.
+pub fn rgb16(img: &image::Rgb32FImage) -> image::ImageBuffer<image::Rgb<u16>, Vec<u16>> {
+    use rayon::prelude::*;
+    let mut out = vec![0u16; img.len()];
+    out.par_chunks_mut(1 << 16).zip(img.par_chunks(1 << 16)).for_each(|(o, s)| o.iter_mut().zip(s).for_each(|(o, v)| *o = quantize(*v, 65535.0) as u16));
+    image::ImageBuffer::from_raw(img.width(), img.height(), out).expect("size matches")
+}
+
 /// A JPEG marker segment: FF, marker, big-endian length (which counts itself), body.
 pub fn segment(marker: u8, body: &[u8]) -> Vec<u8> {
     let mut s = vec![0xFF, marker];
@@ -653,6 +679,23 @@ pub fn insert_segment(jpeg: &[u8], seg: &[u8]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn integer_conversion_matches_image() {
+        // Every rounding edge of both depths, the specials, and a dense sweep past both ends.
+        let mut v: Vec<f32> = vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.0, 0.0, 1.0, f32::MIN_POSITIVE, 1e-40, -1e-40, f32::MAX, f32::MIN];
+        for k in 0..=65535u32 {
+            for d in [255.0f32, 65535.0] {
+                let edge = (k as f32 + 0.5) / d;
+                v.extend([edge, f32::from_bits(edge.to_bits() - 1), f32::from_bits(edge.to_bits() + 1), k as f32 / d]);
+            }
+        }
+        v.extend((0..200_000).map(|i| i as f32 / 100_000.0 - 0.5));
+        v.truncate(v.len() / 3 * 3);
+        let img = image::Rgb32FImage::from_raw(v.len() as u32 / 3, 1, v).unwrap();
+        assert_eq!(super::rgb8(&img), image::DynamicImage::ImageRgb32F(img.clone()).to_rgb8());
+        assert_eq!(super::rgb16(&img), image::DynamicImage::ImageRgb32F(img.clone()).to_rgb16());
+    }
+
     use super::*;
 
     #[test]

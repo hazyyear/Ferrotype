@@ -460,14 +460,49 @@ pub fn convert(img: &mut Rgb32FImage, np: &NegParams) {
     // A stop is 0.3 density of light: as a share of this frame's density range, per channel.
     let expo = levels.map(|l| np.print_exp * std::f32::consts::LOG10_2 / (l[1] - l[0]).max(0.05));
     let fix = grey_fix(&np.greys, base, &levels, mono);
-    crate::develop::px3_mut(img).par_iter_mut().for_each(|px| {
-        let d = densities(px, base, mono);
-        let mut n = [0, 1, 2].map(|c| (d[c] - levels[c][0]) / (levels[c][1] - levels[c][0]) * fix[c][0] + fix[c][1]);
-        n = [0, 1, 2].map(|c| (0.5 + (n[c] - 0.5 - dens - expo[c]) * gamma) + bal[c]);
-        let m = (n[0] + n[1] + n[2]) / 3.0;
-        n = n.map(|v| m + (v - m) * sat);
-        n = n.map(|v| if curve { roll_off(v, np.toe, np.shoulder) } else { v.clamp(0.0, 1.0) });
-        *px = n.map(|v| crate::develop::fpow(v, 2.2));
+    // Per pixel as `densities` and the steps below, a block at a time and one step for all of it, so the logs and
+    // powers run on every SIMD lane. The same arithmetic in the same order: results are bit for bit the same.
+    const B: usize = 64;
+    let span = levels.map(|l| l[1] - l[0]);
+    img.par_chunks_mut(B * 3 * 64).for_each(|chunk| {
+        let mut ch = [[0f32; B]; 3];
+        for block in chunk.chunks_mut(B * 3) {
+            let n = block.len() / 3;
+            for (k, px) in crate::develop::px3(block).iter().enumerate() {
+                for c in 0..3 {
+                    // Density: -log10 of the share of the base's light; the clamp keeps it a normal number.
+                    ch[c][k] = (px[c] / base[c]).clamp(1e-4, 1.0);
+                }
+            }
+            for c in 0..3 {
+                ch[c][..n].iter_mut().for_each(|v| *v = -crate::develop::log2_normal(*v) * std::f32::consts::LOG10_2);
+            }
+            if mono {
+                for k in 0..n {
+                    let d = (ch[0][k] + ch[1][k] + ch[2][k]) / 3.0;
+                    (ch[0][k], ch[1][k], ch[2][k]) = (d, d, d);
+                }
+            }
+            for c in 0..3 {
+                ch[c][..n].iter_mut().for_each(|v| {
+                    let nv = (*v - levels[c][0]) / span[c] * fix[c][0] + fix[c][1];
+                    *v = (0.5 + (nv - 0.5 - dens - expo[c]) * gamma) + bal[c];
+                });
+            }
+            for k in 0..n {
+                let m = (ch[0][k] + ch[1][k] + ch[2][k]) / 3.0;
+                for c in ch.iter_mut() {
+                    c[k] = m + (c[k] - m) * sat;
+                }
+            }
+            for c in ch.iter_mut() {
+                c[..n].iter_mut().for_each(|v| *v = if curve { roll_off(*v, np.toe, np.shoulder) } else { v.clamp(0.0, 1.0) });
+                crate::develop::fpow_slice(&mut c[..n], 2.2);
+            }
+            for (k, px) in crate::develop::px3_mut(block).iter_mut().enumerate() {
+                *px = [ch[0][k], ch[1][k], ch[2][k]];
+            }
+        }
     });
 }
 

@@ -94,7 +94,7 @@ pub fn encode_ultrahdr(sdr: &Rgb32FImage, map: &GrayImage, quality: u8, exif: &[
         r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:Container="http://ns.google.com/photos/1.0/container/" xmlns:Item="http://ns.google.com/photos/1.0/container/item/" xmlns:hdrgm="http://ns.adobe.com/hdr-gain-map/1.0/" hdrgm:Version="1.0"><Container:Directory><rdf:Seq><rdf:li rdf:parseType="Resource"><Container:Item Item:Semantic="Primary" Item:Mime="image/jpeg"/></rdf:li><rdf:li rdf:parseType="Resource"><Container:Item Item:Semantic="GainMap" Item:Mime="image/jpeg" Item:Length="{}"/></rdf:li></rdf:Seq></Container:Directory></rdf:Description></rdf:RDF></x:xmpmeta>"#,
         map_jpeg.len()
     );
-    let base = encode(image::DynamicImage::ImageRgb8(image::DynamicImage::ImageRgb32F(sdr.clone()).to_rgb8()), quality, dpi)?;
+    let base = encode(image::DynamicImage::ImageRgb8(crate::output::rgb8(sdr)), quality, dpi)?;
     let xmp_seg = xmp(&primary_xmp);
     // The MPF segment has a fixed size, so the offsets are known before it is written.
     let primary_len = (base.len() + exif.len() + xmp_seg.len() + mpf(0, 0, 0).len()) as u32;
