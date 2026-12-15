@@ -85,7 +85,7 @@ impl Bench {
                 }
             }
         }
-        eprintln!("{name:<46} {med:>9.2} ms   (min {:>8.2})  {diff}", times[0]);
+        eprintln!("{name:<46} {med:>11.4} ms   (min {:>10.4})  {diff}", times[0]);
     }
 }
 
@@ -122,6 +122,14 @@ fn bench_all() {
         let tif = tmp.join("big.tif");
         crate::save_output(develop::render(&full, &Params::default(), 1.0), &tif, 92).unwrap();
         b.case("open 16-bit TIFF", || crate::load::load(&tif).unwrap(), px);
+    }
+    // Opening a photo in the app: the decode, the preview sizes, the camera's curve and the Before picture.
+    b.case("open a photo", || crate::app::Opened::read(&file).unwrap(), |o| o.check());
+    if b.only.as_ref().is_none_or(|o| "open a photo kept decoded".contains(o.as_str())) {
+        // One that is kept decoded: opened lately, or read ahead while its neighbour was on screen.
+        let mut kept = crate::app::Kept::default();
+        kept.put(file.clone(), crate::app::stamp(&file).unwrap(), crate::app::Opened::read(&file).unwrap(), None);
+        b.case("open a photo kept decoded", || kept.get(&file, crate::app::stamp(&file).unwrap()).unwrap(), |o| o.check());
     }
     let prev = b.case("fit 1400", || crate::load::fit(&full, 1400), px).unwrap_or_else(|| crate::load::fit(&full, 1400));
     let draft = crate::load::fit(&full, 700);
