@@ -94,6 +94,13 @@ fn load_other(path: &Path, linearize: bool) -> Result<Rgb32FImage, String> {
     let hdr = matches!(img, DynamicImage::ImageRgb32F(_) | DynamicImage::ImageRgba32F(_));
     let eight_bit = matches!(img, DynamicImage::ImageRgb8(_) | DynamicImage::ImageRgba8(_) | DynamicImage::ImageLuma8(_) | DynamicImage::ImageLumaA8(_));
     let grey = matches!(img, DynamicImage::ImageLuma8(_) | DynamicImage::ImageLumaA8(_) | DynamicImage::ImageLuma16(_) | DynamicImage::ImageLumaA16(_));
+    // The usual case, an 8- or 16-bit sRGB file: straight from the integers to linear through a table, on every
+    // core. The same values as converting to float and then linearizing (`linear_rgb` says why).
+    if linearize && icc.is_none() && !crate::scanfile::is_linear(path)
+        && let Some(out) = linear_rgb(&img, true)
+    {
+        return Ok(out);
+    }
     let mut out = img.into_rgb32f();
     if linearize && !hdr {
         // An embedded profile says how to read the values (a scanner's own, Adobe RGB, ProPhoto, a linear one);
@@ -147,9 +154,7 @@ pub fn load_quick_toned(path: &Path, size: u32) -> Result<(Rgb32FImage, bool), S
     if is_raw(path)
         && let Some(img) = embedded_preview(path).filter(|i| i.width() >= size.min(160))
     {
-        let mut out = img.thumbnail(size, size).to_rgb32f();
-        linearize_srgb(&mut out, false);
-        return Ok((out, true));
+        return Ok((linear_small(&img.thumbnail(size, size)), true));
     }
     Ok((quick_full(path, size)?, false))
 }
@@ -189,9 +194,7 @@ pub fn camera_jpeg_lumas(path: &Path) -> Option<Vec<f32>> {
     let real = copy_of(path);
     let path = real.as_deref().unwrap_or(path);
     let prev = embedded_preview(path).filter(|i| i.width().max(i.height()) >= 640)?;
-    let mut pv = prev.thumbnail(1024, 1024).to_rgb32f();
-    linearize_srgb(&mut pv, false);
-    Some(lumas(&pv))
+    Some(lumas(&linear_small(&prev.thumbnail(1024, 1024))))
 }
 
 /// `camera_curve` with the JPEG's samples already read.
@@ -281,6 +284,56 @@ fn shrink(img: &Rgb32FImage, nw: u32, nh: u32) -> Rgb32FImage {
         }
     });
     Rgb32FImage::from_raw(nw as u32, nh, out).expect("size matches")
+}
+
+/// `img.into_rgb32f()` then `linearize_srgb` for 8- and 16-bit RGB(A), in one step. Each integer k becomes the
+/// float k / max, which the old way then linearized: for 8 bits by its table (k / 255 rounds back to k), for 16
+/// bits with `srgb_to_linear`. Here those same values come from a table indexed by k. None for other layouts.
+/// With `table` false, 8-bit values are linearized like 16-bit ones (`linearize_srgb(.., false)`), as the
+/// thumbnail and camera-curve code does.
+fn linear_rgb(img: &DynamicImage, table: bool) -> Option<Rgb32FImage> {
+    use rayon::prelude::*;
+    fn run<T: Copy + Into<u32> + Sync>(src: &[T], ch: usize, w: u32, h: u32, t: &[f32]) -> Rgb32FImage {
+        let mut out = vec![0f32; w as usize * h as usize * 3];
+        out.par_chunks_mut(3 << 12).zip(src.par_chunks(ch << 12)).for_each(|(o, s)| {
+            for (o, s) in o.chunks_exact_mut(3).zip(s.chunks_exact(ch)) {
+                o.copy_from_slice(&[t[s[0].into() as usize], t[s[1].into() as usize], t[s[2].into() as usize]]);
+            }
+        });
+        Rgb32FImage::from_raw(w, h, out).expect("size matches")
+    }
+    let (w, h) = (img.width(), img.height());
+    match img {
+        DynamicImage::ImageRgb8(i) => Some(run(i.as_raw(), 3, w, h, &table8(table))),
+        DynamicImage::ImageRgba8(i) => Some(run(i.as_raw(), 4, w, h, &table8(table))),
+        DynamicImage::ImageRgb16(i) => Some(run(i.as_raw(), 3, w, h, table16())),
+        DynamicImage::ImageRgba16(i) => Some(run(i.as_raw(), 4, w, h, table16())),
+        _ => None,
+    }
+}
+
+/// What `into_rgb32f` then `linearize_srgb(.., table)` make of each 8-bit value.
+fn table8(table: bool) -> [f32; 256] {
+    let t: [f32; 256] = std::array::from_fn(|i| srgb_to_linear(i as f32 / 255.0));
+    std::array::from_fn(|k| {
+        let v = (k as f32 / 255.0).clamp(0.0, 1.0);
+        if table { t[(v * 255.0).round().clamp(0.0, 255.0) as usize] } else { srgb_to_linear(v) }
+    })
+}
+
+/// `img.to_rgb32f()` then `linearize_srgb(.., false)`, through `linear_rgb` when it can.
+fn linear_small(img: &DynamicImage) -> Rgb32FImage {
+    linear_rgb(img, false).unwrap_or_else(|| {
+        let mut out = img.to_rgb32f();
+        linearize_srgb(&mut out, false);
+        out
+    })
+}
+
+/// What `into_rgb32f` then `linearize_srgb(.., false)` make of each 16-bit value.
+fn table16() -> &'static [f32] {
+    static T: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
+    T.get_or_init(|| (0..=65535u32).map(|k| srgb_to_linear((k as f32 / 65535.0).clamp(0.0, 1.0))).collect())
 }
 
 /// sRGB-encoded to linear, in place and on every core. 8-bit sources only have 256 values, so they use a table
@@ -373,6 +426,31 @@ pub fn raw_stats(path: &Path) -> Option<RawStats> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn integer_files_linearize_as_before() {
+        // Every 8- and 16-bit value, with and without alpha, against into_rgb32f + linearize_srgb (8-bit both
+        // ways: through its table, and with the formula as thumbnails do).
+        let old = |img: &DynamicImage, eight: bool| {
+            let mut o = img.clone().into_rgb32f();
+            linearize_srgb(&mut o, eight);
+            o
+        };
+        let v8: Vec<u8> = (0..=255u8).flat_map(|k| [k, 255 - k, k / 2]).collect();
+        let rgb8 = DynamicImage::ImageRgb8(image::RgbImage::from_raw(256, 1, v8.clone()).unwrap());
+        assert_eq!(linear_rgb(&rgb8, true).unwrap(), old(&rgb8, true));
+        assert_eq!(linear_rgb(&rgb8, false).unwrap(), old(&rgb8, false));
+        assert_eq!(linear_small(&rgb8), old(&rgb8, false));
+        let rgba8 = DynamicImage::ImageRgba8(image::RgbaImage::from_raw(192, 1, v8).unwrap());
+        assert_eq!(linear_rgb(&rgba8, true).unwrap(), old(&rgba8, true));
+        assert_eq!(linear_rgb(&rgba8, false).unwrap(), old(&rgba8, false));
+        let v16: Vec<u16> = (0..=65535u16).flat_map(|k| [k, 65535 - k, k / 3]).collect();
+        let rgb16 = DynamicImage::ImageRgb16(image::ImageBuffer::from_raw(65536, 1, v16.clone()).unwrap());
+        assert_eq!(linear_rgb(&rgb16, true).unwrap(), old(&rgb16, false));
+        let rgba16 = DynamicImage::ImageRgba16(image::ImageBuffer::from_raw(49152, 1, v16).unwrap());
+        assert_eq!(linear_rgb(&rgba16, false).unwrap(), old(&rgba16, false));
+    }
+
 
     #[test]
     fn a_file_claiming_a_huge_size_is_an_error_not_a_crash() {

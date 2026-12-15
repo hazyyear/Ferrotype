@@ -907,6 +907,37 @@ fn exp2_fast(y: f32) -> f32 {
     p * f32::from_bits(((i as i32 + 127) as u32) << 23)
 }
 
+/// `fpow(x, p)` on every value of `xs`, the same result bit for bit. When all of them are normal, finite and
+/// positive (nearly always) it is one pass with no branches, so it runs on all SIMD lanes; otherwise one by one.
+pub(crate) fn fpow_slice(xs: &mut [f32], p: f32) {
+    if xs.iter().fold(true, |ok, v| ok & (*v >= f32::MIN_POSITIVE) & (*v <= f32::MAX)) {
+        xs.iter_mut().for_each(|x| *x = exp2_fast(p * log2_normal(*x)));
+    } else {
+        xs.iter_mut().for_each(|x| *x = fpow(*x, p));
+    }
+}
+
+/// `log2_fast` for a normal, finite, positive `x`, written with selects instead of branches.
+#[inline(always)]
+pub(crate) fn log2_normal(x: f32) -> f32 {
+    let bits = x.to_bits();
+    let e = ((bits >> 23) & 0xff) as i32 - 127;
+    let m = f32::from_bits((bits & 0x007f_ffff) | 0x3f80_0000);
+    let over = m > std::f32::consts::SQRT_2;
+    let m = if over { m * 0.5 } else { m };
+    let e = if over { e + 1 } else { e };
+    let t = (m - 1.0) / (m + 1.0);
+    let t2 = t * t;
+    e as f32 + t * (2.885_39 + t2 * (0.961_797_7 + t2 * (0.577_078 + t2 * 0.412_198)))
+}
+
+/// Saturation as `rgb_to_hsv` gives it, without working out the hue.
+#[inline]
+fn hsv_sat(c: [f32; 3]) -> f32 {
+    let (mx, mn) = (c[0].max(c[1]).max(c[2]), c[0].min(c[1]).min(c[2]));
+    if mx <= 1e-6 { 0.0 } else { (mx - mn) / mx }
+}
+
 pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
     let h = if (0.0..360.0).contains(&h) { h } else { h.rem_euclid(360.0) } / 60.0;
     let c = v * s;
@@ -1055,6 +1086,25 @@ fn box_row(s: &[f32], o: &mut [f32], r: usize) {
     }
 }
 
+/// Rows handled together by `box_rows`.
+const ROWS: usize = 4;
+
+/// `box_row` on `ROWS` rows of width `w` at once (`s` and `o` hold them one after another), interleaved.
+fn box_rows(s: &[f32], o: &mut [f32], w: usize, r: usize) {
+    let inv = 1.0 / (2 * r + 1) as f32;
+    let s: [&[f32]; ROWS] = std::array::from_fn(|j| &s[j * w..(j + 1) * w]);
+    let mut acc: [f32; ROWS] = std::array::from_fn(|j| (0..=2 * r).map(|i| s[j][i.saturating_sub(r).min(w - 1)]).sum());
+    let mut outs = o.chunks_exact_mut(w);
+    let o: [&mut [f32]; ROWS] = std::array::from_fn(|_| outs.next().unwrap());
+    for x in 0..w {
+        let (add, sub) = ((x + r + 1).min(w - 1), x.saturating_sub(r));
+        for j in 0..ROWS {
+            o[j][x] = acc[j] * inv;
+            acc[j] += s[j][add] - s[j][sub];
+        }
+    }
+}
+
 /// One vertical box pass of radius `r`, edges clamped. Works on whole rows, so it reads memory in order and
 /// vectorises. Each band of rows keeps a running sum of the rows in its window: one row in and one out per
 /// output row, instead of adding up all 2r + 1 again.
@@ -1119,12 +1169,21 @@ fn blur_full(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
     if r == 0 || w == 0 || h == 0 {
         return src.to_vec();
     }
-    // Three box passes each way ≈ a gaussian.
+    // Three box passes each way ≈ a gaussian. Rows go four at a time: each row's running sum waits on its last
+    // add, and four independent sums keep the core busy in the meantime (same sums, same order, same results).
     let mut a = vec![0f32; w * h];
-    a.par_chunks_mut(w).zip(src.par_chunks(w)).for_each_init(|| (vec![0f32; w], vec![0f32; w]), |(t1, t2), (o, s)| {
-        box_row(s, t1, r);
-        box_row(t1, t2, r);
-        box_row(t2, o, r);
+    a.par_chunks_mut(w * ROWS).zip(src.par_chunks(w * ROWS)).for_each_init(|| (vec![0f32; w * ROWS], vec![0f32; w * ROWS]), |(t1, t2), (o, s)| {
+        if s.len() == w * ROWS {
+            box_rows(s, t1, w, r);
+            box_rows(t1, t2, w, r);
+            box_rows(t2, o, w, r);
+        } else {
+            for (o, s) in o.chunks_mut(w).zip(s.chunks(w)) {
+                box_row(s, &mut t1[..w], r);
+                box_row(&t1[..w], &mut t2[..w], r);
+                box_row(&t2[..w], o, r);
+            }
+        }
     });
     let mut b = vec![0f32; w * h];
     box_cols(&a, &mut b, w, h, r);
@@ -1372,6 +1431,23 @@ fn geometry_window(src: &Rgb32FImage, p: &Params, win: Option<Window>) -> Rgb32F
     out
 }
 
+/// `crop_imm(src, x, y, w, h).to_image()`, a row at a time on every core (that copies pixel by pixel on one: about
+/// a tenth of a full-size render).
+pub fn crop_copy(src: &Rgb32FImage, x: u32, y: u32, w: u32, h: u32) -> Rgb32FImage {
+    // Clamped to the source as `crop_imm` does.
+    let (sw, sh) = src.dimensions();
+    let (x, y) = (x.min(sw), y.min(sh));
+    let (w, h) = (w.min(sw - x), h.min(sh - y));
+    let (sw, x, w) = (sw as usize, x as usize, w as usize);
+    let mut out = vec![0f32; w * h as usize * 3];
+    let raw = src.as_raw();
+    out.par_chunks_mut((w * 3).max(1)).enumerate().for_each(|(r, row)| {
+        let start = ((y as usize + r) * sw + x) * 3;
+        row.copy_from_slice(&raw[start..start + w * 3]);
+    });
+    Rgb32FImage::from_raw(w as u32, h, out).expect("size matches")
+}
+
 fn reshape(src: &Rgb32FImage, p: &Params, win: Option<Window>) -> Rgb32FImage {
     let (fw, fh) = output_size(src.width(), src.height(), p);
     let turned;
@@ -1387,7 +1463,7 @@ fn reshape(src: &Rgb32FImage, p: &Params, win: Option<Window>) -> Rgb32FImage {
     let [x0, y0, ow, oh] = win.unwrap_or([0, 0, fw, fh]);
     let (ow, oh) = (ow.min(fw.saturating_sub(x0)).max(1), oh.min(fh.saturating_sub(y0)).max(1));
     if Mapper::is_identity(p) {
-        return image::imageops::crop_imm(src, (w as f32 * cl) as u32 + x0, (h as f32 * ct) as u32 + y0, ow, oh).to_image();
+        return crop_copy(src, (w as f32 * cl) as u32 + x0, (h as f32 * ct) as u32 + y0, ow, oh);
     }
     let m = Mapper::new(p, w, h);
     let (hw, hh) = (w as f32 / 2.0, h as f32 / 2.0);
@@ -1771,7 +1847,13 @@ fn finish(mut img: Rgb32FImage, p: &Params, scale: f32, full: (u32, u32), off: (
     }
 
     // Local-contrast inputs (only computed when used).
-    let lp: Vec<f32> = if p.clarity != 0.0 || p.texture != 0.0 { px3(&img).par_iter().map(|c| fpow(luma(*c), 1.0 / 2.2)).collect() } else { vec![] };
+    let lp: Vec<f32> = if p.clarity != 0.0 || p.texture != 0.0 {
+        let mut lp: Vec<f32> = px3(&img).par_iter().map(|c| luma(*c)).collect();
+        lp.par_chunks_mut(1 << 12).for_each(|c| fpow_slice(c, 1.0 / 2.2));
+        lp
+    } else {
+        vec![]
+    };
     let big = (p.clarity != 0.0).then(|| blur(&lp, w, h, big_w.max(big_h) / 60.0));
     let small = (p.texture != 0.0).then(|| blur(&lp, w, h, 4.0 * scale.max(0.25)));
     let haze = (p.dehaze != 0.0).then(|| {
@@ -1824,100 +1906,198 @@ fn finish(mut img: Rgb32FImage, p: &Params, scale: f32, full: (u32, u32), off: (
         crate::gpu::tone_stage(img.as_mut(), w, y0 as f32, [lpo, big.as_deref(), small.as_deref(), haze.as_deref()], prm)
     };
     if !on_gpu {
+    // The same per-pixel maths as before, in blocks of pixels with one step at a time, so that the steps without
+    // table lookups or branches run on all SIMD lanes at once. Results are bit for bit the same.
+    const B: usize = 64;
+    let s_haze = (p.dehaze / 100.0 * 0.9).clamp(-0.9, 0.9);
+    let k_clar = p.clarity / 100.0 * 0.6;
+    let k_tex = p.texture / 100.0 * 1.2;
+    let k_sat = 1.0 + p.saturation / 100.0;
+    let k_vib = p.vibrance / 100.0;
+    let k_dh = p.dehaze / 400.0;
+    let rough = p.gr_rough / 100.0;
+    let gr_k = p.gr_amt / 100.0 * 0.22;
+    let gr_hi = 1.0 - p.gr_hi / 100.0;
+    let grain_on = p.gr_amt > 0.0;
+    // Display encode (Standard, or AgX), then the curves and colour mixer.
+    let display = |c: [f32; 3]| {
+        let mut e = if p.agx { agx(c) } else { soft_white(c).map(linear_to_srgb) };
+        if let Some(t) = &curves {
+            if p.curve_lum {
+                let l = luma(e);
+                let k = if l > 1e-5 { table(&t[0], l) / l } else { 1.0 };
+                e = [0, 1, 2].map(|j| table(&t[j + 1], e[j] * k));
+            } else {
+                e = [0, 1, 2].map(|k| table(&t[k + 1], table(&t[0], e[k])));
+            }
+        }
+        if mixer_on {
+            let (hh, s, v) = rgb_to_hsv(e);
+            let (a, b, t) = band_pair(hh);
+            let [dh, ds, dl] = [0, 1, 2].map(|k| p.hsl[a][k] * (1.0 - t) + p.hsl[b][k] * t);
+            e = hsv_to_rgb(hh + dh * 0.3, (s * (1.0 + ds / 100.0)).clamp(0.0, 1.0), (v * (1.0 + dl / 100.0 * 0.4 * s)).max(0.0));
+        }
+        e
+    };
+    // The LUT, then the post-crop vignette, at output position (gx, gy).
+    let lut_vignette = |mut e: [f32; 3], gx: f32, gy: f32| {
+        if let Some(l) = &lut {
+            let v = l.apply(e);
+            e = [0, 1, 2].map(|k| e[k] + (v[k] - e[k]) * p.lut_amt / 100.0);
+        }
+        if p.vig != 0.0 {
+            let (nx, ny) = ((gx - cx) / cx, (gy - cy) / cy);
+            // roundness: -100 rounded rectangle, 0 ellipse fitting the frame, +100 circle
+            let t = vr_round.max(0.0);
+            let (ax, ay) = (1.0 + t * (big_w / big_h - 1.0).max(0.0), 1.0 + t * (big_h / big_w - 1.0).max(0.0));
+            let (ex, ey) = (nx * ax / ax.max(ay), ny * ay / ax.max(ay));
+            let pe = 2.0 - vr_round.min(0.0) * 4.0;
+            let r = if pe == 2.0 { (ex * ex + ey * ey).sqrt() * std::f32::consts::FRAC_1_SQRT_2 } else { fpow(fpow(ex.abs(), pe) + fpow(ey.abs(), pe), 1.0 / pe) / 2f32.powf(1.0 / pe) };
+            let start = p.vig_mid / 100.0 * 0.9;
+            let m = smooth(start, start + 0.05 + p.vig_fea / 100.0 * 0.6, r);
+            let a = p.vig / 100.0;
+            let protect = 1.0 - p.vig_hi / 100.0 * smooth(0.6, 1.0, luma(e));
+            e = if a < 0.0 { e.map(|v| v * (1.0 + a * m * protect)) } else { e.map(|v| v + (1.0 - v) * a * m) };
+        }
+        e
+    };
+    if haze.is_none() && !tone_on && !sat_on && !grade_on && !grain_on {
+        // Nothing to batch: straight through, pixel by pixel.
+        img.par_chunks_mut(w * 3).enumerate().for_each(|(y, row)| {
+            let gy = (y + y0) as f32;
+            for (x, px) in px3_mut(row).iter_mut().enumerate() {
+                *px = lut_vignette(display(*px), (x + x0) as f32, gy);
+            }
+        });
+    } else {
     img.par_chunks_mut(w * 3).enumerate().for_each(|(y, row)| {
-        for (x, px) in px3_mut(row).iter_mut().enumerate() {
-            let i = y * w + x;
-            let (gx, gy) = ((x + x0) as f32, (y + y0) as f32);
-            let mut c = *px;
+        let gy = (y + y0) as f32;
+        let mut cr = [0f32; B];
+        let mut cg = [0f32; B];
+        let mut cb = [0f32; B];
+        let mut t1 = [0f32; B];
+        let mut t2 = [0f32; B];
+        for (bi, block) in row.chunks_mut(B * 3).enumerate() {
+            let n = block.len() / 3;
+            let xs = bi * B;
+            let i0 = y * w + xs;
+            let (cr, cg, cb) = (&mut cr[..n], &mut cg[..n], &mut cb[..n]);
+            let (t1, t2) = (&mut t1[..n], &mut t2[..n]);
+            for (k, px) in px3(block).iter().enumerate() {
+                (cr[k], cg[k], cb[k]) = (px[0], px[1], px[2]);
+            }
             if let Some(hz) = &haze {
-                let s = (p.dehaze / 100.0 * 0.9).clamp(-0.9, 0.9);
-                c = if s > 0.0 { c.map(|v| ((v - s * hz[i]) / (1.0 - s * hz[i])).max(0.0)) } else { c.map(|v| v + (-s) * 0.25 * (0.6 - v).max(0.0)) };
+                let hz = &hz[i0..i0 + n];
+                let s = s_haze;
+                for ch in [&mut *cr, &mut *cg, &mut *cb] {
+                    if s > 0.0 {
+                        ch.iter_mut().zip(hz).for_each(|(v, h)| *v = ((*v - s * h) / (1.0 - s * h)).max(0.0));
+                    } else {
+                        ch.iter_mut().for_each(|v| *v = *v + (-s) * 0.25 * (0.6 - *v).max(0.0));
+                    }
+                }
             }
             // Tone on luminance, colour ratios preserved (skipped when it would change nothing).
             if tone_on {
-            let y0 = luma(c);
-            let mut l = fpow(y0.max(0.0), 1.0 / 2.2);
-            let midw = bump(l, 0.5, 0.6);
-            if let Some(b) = &big {
-                l += p.clarity / 100.0 * 0.6 * (lp[i] - b[i]) * midw;
-            }
-            if let Some(b) = &small {
-                l += p.texture / 100.0 * 1.2 * (lp[i] - b[i]);
-            }
-            l = tone(l, p);
-            let y1 = fpow(l.max(0.0), 2.2);
-            c = if y0 > 1e-6 { c.map(|v| v * y1 / y0) } else { [y1; 3] };
+                // t1 = y0 (luminance before), t2 = l (perceptual, then toned, then back to linear).
+                for k in 0..n {
+                    t1[k] = luma([cr[k], cg[k], cb[k]]);
+                    t2[k] = t1[k].max(0.0);
+                }
+                fpow_slice(t2, 1.0 / 2.2);
+                if let Some(b) = &big {
+                    let (lp, b) = (&lp[i0..i0 + n], &b[i0..i0 + n]);
+                    for k in 0..n {
+                        let midw = bump(t2[k], 0.5, 0.6);
+                        t2[k] += k_clar * (lp[k] - b[k]) * midw;
+                    }
+                }
+                if let Some(b) = &small {
+                    let (lp, b) = (&lp[i0..i0 + n], &b[i0..i0 + n]);
+                    for k in 0..n {
+                        t2[k] += k_tex * (lp[k] - b[k]);
+                    }
+                }
+                for l in t2.iter_mut() {
+                    *l = tone(*l, p).max(0.0);
+                }
+                fpow_slice(t2, 2.2);
+                for k in 0..n {
+                    let (y0, y1) = (t1[k], t2[k]);
+                    if y0 > 1e-6 {
+                        cr[k] = cr[k] * y1 / y0;
+                        cg[k] = cg[k] * y1 / y0;
+                        cb[k] = cb[k] * y1 / y0;
+                    } else {
+                        (cr[k], cg[k], cb[k]) = (y1, y1, y1);
+                    }
+                }
             }
             // Saturation / vibrance.
             if sat_on {
-                let yl = luma(c);
-                let sat0 = rgb_to_hsv(c).1.min(1.0);
-                let k = 1.0 + p.saturation / 100.0 + p.vibrance / 100.0 * (1.0 - sat0).powi(2) + p.dehaze / 400.0;
-                c = c.map(|v| yl + (v - yl) * k);
+                for k in 0..n {
+                    let c = [cr[k], cg[k], cb[k]];
+                    let yl = luma(c);
+                    let sat0 = hsv_sat(c).min(1.0);
+                    let kk = k_sat + k_vib * (1.0 - sat0).powi(2) + k_dh;
+                    (cr[k], cg[k], cb[k]) = (yl + (c[0] - yl) * kk, yl + (c[1] - yl) * kk, yl + (c[2] - yl) * kk);
+                }
             }
             // Display encode (Standard, or AgX), then perceptual colour work.
-            let mut e = if p.agx { agx(c) } else { soft_white(c).map(linear_to_srgb) };
-            if let Some(t) = &curves {
-                if p.curve_lum {
-                    let l = luma(e);
-                    let k = if l > 1e-5 { table(&t[0], l) / l } else { 1.0 };
-                    e = [0, 1, 2].map(|j| table(&t[j + 1], e[j] * k));
-                } else {
-                    e = [0, 1, 2].map(|k| table(&t[k + 1], table(&t[0], e[k])));
-                }
-            }
-            if mixer_on {
-                let (hh, s, v) = rgb_to_hsv(e);
-                let (a, b, t) = band_pair(hh);
-                let [dh, ds, dl] = [0, 1, 2].map(|k| p.hsl[a][k] * (1.0 - t) + p.hsl[b][k] * t);
-                e = hsv_to_rgb(hh + dh * 0.3, (s * (1.0 + ds / 100.0)).clamp(0.0, 1.0), (v * (1.0 + dl / 100.0 * 0.4 * s)).max(0.0));
+            for k in 0..n {
+                let e = display([cr[k], cg[k], cb[k]]);
+                (cr[k], cg[k], cb[k]) = (e[0], e[1], e[2]);
             }
             if grade_on {
-                let le = luma(e).clamp(0.0, 1.0);
-                let ws = fpow((1.0 - le / mid).clamp(0.0, 1.0), g_exp);
-                let wh = fpow(((le - mid) / (1.0 - mid)).clamp(0.0, 1.0), g_exp);
-                let wm = (1.0 - ws - wh).max(0.0);
-                for (z, wz) in [ws, wm, wh, 1.0].into_iter().enumerate() {
-                    let lum = p.grade[z][2] / 100.0 * 0.2;
-                    e = [0, 1, 2].map(|j| e[j] + wz * (grade_cols[z][j] + lum));
+                // t1 = shadow weight, t2 = highlight weight.
+                for k in 0..n {
+                    let le = luma([cr[k], cg[k], cb[k]]).clamp(0.0, 1.0);
+                    t1[k] = (1.0 - le / mid).clamp(0.0, 1.0);
+                    t2[k] = ((le - mid) / (1.0 - mid)).clamp(0.0, 1.0);
+                }
+                fpow_slice(t1, g_exp);
+                fpow_slice(t2, g_exp);
+                for k in 0..n {
+                    let (ws, wh) = (t1[k], t2[k]);
+                    let wm = (1.0 - ws - wh).max(0.0);
+                    let mut e = [cr[k], cg[k], cb[k]];
+                    for (z, wz) in [ws, wm, wh, 1.0].into_iter().enumerate() {
+                        let lum = p.grade[z][2] / 100.0 * 0.2;
+                        e = [0, 1, 2].map(|j| e[j] + wz * (grade_cols[z][j] + lum));
+                    }
+                    (cr[k], cg[k], cb[k]) = (e[0], e[1], e[2]);
                 }
             }
-            if let Some(l) = &lut {
-                let v = l.apply(e);
-                e = [0, 1, 2].map(|k| e[k] + (v[k] - e[k]) * p.lut_amt / 100.0);
+            if lut.is_some() || p.vig != 0.0 {
+                for k in 0..n {
+                    let e = lut_vignette([cr[k], cg[k], cb[k]], (xs + k + x0) as f32, gy);
+                    (cr[k], cg[k], cb[k]) = (e[0], e[1], e[2]);
+                }
             }
-            // Post-crop vignette.
-            if p.vig != 0.0 {
-                let (nx, ny) = ((gx - cx) / cx, (gy - cy) / cy);
-                // roundness: -100 rounded rectangle, 0 ellipse fitting the frame, +100 circle
-                let t = vr_round.max(0.0);
-                let (ax, ay) = (1.0 + t * (big_w / big_h - 1.0).max(0.0), 1.0 + t * (big_h / big_w - 1.0).max(0.0));
-                let (ex, ey) = (nx * ax / ax.max(ay), ny * ay / ax.max(ay));
-                let pe = 2.0 - vr_round.min(0.0) * 4.0;
-                let r = if pe == 2.0 { (ex * ex + ey * ey).sqrt() * std::f32::consts::FRAC_1_SQRT_2 } else { fpow(fpow(ex.abs(), pe) + fpow(ey.abs(), pe), 1.0 / pe) / 2f32.powf(1.0 / pe) };
-                let start = p.vig_mid / 100.0 * 0.9;
-                let m = smooth(start, start + 0.05 + p.vig_fea / 100.0 * 0.6, r);
-                let a = p.vig / 100.0;
-                let protect = 1.0 - p.vig_hi / 100.0 * smooth(0.6, 1.0, luma(e));
-                e = if a < 0.0 { e.map(|v| v * (1.0 + a * m * protect)) } else { e.map(|v| v + (1.0 - v) * a * m) };
+            if grain_on {
+                let gy = gy / grain_px;
+                for k in 0..n {
+                    let gx = (xs + k + x0) as f32 / grain_px;
+                    let nz = value_noise(gx, gy) * (1.0 - rough * 0.5) + value_noise(gx * 2.3 + 17.0, gy * 2.3 + 5.0) * rough * 0.5 - 0.5;
+                    let le = luma([cr[k], cg[k], cb[k]]);
+                    let amt = gr_k * (0.3 + bump(le, 0.5, 0.7)) * (1.0 - gr_hi * smooth(0.55, 0.95, le));
+                    cr[k] += nz * amt;
+                    cg[k] += nz * amt;
+                    cb[k] += nz * amt;
+                }
             }
-            if p.gr_amt > 0.0 {
-                let (gx, gy) = (gx / grain_px, gy / grain_px);
-                let rough = p.gr_rough / 100.0;
-                let n = value_noise(gx, gy) * (1.0 - rough * 0.5) + value_noise(gx * 2.3 + 17.0, gy * 2.3 + 5.0) * rough * 0.5 - 0.5;
-                let le = luma(e);
-                let amt = p.gr_amt / 100.0 * 0.22 * (0.3 + bump(le, 0.5, 0.7)) * (1.0 - (1.0 - p.gr_hi / 100.0) * smooth(0.55, 0.95, le));
-                e = e.map(|v| v + n * amt);
+            for (k, px) in px3_mut(block).iter_mut().enumerate() {
+                *px = [cr[k], cg[k], cb[k]];
             }
-            *px = e;
         }
     });
+    }
     }
 
     detail(&mut img, p, scale);
     // A wide-gamut export keeps the negative channels (`colour::to_space` maps them into its gamut).
     let lo = if KEEP_GAMUT.with(|k| k.get()) { -1.0 } else { 0.0 };
-    img.iter_mut().for_each(|v| *v = v.clamp(lo, 1.0));
+    img.par_chunks_mut(1 << 16).for_each(|c| c.iter_mut().for_each(|v| *v = v.clamp(lo, 1.0)));
     img
 }
 
@@ -2069,12 +2249,20 @@ fn detail(img: &mut Rgb32FImage, p: &Params, scale: f32) {
     if !sharpen && p.nr_lum == 0.0 && p.nr_col == 0.0 && p.o_fringe == 0.0 {
         return;
     }
-    let y: Vec<f32> = px3(img).par_iter().map(|c| luma(*c)).collect();
-    let cb: Vec<f32> = px3(img).par_iter().zip(&y).map(|(c, l)| c[2] - l).collect();
-    let cr: Vec<f32> = px3(img).par_iter().zip(&y).map(|(c, l)| c[0] - l).collect();
+    // Luminance and the two colour differences, in one pass.
+    let n = w * h;
+    let (mut y, mut cb, mut cr) = (vec![0f32; n], vec![0f32; n], vec![0f32; n]);
+    const CH: usize = 1 << 14;
+    y.par_chunks_mut(CH).zip(cb.par_chunks_mut(CH)).zip(cr.par_chunks_mut(CH)).zip(img.par_chunks(CH * 3)).for_each(|(((y, cb), cr), src)| {
+        for (k, c) in px3(src).iter().enumerate() {
+            let l = luma(*c);
+            (y[k], cb[k], cr[k]) = (l, c[2] - l, c[0] - l);
+        }
+    });
     let edge_src = blur(&y, w, h, 1.0 * scale.max(0.5));
     let col_sigma = (1.0 + p.nr_col / 12.0) * scale.max(0.25);
-    let (cb_b, cr_b) = if p.nr_col > 0.0 || p.o_fringe > 0.0 { (blur(&cb, w, h, col_sigma), blur(&cr, w, h, col_sigma)) } else { (cb.clone(), cr.clone()) };
+    let blurred = (p.nr_col > 0.0 || p.o_fringe > 0.0).then(|| (blur(&cb, w, h, col_sigma), blur(&cr, w, h, col_sigma)));
+    let (cb_b, cr_b) = blurred.as_ref().map_or((&cb, &cr), |(b, r)| (b, r));
     let y_nr = (p.nr_lum > 0.0).then(|| blur(&y, w, h, (0.6 + p.nr_lum / 60.0) * scale.max(0.25)));
     let y_sh = sharpen.then(|| blur(&y, w, h, p.sh_rad * scale));
     img.par_chunks_mut(w * 3).enumerate().for_each(|(row_i, row)| {

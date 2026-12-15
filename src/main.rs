@@ -34,9 +34,10 @@ mod fill;
 mod dcp;
 mod import;
 mod presets;
+mod bench;
 
 use develop::Params;
-use image::{DynamicImage, Rgb32FImage, codecs::jpeg::JpegEncoder};
+use image::{Rgb32FImage, codecs::jpeg::JpegEncoder};
 use std::path::{Path, PathBuf};
 
 /// Edits live next to the photo: `IMG_0001.NEF.ferrotype.json`.
@@ -482,7 +483,7 @@ pub fn write_export(full: &Rgb32FImage, p: &Params, o: &ExportOpts, out: &Path, 
     if o.max_kb > 0 && o.ext == "jpg" {
         let img = render_export(full, p, o);
         jpeg_fits(&img)?;
-        let rgb = DynamicImage::ImageRgb32F(img).to_rgb8();
+        let rgb = output::rgb8(&img);
         return std::fs::write(out, jpeg_within(&rgb, o.quality, o.max_kb, &e)?).map_err(|e| e.to_string());
     }
     save_output_with(render_export(full, p, o), out, o.quality, &e)
@@ -497,13 +498,12 @@ pub fn save_output(img: Rgb32FImage, out: &Path, quality: u8) -> Result<(), Stri
 /// `save_output`, plus what `e` holds (camera details, colour profile, DPI) in whichever format it is.
 pub fn save_output_with(img: Rgb32FImage, out: &Path, quality: u8, e: &output::Embed) -> Result<(), String> {
     let ext = out.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    let dynimg = DynamicImage::ImageRgb32F(img);
     match ext.as_str() {
-        "tif" | "tiff" => output::write_tiff(&dynimg.to_rgb16(), out, e),
-        "png" => output::write_png(&dynimg.to_rgb8(), out, e),
+        "tif" | "tiff" => output::write_tiff(&output::rgb16(&img), out, e),
+        "png" => output::write_png(&output::rgb8(&img), out, e),
         _ => {
-            jpeg_fits(dynimg.as_rgb32f().unwrap())?;
-            let rgb = dynimg.to_rgb8();
+            jpeg_fits(&img)?;
+            let rgb = output::rgb8(&img);
             std::fs::write(out, encode_jpeg(&rgb, quality, e)?).map_err(|e| e.to_string())
         }
     }
