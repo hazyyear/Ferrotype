@@ -17,6 +17,8 @@ use image::Rgb32FImage;
 use rawler::rawimage::{RawImage, RawPhotometricInterpretation};
 use rayon::prelude::*;
 
+mod rcd_rows;
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Sensor {
     Bayer,
@@ -37,40 +39,102 @@ pub fn develop(raw: &RawImage) -> Option<Rgb32FImage> {
         rawler::imgop::sensor::SensorType::Xtrans => Sensor::XTrans,
         _ => return None,
     };
-    let mut r = raw.clone();
-    r.apply_scaling().ok()?;
-    let mut data = match std::mem::replace(&mut r.data, rawler::rawimage::RawImageData::Float(vec![])) {
-        rawler::rawimage::RawImageData::Float(v) => v,
-        other => other.as_f32().into_owned(),
-    };
-    let (w, h) = (r.width, r.height);
+    let (w, h) = (raw.width, raw.height);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let (mut data, bright) = scaled(raw);
     let cfa = &config.cfa;
-    // The pattern repeats every cfa.width × cfa.height pixels: build one tile and repeat it row by row.
+    // The pattern repeats every cfa.width × cfa.height pixels: build the tile's rows once, full width, and copy
+    // them down the picture.
     let (tw, th) = (cfa.width.max(1), cfa.height.max(1));
-    let tile: Vec<u8> = (0..th * tw).map(|k| cfa.color_at(k / tw, k % tw) as u8).collect();
+    let tile: Vec<u8> = (0..th * w).map(|k| cfa.color_at(k / w, k % w % tw) as u8).collect();
     let mut pattern = vec![0u8; w * h];
-    pattern.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
-        let t = &tile[(y % th) * tw..][..tw];
-        row.iter_mut().enumerate().for_each(|(x, v)| *v = t[x % tw]);
-    });
+    pattern.par_chunks_mut(w).enumerate().for_each(|(y, row)| row.copy_from_slice(&tile[(y % th) * w..][..w]));
     let wb = if raw.wb_coeffs[0].is_nan() || raw.wb_coeffs[1] <= 0.0 { [1.0; 3] } else { [0, 1, 2].map(|c| raw.wb_coeffs[c] / raw.wb_coeffs[1]) };
-    reconstruct_highlights(&mut data, &pattern, w, h, wb);
-    let planes = match sensor {
-        Sensor::Bayer => rcd(&data, &pattern, w, h),
-        Sensor::XTrans => xtrans(&data, &pattern, w, h),
-    };
+    highlights(&mut data, &pattern, w, h, wb, bright.as_deref());
     // Active area (the sensor's usable part), then the camera's default crop inside it: converted straight into
     // the cropped picture, so the full frame is never copied once more.
     let crop = raw.crop_area.or(raw.active_area).unwrap_or(rawler::imgop::Rect::new(rawler::imgop::Point::new(0, 0), rawler::imgop::Dim2::new(w, h)));
     let (cx, cy) = (crop.p.x.min(w.saturating_sub(1)), crop.p.y.min(h.saturating_sub(1)));
     let (cw, ch) = (crop.d.w.min(w - cx).max(1), crop.d.h.min(h - cy).max(1));
-    let rgb = to_srgb(raw, &planes, w, (cx, cy, cw, ch))?;
+    let (m, wb4) = srgb_matrix(raw)?;
+    // Bayer: demosaiced and converted a few rows at a time, straight into the cropped picture.
+    let fused = if sensor == Sensor::Bayer { rcd_rows::rgb(&data, &pattern, w, h, (cx, cy, cw, ch), m, wb4) } else { None };
+    let rgb = match fused {
+        Some(rgb) => rgb,
+        None => {
+            let planes = match sensor {
+                Sensor::Bayer => rcd(&data, &pattern, w, h),
+                Sensor::XTrans => xtrans(&data, &pattern, w, h),
+            };
+            to_srgb(&planes, w, (cx, cy, cw, ch), m, wb4)
+        }
+    };
     Rgb32FImage::from_raw(cw as u32, ch as u32, rgb)
 }
 
-/// White balance (the camera's as-shot), then camera RGB → linear sRGB with the camera's D65 matrix, as rawler
-/// does, but keeping negative channels (colours sRGB can't show).
-fn to_srgb(raw: &RawImage, planes: &[Vec<f32>; 3], w: usize, (cx, cy, cw, ch): (usize, usize, usize, usize)) -> Option<Vec<f32>> {
+/// The sensor's values between black (0) and white (1): what rawler's `apply_scaling` leaves in a copy of the
+/// RAW, value for value, made in one pass from the RAW as it was read (no copy of it, no pass to turn it into
+/// floats first). With it, for each row, whether any of its values reaches `CLIP` (None if that wasn't looked
+/// at).
+///
+/// rawler scales whole pairs of rows and whole pairs of columns (four black and white levels, one for each
+/// place in a 2×2 tile), so an odd last row or column stays as it was read: kept as it is.
+fn scaled(raw: &RawImage) -> (Vec<f32>, Option<Vec<bool>>) {
+    use rawler::rawimage::RawImageData;
+    let w = raw.width;
+    let (black, white) = (raw.blacklevel.as_bayer_array(), raw.whitelevel.as_bayer_array());
+    let n = match &raw.data {
+        RawImageData::Integer(d) => d.len(),
+        RawImageData::Float(d) => d.len(),
+    };
+    let mut out = vec![0f32; n];
+    let mut bright = vec![false; n.div_ceil(w)];
+    out.par_chunks_mut(2 * w).zip(bright.par_chunks_mut(2)).enumerate().for_each(|(pair, (out, bright))| {
+        let at = pair * 2 * w;
+        let whole = out.len() == 2 * w;
+        for (r, (line, bright)) in out.chunks_mut(w).zip(bright).enumerate() {
+            let (black, white) = ([black[2 * r], black[2 * r + 1]], [white[2 * r], white[2 * r + 1]]);
+            match &raw.data {
+                RawImageData::Integer(d) => scale_line(line, &d[at + r * w..][..line.len()], black, white, whole),
+                RawImageData::Float(d) => scale_line(line, &d[at + r * w..][..line.len()], black, white, whole),
+            }
+            *bright = line.iter().fold(false, |any, &v| any | (v >= CLIP));
+        }
+    });
+    let rows = (n == w * raw.height).then_some(bright);
+    (out, rows)
+}
+
+/// One row of `scaled`: `black` and `white` for its even and odd columns; a row that isn't `whole` (and the
+/// last column of an odd width) is only turned into floats.
+fn scale_line<T: Copy>(line: &mut [f32], src: &[T], black: [f32; 2], white: [f32; 2], whole: bool)
+where
+    f32: From<T>,
+{
+    // The same operations as rawler's `correct_blacklevel_cfa`.
+    let max = [white[0] - black[0], white[1] - black[1]];
+    let clip = |v: f32| if v.is_sign_negative() { 0.0 } else { v };
+    let (pairs, rest) = line.as_chunks_mut::<2>();
+    let (from, from_rest) = src.as_chunks::<2>();
+    if whole {
+        for (o, s) in pairs.iter_mut().zip(from) {
+            *o = [clip(f32::from(s[0]) - black[0]) / max[0], clip(f32::from(s[1]) - black[1]) / max[1]];
+        }
+    } else {
+        for (o, s) in pairs.iter_mut().zip(from) {
+            *o = [f32::from(s[0]), f32::from(s[1])];
+        }
+    }
+    for (o, s) in rest.iter_mut().zip(from_rest) {
+        *o = f32::from(*s);
+    }
+}
+
+/// The camera RGB → linear sRGB matrix (the camera's D65 matrix, as rawler uses it) and the as-shot white
+/// balance, or None for a camera without a usable matrix.
+fn srgb_matrix(raw: &RawImage) -> Option<([[f32; 3]; 3], [f32; 4])> {
     use rawler::imgop::matrix::{multiply, normalize, pseudo_inverse, transform_1d};
     use rawler::imgop::xyz::{Illuminant, SRGB_TO_XYZ_D65};
     let (illu, m) = raw.color_matrix_find_first([Illuminant::D65, Illuminant::A, Illuminant::B, Illuminant::C, Illuminant::D50, Illuminant::D55, Illuminant::D75, Illuminant::Daylight, Illuminant::Flash])?;
@@ -84,8 +148,13 @@ fn to_srgb(raw: &RawImage, planes: &[Vec<f32>; 3], w: usize, (cx, cy, cw, ch): (
     let rgb2cam = normalize(multiply(&xyz2cam, &SRGB_TO_XYZ_D65));
     let cam2rgb = pseudo_inverse(rgb2cam);
     let wb = if raw.wb_coeffs[0].is_nan() { [1.0; 4] } else { raw.wb_coeffs };
+    Some((cam2rgb, wb))
+}
+
+/// White balance (the camera's as-shot), then camera RGB → linear sRGB, as rawler does, but keeping negative
+/// channels (colours sRGB can't show).
+fn to_srgb(planes: &[Vec<f32>; 3], w: usize, (cx, cy, cw, ch): (usize, usize, usize, usize), m: [[f32; 3]; 3], wb: [f32; 4]) -> Vec<f32> {
     let mut out = vec![0f32; cw * ch * 3];
-    let m = cam2rgb;
     out.par_chunks_mut(cw * 3).enumerate().for_each(|(y, row)| {
         let i0 = (cy + y) * w + cx;
         let (pr, pg, pb) = (&planes[0][i0..i0 + cw], &planes[1][i0..i0 + cw], &planes[2][i0..i0 + cw]);
@@ -98,7 +167,7 @@ fn to_srgb(raw: &RawImage, planes: &[Vec<f32>; 3], w: usize, (cx, cy, cw, ch): (
             *px = if s0 + s1 + s2 < 0.0 { [0.0; 3] } else { [s0, s1, s2] };
         }
     });
-    Some(out)
+    out
 }
 
 /// A photosite at or above this (after black and white level scaling) has clipped.
@@ -116,6 +185,126 @@ const CLIP: f32 = 0.987;
 /// It can guess wrong where a clipped area touches something of a different colour (a lamp against a red wall):
 /// the edge colour is averaged over the whole photo.
 pub fn reconstruct_highlights(data: &mut [f32], pattern: &[u8], w: usize, h: usize, wb: [f32; 3]) -> usize {
+    highlights(data, pattern, w, h, wb, None)
+}
+
+/// `reconstruct_highlights`, with what is already known about the rows: `bright[y]` false says row `y` holds no
+/// clipped photosite, so it isn't looked at again.
+///
+/// Most photos have no clipped photosites, or a few in one place, so this works on the bands of rows near one
+/// (within the 3 rows the edge of a clipped area reaches) and leaves the rest of the photo alone.
+fn highlights(data: &mut [f32], pattern: &[u8], w: usize, h: usize, wb: [f32; 3], bright: Option<&[bool]>) -> usize {
+    if w < 3 || h < 3 || data.len() != w * h || pattern.len() != w * h {
+        return 0;
+    }
+    // The edge of the clipped areas: unclipped photosites within 3 of a clipped one.
+    const R: usize = 3;
+    let bright: Vec<bool> = data.par_chunks(w).enumerate().map(|(y, row)| bright.is_none_or(|b| b[y]) && row.iter().fold(false, |any, &v| any | (v >= CLIP))).collect();
+    if !bright.contains(&true) {
+        return 0;
+    }
+    // Runs of rows within R of a row with a clipped photosite: everything below happens inside them.
+    let mut bands: Vec<(usize, usize)> = Vec::new();
+    for y in (0..h).filter(|&y| bright[y.saturating_sub(R)..(y + R + 1).min(h)].contains(&true)) {
+        match bands.last_mut() {
+            Some(b) if b.1 == y => b.1 = y + 1,
+            _ => bands.push((y, y + 1)),
+        }
+    }
+    let data_now: &[f32] = data;
+    let wb = wb.map(|v| if v.is_finite() && v > 0.0 { v } else { 1.0 });
+    let val = |d: &[f32], i: usize| d[i] * wb[pattern[i] as usize];
+    // The other two colours around photosite i, white balanced: the cube of the mean of the cube roots.
+    let opposed = |d: &[f32], i: usize| -> f32 {
+        let (x, y) = ((i % w) as isize, (i / w) as isize);
+        let me = pattern[i] as usize;
+        let (mut acc, mut n) = ([0f32; 3], [0u32; 3]);
+        for dy in -1isize..=1 {
+            for dx in -1isize..=1 {
+                let (xx, yy) = ((x + dx).clamp(0, w as isize - 1) as usize, (y + dy).clamp(0, h as isize - 1) as usize);
+                let j = yy * w + xx;
+                let k = pattern[j] as usize;
+                if k != me && k < 3 {
+                    acc[k] += val(d, j).max(0.0).cbrt();
+                    n[k] += 1;
+                }
+            }
+        }
+        let (mut sum, mut m) = (0f32, 0f32);
+        for k in 0..3 {
+            if k != me && n[k] > 0 {
+                sum += acc[k] / n[k] as f32;
+                m += 1.0;
+            }
+        }
+        if m > 0.0 { (sum / m).powi(3) } else { val(d, i) }
+    };
+    // Each band's clipped photosites and the places within R of one (separable dilation). A band reaches R rows
+    // past its clipped rows (or to the edge of the photo), so both are what they would be for the whole photo.
+    let masks: Vec<(Vec<bool>, Vec<bool>)> = bands.iter().map(|&(y0, y1)| {
+        let clipped: Vec<bool> = data_now[y0 * w..y1 * w].par_iter().map(|&v| v >= CLIP).collect();
+        let near = dilate(&clipped, w, y1 - y0, R);
+        (clipped, near)
+    }).collect();
+    // Colour correction per channel: how each colour compares with its opposed colours along that edge. Summed
+    // row by row in order, whatever the number of threads.
+    let (mut sum, mut cnt) = ([0f64; 3], [0u64; 3]);
+    for (&(y0, y1), (clipped, near)) in bands.iter().zip(&masks) {
+        let rows: Vec<([f64; 3], [u64; 3])> = (y0..y1).into_par_iter().map(|y| {
+            let (mut s, mut n) = ([0f64; 3], [0u64; 3]);
+            for i in y * w..(y + 1) * w {
+                let b = i - y0 * w;
+                if near[b] && !clipped[b] && data_now[i] > 0.2 {
+                    let k = pattern[i] as usize;
+                    let o = opposed(data_now, i);
+                    if k < 3 && o > 0.02 {
+                        s[k] += (val(data_now, i) / o).ln() as f64;
+                        n[k] += 1;
+                    }
+                }
+            }
+            (s, n)
+        }).collect();
+        for (s, n) in rows {
+            for k in 0..3 {
+                sum[k] += s[k];
+                cnt[k] += n[k];
+            }
+        }
+    }
+    // Geometric mean of the ratios, kept to a sane range (one odd edge can't paint a highlight bright green).
+    let chroma = [0, 1, 2].map(|k| if cnt[k] > 0 { ((sum[k] / cnt[k] as f64).exp() as f32).clamp(0.25, 4.0) } else { 1.0 });
+    // Where every photosite around is clipped too (the sun, a lamp) there is no colour to rebuild from: the
+    // channel with the most white-balance gain would end up highest and tint it. Those stay neutral, at the
+    // highest white-balanced clip level.
+    let white = wb[0].max(wb[1]).max(wb[2]);
+    let mut fixed: Vec<(usize, f32)> = Vec::new();
+    for (&(y0, y1), (clipped, _)) in bands.iter().zip(&masks) {
+        // The photosites around a clipped one are in its band (rows past the edge of the photo count as the
+        // edge row, as do columns).
+        let all_clipped = |i: usize| {
+            let (x, y) = ((i % w) as isize, (i / w) as isize);
+            (-1isize..=1).all(|dy| (-1isize..=1).all(|dx| {
+                let (xx, yy) = ((x + dx).clamp(0, w as isize - 1) as usize, (y + dy).clamp(0, h as isize - 1) as usize);
+                clipped[(yy - y0) * w + xx]
+            }))
+        };
+        fixed.par_extend((y0 * w..y1 * w).into_par_iter().filter(|&i| clipped[i - y0 * w]).map(|i| {
+            let k = (pattern[i] as usize).min(2);
+            let v = if all_clipped(i) { white.max(val(data_now, i)) } else { val(data_now, i).max(opposed(data_now, i) * chroma[k]) };
+            (i, v / wb[k])
+        }));
+    }
+    for &(i, v) in &fixed {
+        data[i] = v;
+    }
+    fixed.len()
+}
+
+/// `reconstruct_highlights` over the whole photo at once, as it was before it worked in bands: what the tests
+/// compare the bands with.
+#[cfg(test)]
+fn reconstruct_highlights_plain(data: &mut [f32], pattern: &[u8], w: usize, h: usize, wb: [f32; 3]) -> usize {
     if w < 3 || h < 3 || data.len() != w * h || pattern.len() != w * h {
         return 0;
     }
@@ -261,6 +450,12 @@ fn bilinear_edges(cfa: &[f32], pattern: &[u8], w: usize, h: usize, radius: usize
 
 /// RCD demosaicing for a 2×2 Bayer pattern.
 pub fn rcd(cfa: &[f32], pattern: &[u8], w: usize, h: usize) -> [Vec<f32>; 3] {
+    rcd_rows::planes(cfa, pattern, w, h).unwrap_or_else(|| rcd_plain(cfa, pattern, w, h))
+}
+
+/// RCD in whole-plane passes: what `rcd_rows` does a few rows at a time (and is tested against, bit for bit),
+/// and what still runs for anything it leaves (a tiny picture, a pattern that isn't a plain Bayer tile).
+fn rcd_plain(cfa: &[f32], pattern: &[u8], w: usize, h: usize) -> [Vec<f32>; 3] {
     if w < 16 || h < 16 {
         return bilinear(cfa, pattern, w, h, 1);
     }
@@ -800,5 +995,178 @@ mod real {
             let enc: Vec<u8> = c.iter().map(|v| (crate::load::linear_to_srgb(*v * 2.0).max(0.0) * 255.0) as u8).collect();
             image::RgbImage::from_raw(400, 400, enc).unwrap().save(out.join(format!("{name}.png"))).unwrap();
         }
+    }
+}
+
+/// The faster RAW open against the steps it replaced, bit for bit: rawler's level scaling, the highlights
+/// worked out over the whole photo, the demosaic in whole-plane passes and the colour conversion after it.
+#[cfg(test)]
+mod same_as_before {
+    use super::*;
+    use rawler::rawimage::{BlackLevel, CFAConfig, RawImageData, WhiteLevel};
+
+    struct Rng(u32);
+    impl Rng {
+        fn next(&mut self) -> f32 {
+            self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (self.0 >> 8) as f32 / (1u32 << 24) as f32
+        }
+    }
+
+    fn differ(a: &[f32], b: &[f32]) -> Option<usize> {
+        assert_eq!(a.len(), b.len());
+        (0..a.len()).find(|&i| a[i].to_bits() != b[i].to_bits() && !(a[i].is_nan() && b[i].is_nan()))
+    }
+
+    /// A camera RAW as rawler hands it over: 12-bit values, with patches at the sensor's white level.
+    fn raw(cfa: &str, w: usize, h: usize, black: &[u16], white: Vec<u32>, clipped: f32, seed: u32) -> RawImage {
+        let mut r = Rng(seed);
+        let top = white[0] as f32;
+        let data: Vec<u16> = (0..w * h).map(|i| {
+            let (x, y) = ((i % w) as f32, (i / w) as f32);
+            let patch = ((x * 0.11).sin() * (y * 0.07).cos() + (x * 0.031 + y * 0.047).sin()) * 0.5;
+            if patch > 1.0 - 2.0 * clipped { top as u16 } else { (60.0 + (top - 60.0) * (0.45 + 0.4 * patch.clamp(-1.0, 1.0)) * (0.7 + 0.3 * r.next())) as u16 }
+        }).collect();
+        let cam = rawler::decoders::Camera::new();
+        let cfa = rawler::CFA::new(cfa);
+        let photometric = RawPhotometricInterpretation::Cfa(CFAConfig::new(&cfa, &cam.plane_color));
+        let black = if black.len() == 4 { BlackLevel::new(black, 2, 2, 1) } else { BlackLevel::new(black, 1, 1, 1) };
+        let mut raw = RawImage::new(cam, rawler::pixarray::PixU16::new_with(data, w, h), 1, [2.1, 1.0, 1.5, f32::NAN], photometric, Some(black), Some(WhiteLevel::new(white)), false);
+        raw.color_matrix.insert(rawler::imgop::xyz::Illuminant::D65, vec![0.9, -0.3, -0.08, -0.45, 1.25, 0.2, -0.1, 0.2, 0.7]);
+        raw
+    }
+
+    fn rawler_scaled(raw: &RawImage) -> Vec<f32> {
+        let mut r = raw.clone();
+        r.apply_scaling().unwrap();
+        r.data.as_f32().into_owned()
+    }
+
+    #[test]
+    fn scaling_matches_rawler() {
+        for (w, h) in [(16, 16), (17, 16), (16, 17), (33, 21), (64, 48), (2, 2), (1, 5), (5, 1)] {
+            for (black, white) in [(vec![64u16], vec![4000u32]), (vec![60, 64, 66, 70], vec![3880, 4000, 4010, 3990]), (vec![0], vec![65535]), (vec![5000], vec![4000])] {
+                let mut raw = raw("RGGB", w, h, &black, white, 0.05, (w * 7 + h) as u32);
+                for float in [false, true] {
+                    if float {
+                        // Some RAWs come as floats: the same scaling, with whatever values they hold.
+                        let mut r = Rng(9);
+                        raw.data = RawImageData::Float((0..w * h).map(|i| match i % 11 { 0 => -3.0, 1 => f32::NAN, 2 => -0.0, 3 => f32::INFINITY, _ => r.next() * 5000.0 }).collect());
+                    }
+                    let want = rawler_scaled(&raw);
+                    let (got, bright) = scaled(&raw);
+                    assert_eq!(differ(&got, &want), None, "{w}x{h} black {black:?} float {float}");
+                    let bright = bright.expect("one flag for each row");
+                    for y in 0..h {
+                        assert_eq!(bright[y], want[y * w..(y + 1) * w].iter().any(|&v| v >= CLIP), "row {y} of {w}x{h}");
+                    }
+                }
+            }
+        }
+    }
+
+    fn pattern_of(name: &str, w: usize, h: usize) -> Vec<u8> {
+        let cfa = rawler::CFA::new(name);
+        (0..w * h).map(|i| cfa.color_at(i / w, i % w) as u8).collect()
+    }
+
+    #[test]
+    fn highlights_in_bands_match_the_whole_photo() {
+        let mut rebuilt = 0;
+        let mut r = Rng(77);
+        for (w, h) in [(40, 40), (61, 47), (96, 80), (3, 3), (7, 30)] {
+            for cfa in ["RGGB", "GBRG", "GGRGGBGGBGGRBRGRBGGGBGGRGGRGGBRBGBRG"] {
+                let pat = pattern_of(cfa, w, h);
+                // What is clipped: nothing, one photosite, single rows at the top and the bottom, patches, most
+                // of the photo, and everything.
+                for kind in 0..9 {
+                    let mut cfa: Vec<f32> = (0..w * h).map(|i| {
+                        let (x, y) = ((i % w) as f32, (i / w) as f32);
+                        let v = 0.5 + 0.3 * (x * 0.21).sin() * (y * 0.17).cos() + 0.15 * r.next();
+                        let patch = (x * 0.13).sin() + (y * 0.09).cos();
+                        match kind {
+                            0 => v.min(0.9),
+                            1 => if i == w * (h / 2) + w / 2 { 1.0 } else { v.min(0.9) },
+                            2 => if i < w { 1.0 } else { v.min(0.9) },
+                            3 => if i >= w * (h - 1) { 0.99 } else { v.min(0.9) },
+                            4 => if patch > 1.5 { 1.0 } else { v.min(0.95) },
+                            5 => if patch > 0.2 { 1.0 + 0.2 * r.next() } else { v },
+                            6 => if patch > -1.9 { 1.0 } else { v.min(0.9) },
+                            7 => 1.0,
+                            _ => if i % w == 0 || i % w == w - 1 { 1.0 } else { v.min(0.9) },
+                        }
+                    }).collect();
+                    for wb in [[1.0; 3], [2.1, 1.0, 1.5], [1.0, 0.0, f32::NAN]] {
+                        let mut want = cfa.clone();
+                        let n_want = reconstruct_highlights_plain(&mut want, &pat, w, h, wb);
+                        // Without knowing the rows, and knowing them (as `develop` does, from the scaling).
+                        let rows: Vec<bool> = cfa.chunks(w).map(|row| row.iter().any(|&v| v >= CLIP)).collect();
+                        for known in [None, Some(&rows[..])] {
+                            let mut got = cfa.clone();
+                            let n = highlights(&mut got, &pat, w, h, wb, known);
+                            assert_eq!(n, n_want, "{w}x{h} kind {kind} wb {wb:?}");
+                            assert_eq!(differ(&got, &want), None, "{w}x{h} kind {kind} wb {wb:?} known {}", known.is_some());
+                        }
+                        let mut got = cfa.clone();
+                        assert_eq!(reconstruct_highlights(&mut got, &pat, w, h, wb), n_want);
+                        assert_eq!(differ(&got, &want), None);
+                        rebuilt += n_want;
+                    }
+                    cfa.clear();
+                }
+            }
+        }
+        assert!(rebuilt > 10_000, "the test should rebuild highlights, got {rebuilt}");
+    }
+
+    /// `develop` as it was: each step over the whole photo, one after the other.
+    fn develop_plain(raw: &RawImage, sensor: Sensor) -> Rgb32FImage {
+        let RawPhotometricInterpretation::Cfa(config) = &raw.photometric else { panic!() };
+        let mut r = raw.clone();
+        r.apply_scaling().unwrap();
+        let mut data = match std::mem::replace(&mut r.data, RawImageData::Float(vec![])) {
+            RawImageData::Float(v) => v,
+            other => other.as_f32().into_owned(),
+        };
+        let (w, h) = (r.width, r.height);
+        let cfa = &config.cfa;
+        let (tw, th) = (cfa.width.max(1), cfa.height.max(1));
+        let tile: Vec<u8> = (0..th * tw).map(|k| cfa.color_at(k / tw, k % tw) as u8).collect();
+        let mut pattern = vec![0u8; w * h];
+        pattern.chunks_mut(w).enumerate().for_each(|(y, row)| {
+            let t = &tile[(y % th) * tw..][..tw];
+            row.iter_mut().enumerate().for_each(|(x, v)| *v = t[x % tw]);
+        });
+        let wb = if raw.wb_coeffs[0].is_nan() || raw.wb_coeffs[1] <= 0.0 { [1.0; 3] } else { [0, 1, 2].map(|c| raw.wb_coeffs[c] / raw.wb_coeffs[1]) };
+        reconstruct_highlights_plain(&mut data, &pattern, w, h, wb);
+        let planes = match sensor {
+            Sensor::Bayer => rcd_plain(&data, &pattern, w, h),
+            Sensor::XTrans => xtrans(&data, &pattern, w, h),
+        };
+        let crop = raw.crop_area.or(raw.active_area).unwrap_or(rawler::imgop::Rect::new(rawler::imgop::Point::new(0, 0), rawler::imgop::Dim2::new(w, h)));
+        let (cx, cy) = (crop.p.x.min(w.saturating_sub(1)), crop.p.y.min(h.saturating_sub(1)));
+        let (cw, ch) = (crop.d.w.min(w - cx).max(1), crop.d.h.min(h - cy).max(1));
+        let (m, wb4) = srgb_matrix(raw).unwrap();
+        Rgb32FImage::from_raw(cw as u32, ch as u32, to_srgb(&planes, w, (cx, cy, cw, ch), m, wb4)).unwrap()
+    }
+
+    #[test]
+    fn develop_matches_the_steps_one_by_one() {
+        use rawler::imgop::{Dim2, Point, Rect};
+        let mut clipped_photos = 0;
+        for (cfa, sensor) in [("RGGB", Sensor::Bayer), ("BGGR", Sensor::Bayer), ("GRBG", Sensor::Bayer), ("GBRG", Sensor::Bayer), ("GGRGGBGGBGGRBRGRBGGGBGGRGGRGGBRBGBRG", Sensor::XTrans)] {
+            for (w, h, crop) in [(64, 48, None), (131, 77, Some((7, 5, 110, 61))), (97, 66, Some((0, 3, 97, 60))), (300, 420, Some((16, 8, 270, 400)))] {
+                for clipped in [0.0, 0.02, 0.3] {
+                    let mut raw = raw(cfa, w, h, &[60, 64, 66, 70], vec![3880], clipped, (w + h) as u32);
+                    raw.crop_area = crop.map(|(x, y, cw, ch)| Rect::new(Point::new(x, y), Dim2::new(cw, ch)));
+                    let want = develop_plain(&raw, sensor);
+                    let got = develop(&raw).expect("a sensor we develop");
+                    assert_eq!(got.dimensions(), want.dimensions());
+                    assert_eq!(differ(&got, &want), None, "{cfa} {w}x{h} crop {crop:?} clipped {clipped}");
+                    clipped_photos += want.iter().any(|&v| v > 1.5) as usize;
+                }
+            }
+        }
+        assert!(clipped_photos > 10, "some of the photos should have rebuilt highlights");
     }
 }
