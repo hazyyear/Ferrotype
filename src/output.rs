@@ -635,10 +635,16 @@ pub fn write_png(img: &image::RgbImage, path: &Path, e: &Embed) -> Result<(), St
 /// What `image` does to turn a float sample into an integer one (`normalize_float`): NaN and anything from 1 up
 /// is white, below 0 black, rounded half away from zero.
 #[inline]
-fn quantize(v: f32, max: f32) -> f32 {
+fn quantize(v: f32, max: f32) -> i32 {
     #[allow(clippy::neg_cmp_op_on_partial_ord)]
     let c = if !(v < 1.0) { 1.0 } else { v.max(0.0) };
-    (c * max).round()
+    // `(c * max).round()`, spelled out so that it runs on all SIMD lanes: plain x86-64 has no instruction for
+    // `round`, and a checked float-to-integer cast is done one value at a time.
+    let x = c * max;
+    // SAFETY: c is from 0 to 1 and never NaN, so x is from 0 to `max` (65535 at most).
+    let whole = unsafe { x.to_int_unchecked::<i32>() };
+    // Taking the whole part away is exact.
+    whole + (x - whole as f32 >= 0.5) as i32
 }
 
 /// `DynamicImage::ImageRgb32F(img).to_rgb8()`, the same values, on every core (that runs on one: a sixth of a

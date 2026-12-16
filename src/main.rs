@@ -35,10 +35,11 @@ mod dcp;
 mod import;
 mod presets;
 mod film;
+mod jpeg;
 mod bench;
 
 use develop::Params;
-use image::{Rgb32FImage, codecs::jpeg::JpegEncoder};
+use image::Rgb32FImage;
 use std::path::{Path, PathBuf};
 
 /// Edits live next to the photo: `IMG_0001.NEF.ferrotype.json`.
@@ -512,12 +513,7 @@ pub fn save_output_with(img: Rgb32FImage, out: &Path, quality: u8, e: &output::E
 
 /// A JPEG of `rgb` at `quality`, with what `e` holds.
 fn encode_jpeg(rgb: &image::RgbImage, quality: u8, e: &output::Embed) -> Result<Vec<u8>, String> {
-    let mut bytes = vec![];
-    let mut enc = JpegEncoder::new_with_quality(&mut bytes, quality.clamp(1, 100));
-    if let Some(d) = e.dpi {
-        enc.set_pixel_density(image::codecs::jpeg::PixelDensity::dpi(d));
-    }
-    rgb.write_with_encoder(enc).map_err(|e| e.to_string())?;
+    let mut bytes = jpeg::encode(rgb.as_raw(), rgb.width(), rgb.height(), 3, quality.clamp(1, 100), e.dpi)?;
     let segs = output::jpeg_segments(e);
     if !segs.is_empty() {
         bytes = output::insert_segment(&bytes, &segs);
