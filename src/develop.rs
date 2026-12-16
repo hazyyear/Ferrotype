@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 mod detail_rows;
 mod linear_block;
 mod resample;
+pub(crate) mod wide;
+pub(crate) use tone_block::Build;
 pub(crate) use tone_block::fpow_lanes;
 mod tone_block;
 #[cfg(test)]
@@ -1168,42 +1170,18 @@ pub fn blur(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
     // Wide blurs (clarity, dehaze, halation) are smooth: blur a smaller copy and scale it back up.
     let f = (sigma / 4.0) as usize;
     if blur_is_wide(sigma, w, h) {
-        let (sw, sh) = (w.div_ceil(f), h.div_ceil(f));
-        let mut small = vec![0f32; sw * sh];
-        small.par_chunks_mut(sw).enumerate().for_each(|(sy, row)| {
-            for (sx, v) in row.iter_mut().enumerate() {
-                let (xa, ya) = (sx * f, sy * f);
-                let (xb, yb) = ((xa + f).min(w), (ya + f).min(h));
-                let mut acc = 0.0;
-                for y in ya..yb {
-                    acc += src[y * w + xa..y * w + xb].iter().sum::<f32>();
-                }
-                *v = acc / ((xb - xa) * (yb - ya)) as f32;
-            }
-        });
-        let b = blur_full(&small, sw, sh, ((sigma / f as f32).powi(2) - 1.0 / 12.0).sqrt()); // the averaging already blurred a little
-        // Where each column falls between two columns of the small copy: the same down the whole picture.
-        let cols: Vec<(u32, u32, f32)> = (0..w).map(|x| {
-            let fx = ((x as f32 + 0.5) / f as f32 - 0.5).clamp(0.0, (sw - 1) as f32);
-            let (x0, tx) = (fx as usize, fx.fract());
-            (x0 as u32, (x0 + 1).min(sw - 1) as u32, tx)
-        }).collect();
-        let mut out = vec![0f32; w * h];
-        out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
-            let fy = ((y as f32 + 0.5) / f as f32 - 0.5).clamp(0.0, (sh - 1) as f32);
-            let (y0, ty) = (fy as usize, fy.fract());
-            let y1 = (y0 + 1).min(sh - 1);
-            let (r0, r1) = (&b[y0 * sw..(y0 + 1) * sw], &b[y1 * sw..(y1 + 1) * sw]);
-            for (v, (x0, x1, tx)) in row.iter_mut().zip(&cols) {
-                let (x0, x1) = (*x0 as usize, *x1 as usize);
-                let top = r0[x0] + (r0[x1] - r0[x0]) * tx;
-                let bot = r1[x0] + (r1[x1] - r1[x0]) * tx;
-                *v = top + (bot - top) * ty;
-            }
-        });
-        return out;
+        return blur_from_small(&wide::shrink(src, w, h, f), w, h, sigma);
     }
     blur_full(src, w, h, sigma)
+}
+
+/// The rest of a wide `blur` once the small copy (every `f` by `f` values averaged) is made: the blur there,
+/// and back to full size.
+fn blur_from_small(small: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
+    let f = (sigma / 4.0) as usize;
+    let (sw, sh) = (w.div_ceil(f), h.div_ceil(f));
+    let b = blur_full(small, sw, sh, ((sigma / f as f32).powi(2) - 1.0 / 12.0).sqrt()); // the averaging already blurred a little
+    wide::grow(&b, sw, sh, f, w, h, tone_block::Build::best())
 }
 
 fn blur_full(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
@@ -2191,17 +2169,13 @@ fn linear_stage(img: &mut Rgb32FImage, p: &Params, at: Place) {
     if p.hal_amt > 0.0 && p.hal_film {
         crate::film::halation(img, w, h, big_w.max(big_h), p);
     } else if p.hal_amt > 0.0 {
+        let build = Build::best();
         let t = 0.15 + p.hal_thr / 100.0 * 0.85;
-        let hi: Vec<f32> = px3(img).par_iter().map(|c| (luma(*c) - t).max(0.0)).collect();
+        let hi = wide::over_plane(img, t, build);
         let sigma = big_w.max(big_h) * (0.002 + p.hal_size / 100.0 * 0.02);
         let (near, far) = (blur(&hi, w, h, sigma * 0.4), blur(&hi, w, h, sigma));
         let k = p.hal_amt / 100.0 * 3.0;
-        px3_mut(img).par_iter_mut().enumerate().for_each(|(i, px)| {
-            let g = (near[i] * 0.4 + far[i] * 0.6) * k;
-            px[0] += g;
-            px[1] += g * 0.22;
-            px[2] += g * 0.06;
-        });
+        wide::add_glow(img, &near, &far, k, build);
     }
 }
 
@@ -2222,10 +2196,9 @@ impl Aux {
         let (w, h) = (img.width() as usize, img.height() as usize);
         let (big_w, big_h) = (at.full.0 as f32, at.full.1 as f32);
         let scale = at.scale;
+        let build = tone_block::Build::best();
         if (p.clarity != 0.0 || p.texture != 0.0) && self.lp.is_none() {
-            let mut lp: Vec<f32> = px3(img).par_iter().map(|c| luma(*c)).collect();
-            lp.par_chunks_mut(1 << 12).for_each(|c| fpow_slice(c, 1.0 / 2.2));
-            self.lp = Some(lp);
+            self.lp = Some(wide::bright_plane(img, build));
         }
         if p.clarity != 0.0 && self.big.is_none() {
             self.big = Some(blur(self.lp.as_deref().unwrap_or(&[]), w, h, big_w.max(big_h) / 60.0));
@@ -2234,8 +2207,14 @@ impl Aux {
             self.small = Some(blur(self.lp.as_deref().unwrap_or(&[]), w, h, 4.0 * scale.max(0.25)));
         }
         if p.dehaze != 0.0 && self.haze.is_none() {
-            let dark: Vec<f32> = px3(img).par_iter().map(|c| c[0].min(c[1]).min(c[2])).collect();
-            self.haze = Some(blur(&dark, w, h, big_w.max(big_h) / 80.0));
+            // The blur of the dark channel (the least of red, green and blue). A wide one is made from a small
+            // copy, and that is averaged straight from the picture.
+            let sigma = big_w.max(big_h) / 80.0;
+            self.haze = Some(if blur_is_wide(sigma, w, h) {
+                blur_from_small(&wide::shrink_dark(img, w, h, (sigma / 4.0) as usize, build), w, h, sigma)
+            } else {
+                blur_full(&wide::dark_plane(img, build), w, h, sigma)
+            });
         }
     }
 

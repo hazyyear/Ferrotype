@@ -60,7 +60,7 @@ fn luma3(r: f32, g: f32, b: f32) -> f32 {
 
 /// Which build of the row function to run.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub(super) enum Build {
+pub(crate) enum Build {
     /// For any processor.
     Plain,
     /// For one with AVX2.
