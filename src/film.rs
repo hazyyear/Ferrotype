@@ -27,7 +27,7 @@
 //! taken to be 35 mm (36 mm long side). Particle sizes and halation strengths follow spektrafilm's measured
 //! defaults (see research/film-grain-halation-2026-12-15.md), not scans made for Ferrotype.
 
-use crate::develop::{smooth, Params};
+use crate::develop::{smooth, wide, Build, Params};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
@@ -330,6 +330,198 @@ fn peak_sigma(slide: bool, fast_share: f32) -> f32 {
 /// Add film grain to a finished (display-encoded) image: `img` is `w` wide, at `off` in an output whose long
 /// side is `long` pixels.
 pub fn grain(img: &mut [f32], w: usize, off: (usize, usize), long: f32, p: &Params) {
+    grain_with(img, w, off, long, p, Build::best())
+}
+
+/// Entries in the tables of grain strength by display value.
+const GRAIN_LUT: usize = 1024;
+
+/// What `grain` works out from the settings before it touches a pixel.
+struct GrainArgs<'a> {
+    tex: &'a Texture,
+    colour: bool,
+    layers: &'a [Layer],
+    /// Texels per output pixel down and across, and an offset across and down, for each (layer, sublayer).
+    fields: Vec<(f32, f32, f32, f32)>,
+    /// Each sublayer's grain strength by display value.
+    tables: Vec<[f32; GRAIN_LUT + 1]>,
+    hi: f32,
+    chroma: f32,
+    off: (usize, usize),
+}
+
+fn grain_with(img: &mut [f32], w: usize, off: (usize, usize), long: f32, p: &Params, build: Build) {
+    let t = p.gr_type;
+    if p.gr_amt <= 0.0 || t == GrainType::Classic || w == 0 {
+        return;
+    }
+    // The blocks work out texture columns as 32-bit whole numbers: at four texels a pixel at most, that holds
+    // for any picture short of sixteen million pixels wide.
+    if w.saturating_add(off.0) >= 1 << 24 {
+        return grain_plain(img, w, off, long, p);
+    }
+    let tex = texture(t.shape());
+    let slide = t == GrainType::Slide;
+    let fast_share = 0.2 + p.gr_rough.clamp(0.0, 100.0) / 100.0 * 0.5;
+    let r_px = grain_radius_um(p.gr_size) * long / FRAME_UM;
+    let px_avg = (r_px / 0.8).clamp(0.35, 1.0);
+    let size_gain = (grain_radius_um(p.gr_size) / grain_radius_um(25.0)).sqrt();
+    let amp = p.gr_amt / 100.0 * 0.11 * size_gain * px_avg / peak_sigma(slide, fast_share);
+    let hi = 1.0 - p.gr_hi / 100.0;
+    let chroma = if t.colour() { p.gr_color.clamp(0.0, 100.0) / 100.0 } else { 0.0 };
+    let layers: &[Layer] = if t.colour() { &LAYERS } else { &LAYERS[1..2] };
+    let fields: Vec<(f32, f32, f32, f32)> = layers.iter().enumerate().flat_map(|(li, l)| {
+        SUBS.iter().enumerate().map(move |(si, s)| {
+            let k = (TEX_R / (r_px * l.size * s.size).max(1e-3)).min(4.0);
+            let f = (li * 2 + si) as f32;
+            (k, if (li + si) % 2 == 1 { -k } else { k }, 97.0 + f * 331.7, 211.0 + f * 517.3)
+        })
+    }).collect();
+    let tables: Vec<[f32; GRAIN_LUT + 1]> = (0..SUBS.len()).map(|si| std::array::from_fn(|k| {
+        let e = k as f32 / GRAIN_LUT as f32;
+        let st = if slide { -stops_of(e) } else { stops_of(e) };
+        sub_sigma(&SUBS[si], si, st, fast_share) * visible(e) * amp
+    })).collect();
+    let a = GrainArgs { tex, colour: t.colour(), layers, fields, tables, hi, chroma, off };
+    img.par_chunks_mut(w * 3).enumerate().for_each(|(y, row)| match build {
+        Build::Plain => grain_row(&a, y, row),
+        // SAFETY: `Build::Avx2` is only made where the processor has AVX2.
+        #[cfg(target_arch = "x86_64")]
+        Build::Avx2 => unsafe { grain_row_avx2(&a, y, row) },
+    });
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn grain_row_avx2(a: &GrainArgs, y: usize, row: &mut [f32]) {
+    grain_row_body(a, y, row)
+}
+
+fn grain_row(a: &GrainArgs, y: usize, row: &mut [f32]) {
+    grain_row_body(a, y, row)
+}
+
+/// Pixels in a block.
+const GB: usize = 64;
+type Lanes = [f32; GB];
+
+/// A block of pixels into its red, green and blue lanes (lanes past the end of a short block are left).
+#[inline(always)]
+fn split(px: &[f32], r: &mut Lanes, g: &mut Lanes, b: &mut Lanes) {
+    if let Some(px) = px.as_chunks::<3>().0.first_chunk::<GB>() {
+        for l in 0..GB {
+            (r[l], g[l], b[l]) = (px[l][0], px[l][1], px[l][2]);
+        }
+    } else {
+        for (l, c) in px.as_chunks::<3>().0.iter().enumerate() {
+            (r[l], g[l], b[l]) = (c[0], c[1], c[2]);
+        }
+    }
+}
+
+/// And back.
+#[inline(always)]
+fn join(px: &mut [f32], r: &Lanes, g: &Lanes, b: &Lanes) {
+    if let Some(px) = px.as_chunks_mut::<3>().0.first_chunk_mut::<GB>() {
+        for l in 0..GB {
+            px[l] = [r[l], g[l], b[l]];
+        }
+    } else {
+        for (l, c) in px.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            *c = [r[l], g[l], b[l]];
+        }
+    }
+}
+
+/// One row of `grain`, 64 pixels at a time: for each grain field of a block, where every pixel falls in the
+/// texture, then the four texels around it, then the blend. The same operations in the same order as
+/// `grain_plain` for every pixel (the tests compare the bits).
+#[inline(always)]
+fn grain_row_body(a: &GrainArgs, y: usize, row: &mut [f32]) {
+    let gy = (y + a.off.1) as f32;
+    // Each field's two texture rows for this image row.
+    let first: &[f32; TEX] = a.tex.v.first_chunk().expect("a texture has rows");
+    let mut rows = [(first, first, 0f32); 6];
+    for (i, (k, _, _, oy)) in a.fields.iter().enumerate() {
+        let (r0, r1, tv) = a.tex.rows(gy * k + oy);
+        rows[i] = (r0.first_chunk().expect("a whole row"), r1.first_chunk().expect("a whole row"), tv);
+    }
+    let x0 = a.off.0 as i32;
+    let root3 = 3f32.sqrt();
+    for (block, px) in row.chunks_mut(3 * GB).enumerate() {
+        // Lanes past the end of a short block hold an ordinary value and are not stored.
+        let (mut e0, mut e1, mut e2) = ([0.5f32; GB], [0.5f32; GB], [0.5f32; GB]);
+        split(px, &mut e0, &mut e1, &mut e2);
+        let (mut gx, mut le, mut keep) = ([0f32; GB], [0f32; GB], [0f32; GB]);
+        for l in 0..GB {
+            gx[l] = ((block * GB + l) as i32 + x0) as f32;
+            le[l] = 0.2126 * e0[l] + 0.7152 * e1[l] + 0.0722 * e2[l];
+            keep[l] = 1.0 - a.hi * smooth(0.55, 0.95, le[l]);
+        }
+        let mut d = [[0f32; GB]; 3];
+        for (li, layer) in a.layers.iter().enumerate() {
+            // The layer's own exposure: its channel for colour film, brightness for black and white.
+            let ev: &Lanes = if a.colour { [&e0, &e1, &e2][layer.channel] } else { &le };
+            // Its place in the strength tables. (`max` then `min` is `clamp` but for a value that is not a
+            // number, which `clamp` hands on and the conversion then counts as 0: the same place.)
+            let mut at = [0u32; GB];
+            for l in 0..GB {
+                // SAFETY: from 0.5 to GRAIN_LUT + 0.5.
+                at[l] = unsafe { (ev[l].max(0.0).min(1.0) * GRAIN_LUT as f32 + 0.5).to_int_unchecked::<i32>() } as u32;
+            }
+            let mut g = [0f32; GB];
+            for si in 0..SUBS.len() {
+                let (_, kx, ox, _) = a.fields[li * 2 + si];
+                let (r0, r1, tv) = rows[li * 2 + si];
+                let table = &a.tables[si];
+                let (mut i0, mut tu) = ([0u32; GB], [0f32; GB]);
+                for l in 0..GB {
+                    let u = gx[l] * kx + ox;
+                    // `u.floor()` and the whole number it is. SAFETY: u is within four times 2^24 and a little.
+                    let t = unsafe { u.to_int_unchecked::<i32>() };
+                    let fi = t - (t as f32 > u) as i32;
+                    i0[l] = (fi & (TEX as i32 - 1)) as u32;
+                    tu[l] = u - fi as f32;
+                }
+                let (mut a0, mut a1, mut b0, mut b1, mut s) = ([0f32; GB], [0f32; GB], [0f32; GB], [0f32; GB], [0f32; GB]);
+                for l in 0..GB {
+                    let (xa, xb) = (i0[l] as usize & (TEX - 1), (i0[l] as usize + 1) & (TEX - 1));
+                    (a0[l], a1[l], b0[l], b1[l]) = (r0[xa], r0[xb], r1[xa], r1[xb]);
+                    s[l] = table[(at[l] as usize).min(GRAIN_LUT)];
+                }
+                for l in 0..GB {
+                    let ra = a0[l] + (a1[l] - a0[l]) * tu[l];
+                    let rb = b0[l] + (b1[l] - b0[l]) * tu[l];
+                    g[l] += (ra + (rb - ra) * tv) * s[l];
+                }
+            }
+            for l in 0..GB {
+                g[l] *= keep[l];
+            }
+            if a.colour {
+                d[layer.channel] = g;
+            } else {
+                d = [g; 3];
+            }
+        }
+        if a.colour {
+            // Each dye layer's grain is its own; Colour below 100 pulls them toward one grey grain of the
+            // same strength.
+            for l in 0..GB {
+                let m = (d[0][l] + d[1][l] + d[2][l]) / 3.0 * root3;
+                (d[0][l], d[1][l], d[2][l]) = (m + (d[0][l] - m) * a.chroma, m + (d[1][l] - m) * a.chroma, m + (d[2][l] - m) * a.chroma);
+            }
+        }
+        for l in 0..GB {
+            (e0[l], e1[l], e2[l]) = (e0[l] + d[0][l], e1[l] + d[1][l], e2[l] + d[2][l]);
+        }
+        join(px, &e0, &e1, &e2);
+    }
+}
+
+/// `grain` one pixel at a time, as it was first written: what the blocks are compared with in the tests, and
+/// what runs for a picture too wide for them.
+fn grain_plain(img: &mut [f32], w: usize, off: (usize, usize), long: f32, p: &Params) {
     let t = p.gr_type;
     if p.gr_amt <= 0.0 || t == GrainType::Classic || w == 0 {
         return;
@@ -425,6 +617,212 @@ pub fn halation_strength(p: &Params) -> f32 {
 /// Film halation on a linear (scene) image, by layer: light reflected off the back of the base re-exposes the
 /// red layer, then the green, hardly the blue. `long` = long side of the whole output in pixels.
 pub fn halation(img: &mut [f32], w: usize, h: usize, long: f32, p: &Params) {
+    halation_with(img, w, h, long, p, Build::best())
+}
+
+fn halation_with(img: &mut [f32], w: usize, h: usize, long: f32, p: &Params, build: Build) {
+    let a_red = halation_strength(p);
+    if a_red <= 0.0 || w == 0 || h == 0 {
+        return;
+    }
+    let sigma = HAL_SIGMA_UM * (p.hal_size.max(0.0) / 40.0).max(0.05) * long / FRAME_UM;
+    // Lights clipped in the file were far brighter on the film: above Threshold, the light that reaches the
+    // base is boosted (as spektrafilm's highlight boost), so lamps and the sun glow as they would on film.
+    let t = 0.15 + p.hal_thr / 100.0 * 0.85;
+    // The glow is smooth: work on a copy shrunk by f (box average), blur there, and scale the glow back up.
+    let f = ((sigma / 3.0) as usize).max(1);
+    let (sw, sh) = (w.div_ceil(f), h.div_ceil(f));
+    let sig = sigma / f as f32;
+    let a_of = |c: usize| LAYERS.iter().find(|l| l.channel == c).map_or(0.0, |l| a_red * l.halation);
+    // The light that reaches the base, all three channels in one pass over the image. Capped: a lamp already
+    // far over white in a RAW file isn't boosted past what a clipped one gets.
+    let mut small = [vec![0f32; sw * sh], vec![0f32; sw * sh], vec![0f32; sw * sh]];
+    {
+        let [s0, s1, s2] = &mut small;
+        let img: &[f32] = img;
+        s0.par_chunks_mut(sw).zip(s1.par_chunks_mut(sw)).zip(s2.par_chunks_mut(sw)).enumerate().for_each_init(|| vec![0f32; w * 3], |vals, (sy, ((o0, o1), o2))| {
+            let (ya, yb) = (sy * f, (sy * f + f).min(h));
+            let rows = &img[ya * w * 3..yb * w * 3];
+            match build {
+                Build::Plain => lit_rows(rows, w, f, t, vals, [o0, o1, o2]),
+                // SAFETY: `Build::Avx2` is only made where the processor has AVX2.
+                #[cfg(target_arch = "x86_64")]
+                Build::Avx2 => unsafe { lit_rows_avx2(rows, w, f, t, vals, [o0, o1, o2]) },
+            }
+        });
+    }
+    // Each channel's glow (none for the blue layer behind the yellow filter, with a backing: nothing to see
+    // there). The channels are small planes and are worked out side by side, as are a channel's three blurs.
+    let mut glow: [Vec<f32>; 3] = [vec![], vec![], vec![]];
+    glow.par_iter_mut().enumerate().for_each(|(c, glow)| {
+        let a = a_of(c);
+        if a * 1000.0 < 1.0 {
+            return;
+        }
+        let src = &small[c];
+        // Three bounces, each half the last, spreading sigma*sqrt(k). The second and third are blurred as one
+        // gaussian with the same spread (sigma*sqrt(7/3)): the tail is smooth, and that saves two blurs.
+        // Light meeting the back of the base at less than the critical angle mostly leaves (about 4% is
+        // reflected), so little comes back right under the source: the first bounce is a ring. Taking away a
+        // narrower blur (`core`) hollows its middle; the energy taken is given back to the ring.
+        let (b1, (tail, core)) = rayon::join(
+            || crate::develop::blur(src, sw, sh, sig),
+            || rayon::join(|| crate::develop::blur(src, sw, sh, sig * (7.0f32 / 3.0).sqrt()), || crate::develop::blur(src, sw, sh, sig * 0.45)),
+        );
+        *glow = b1.par_iter().zip(&tail).zip(&core).map(|((x, z), k)| {
+            let ring = ((x - RING_CUT * k) / (1.0 - RING_CUT)).max(0.0);
+            a * (4.0 / 7.0 * ring + 3.0 / 7.0 * z)
+        }).collect();
+    });
+    let norm = [0, 1, 2].map(|c| 1.0 / (1.0 + a_of(c)));
+    let cols = wide::columns(w, sw, f);
+    let g = Glow { glow: [&glow[0], &glow[1], &glow[2]], norm, sw, sh, f, w, x0: &cols.0, x1: &cols.1, tx: &cols.2 };
+    img.par_chunks_mut(w * 3 * GLOW_ROWS).enumerate().for_each_init(|| vec![0f32; w * 6], |rows, (task, part)| match build {
+        Build::Plain => glow_rows(&g, task * GLOW_ROWS, rows, part),
+        // SAFETY: as above.
+        #[cfg(target_arch = "x86_64")]
+        Build::Avx2 => unsafe { glow_rows_avx2(&g, task * GLOW_ROWS, rows, part) },
+    });
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn lit_rows_avx2(rows: &[f32], w: usize, f: usize, t: f32, vals: &mut [f32], out: [&mut [f32]; 3]) {
+    lit_rows_body(rows, w, f, t, vals, out)
+}
+
+fn lit_rows(rows: &[f32], w: usize, f: usize, t: f32, vals: &mut [f32], out: [&mut [f32]; 3]) {
+    lit_rows_body(rows, w, f, t, vals, out)
+}
+
+/// One row of the small copy: the light that reaches the base, averaged over `f` by `f` pixels. `rows` are the
+/// picture's rows that go into it. Each average adds its pixels up in the order they lie in the picture, row
+/// after row (`add_to_runs` keeps several of those sums going side by side).
+#[inline(always)]
+fn lit_rows_body(rows: &[f32], w: usize, f: usize, t: f32, vals: &mut [f32], out: [&mut [f32]; 3]) {
+    let n = rows.len() / (w * 3);
+    let (v0, rest) = vals.split_at_mut(w);
+    let (v1, v2) = rest.split_at_mut(w);
+    let [o0, o1, o2] = out;
+    for row in rows.chunks_exact(w * 3) {
+        for (block, px) in row.chunks(3 * GB).enumerate() {
+            let n = px.len() / 3;
+            // Lanes past the end of a short block hold an ordinary value and are not stored.
+            let (mut r, mut g, mut b) = ([0.5f32; GB], [0.5f32; GB], [0.5f32; GB]);
+            split(px, &mut r, &mut g, &mut b);
+            for l in 0..GB {
+                let y = 0.2126 * r[l] + 0.7152 * g[l] + 0.0722 * b[l];
+                let k = 1.0 + 8.0 * smooth(t, t + 0.35, y);
+                (r[l], g[l], b[l]) = ((r[l] * k).min(SRC_CAP), (g[l] * k).min(SRC_CAP), (b[l] * k).min(SRC_CAP));
+            }
+            let at = block * GB;
+            v0[at..at + n].copy_from_slice(&r[..n]);
+            v1[at..at + n].copy_from_slice(&g[..n]);
+            v2[at..at + n].copy_from_slice(&b[..n]);
+        }
+        wide::add_to_runs(v0, f, o0);
+        wide::add_to_runs(v1, f, o1);
+        wide::add_to_runs(v2, f, o2);
+    }
+    wide::to_means(o0, w, f, n);
+    wide::to_means(o1, w, f, n);
+    wide::to_means(o2, w, f, n);
+}
+
+/// Rows of the picture handled by one task when the glow is added.
+const GLOW_ROWS: usize = 32;
+
+/// The blurred glow of each channel (empty: none) at the small size, and how to bring it back to full size.
+struct Glow<'a> {
+    glow: [&'a [f32]; 3],
+    norm: [f32; 3],
+    sw: usize,
+    sh: usize,
+    f: usize,
+    w: usize,
+    x0: &'a [u32],
+    x1: &'a [u32],
+    tx: &'a [f32],
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn glow_rows_avx2(a: &Glow, ya: usize, rows: &mut [f32], part: &mut [f32]) {
+    glow_rows_body(a, ya, rows, part)
+}
+
+fn glow_rows(a: &Glow, ya: usize, rows: &mut [f32], part: &mut [f32]) {
+    glow_rows_body(a, ya, rows, part)
+}
+
+/// Adds the glow to rows of the picture from `ya`. Every pixel's glow lies between four values of the small
+/// copy: the two rows of the small copy are first brought to full width (once for all the picture rows that
+/// fall between them: `rows` holds them, a top and a bottom one for each channel), then each picture row is a
+/// plain loop.
+#[inline(always)]
+fn glow_rows_body(a: &Glow, ya: usize, rows: &mut [f32], part: &mut [f32]) {
+    let (sw, sh, w) = (a.sw, a.sh, a.w);
+    let (tops, bots) = rows.split_at_mut(w * 3);
+    // Which rows of the small copy `tops` and `bots` hold.
+    let (mut have_top, mut have_bot) = (usize::MAX, usize::MAX);
+    for (j, row) in part.chunks_mut(w * 3).enumerate() {
+        let fy = (((ya + j) as f32 + 0.5) / a.f as f32 - 0.5).clamp(0.0, (sh - 1) as f32);
+        let (y0, ty) = (fy as usize, fy.fract());
+        let y1 = (y0 + 1).min(sh - 1);
+        for c in 0..3 {
+            let g = a.glow[c];
+            if g.is_empty() {
+                continue;
+            }
+            let (top, bot) = (&mut tops[c * w..(c + 1) * w], &mut bots[c * w..(c + 1) * w]);
+            if have_top != y0 {
+                if have_bot == y0 {
+                    top.copy_from_slice(bot);
+                } else {
+                    wide::widen(&g[y0 * sw..(y0 + 1) * sw], a.x0, a.x1, a.tx, top);
+                }
+            }
+            if have_bot != y1 {
+                if y1 == y0 {
+                    bot.copy_from_slice(top);
+                } else {
+                    wide::widen(&g[y1 * sw..(y1 + 1) * sw], a.x0, a.x1, a.tx, bot);
+                }
+            }
+        }
+        (have_top, have_bot) = (y0, y1);
+        for (block, px) in row.chunks_mut(3 * GB).enumerate() {
+            let n = px.len() / 3;
+            let mut e = [[0f32; GB]; 3];
+            {
+                let [e0, e1, e2] = &mut e;
+                split(px, e0, e1, e2);
+            }
+            for c in 0..3 {
+                if a.glow[c].is_empty() {
+                    continue;
+                }
+                let (top, bot) = (&tops[c * w + block * GB..][..n], &bots[c * w + block * GB..][..n]);
+                let (e, norm) = (&mut e[c], a.norm[c]);
+                if let (Some(top), Some(bot)) = (top.first_chunk::<GB>(), bot.first_chunk::<GB>()) {
+                    for l in 0..GB {
+                        // Energy kept: (E + a * spread light) / (1 + a), so a flat area is unchanged.
+                        e[l] = (e[l] + top[l] + (bot[l] - top[l]) * ty) * norm;
+                    }
+                } else {
+                    for l in 0..n {
+                        e[l] = (e[l] + top[l] + (bot[l] - top[l]) * ty) * norm;
+                    }
+                }
+            }
+            join(px, &e[0], &e[1], &e[2]);
+        }
+    }
+}
+
+/// `halation` as it was first written, one value at a time: what the tests compare the new one with.
+#[cfg(test)]
+fn halation_plain(img: &mut [f32], w: usize, h: usize, long: f32, p: &Params) {
     let a_red = halation_strength(p);
     if a_red <= 0.0 || w == 0 || h == 0 {
         return;
@@ -740,3 +1138,168 @@ mod samples {
     }
 }
 
+
+/// The grain and the halation in blocks against the code they replaced: every bit of every value.
+#[cfg(test)]
+mod same_as_before {
+    use super::*;
+
+    struct Rng(u32);
+    impl Rng {
+        fn next(&mut self) -> f32 {
+            self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (self.0 >> 8) as f32 / (1u32 << 24) as f32
+        }
+    }
+
+    /// A picture: ordinary values up to `top`, or with values no picture should hold mixed in.
+    fn picture(w: usize, h: usize, seed: u32, top: f32, odd: bool) -> Vec<f32> {
+        let mut r = Rng(seed);
+        (0..w * h * 3).map(|i| {
+            let v = r.next() * top;
+            if !odd { return v; }
+            match (i + seed as usize) % 47 { 0 => -0.3, 1 => 0.0, 2 => -0.0, 3 => 1e30, 4 => 1e-30, 5 => f32::INFINITY, 6 => f32::NAN, 7 => -1e-3, 8 => 1.0, 9 => 7.5, 10 => f32::NEG_INFINITY, _ => v }
+        }).collect()
+    }
+
+    fn differ(a: &[f32], b: &[f32]) -> Option<usize> {
+        (0..a.len()).find(|&i| a[i].to_bits() != b[i].to_bits() && !(a[i].is_nan() && b[i].is_nan()))
+    }
+
+    fn builds() -> Vec<Build> {
+        let mut b = vec![Build::Plain];
+        if Build::best() != Build::Plain {
+            b.push(Build::best());
+        }
+        b
+    }
+
+    #[test]
+    fn grain_in_blocks_has_the_same_bits() {
+        let d = Params::default;
+        let mut settings = vec![];
+        for t in GrainType::ALL {
+            if t == GrainType::Classic {
+                continue;
+            }
+            settings.push(Params { gr_amt: 30.0, gr_type: t, ..d() });
+            settings.push(Params { gr_amt: 100.0, gr_type: t, gr_size: 0.0, gr_rough: 0.0, gr_hi: 0.0, gr_color: 0.0, ..d() });
+            settings.push(Params { gr_amt: 55.0, gr_type: t, gr_size: 100.0, gr_rough: 100.0, gr_hi: 100.0, gr_color: 100.0, ..d() });
+            settings.push(Params { gr_amt: 8.0, gr_type: t, gr_size: 62.0, gr_rough: 31.0, gr_hi: 140.0, gr_color: 33.0, ..d() });
+        }
+        let (mut changed, mut cases) = (0usize, 0usize);
+        // The long side sets how many texels a pixel steps: under one, a few, and the most (four).
+        for (w, h, off, long) in [(64usize, 3usize, (0usize, 0usize), 4256.0f32), (65, 2, (0, 0), 1400.0), (1, 1, (0, 0), 700.0), (130, 5, (37, 11), 6000.0), (200, 4, (5000, 3000), 12000.0), (63, 2, (1, 0), 200.0), (300, 3, (70_000, 9), 90_000.0)] {
+            for odd in [false, true] {
+                for (n, p) in settings.iter().enumerate() {
+                    let img = picture(w, h, (w * 7 + h + n) as u32, 1.1, odd);
+                    let mut want = img.clone();
+                    grain_plain(&mut want, w, off, long, p);
+                    changed += (differ(&want, &img).is_some()) as usize;
+                    for build in builds() {
+                        let mut got = img.clone();
+                        grain_with(&mut got, w, off, long, p, build);
+                        if let Some(i) = differ(&got, &want) {
+                            panic!("settings {n} ({:?}), {w}x{h} at {off:?} of {long}, odd {odd}, {build:?}: value {i} is {} for {} (from {})", p.gr_type, got[i], want[i], img[i]);
+                        }
+                    }
+                    cases += 1;
+                }
+            }
+        }
+        assert!(cases > 200 && changed > cases * 9 / 10, "{changed} of {cases} pictures got grain");
+    }
+
+    /// `grain` is the blocks, and a picture too wide for them still gets its grain (from the plain code).
+    #[test]
+    fn the_public_grain_is_the_blocks() {
+        let p = Params { gr_amt: 40.0, gr_type: GrainType::Colour, ..Params::default() };
+        let img = picture(150, 9, 4, 1.0, false);
+        let (mut a, mut b, mut c) = (img.clone(), img.clone(), img.clone());
+        grain(&mut a, 150, (3, 5), 4000.0, &p);
+        grain_with(&mut b, 150, (3, 5), 4000.0, &p, Build::Plain);
+        grain_plain(&mut c, 150, (3, 5), 4000.0, &p);
+        assert!(differ(&a, &b).is_none() && differ(&a, &c).is_none() && differ(&a, &img).is_some());
+        let far = (1usize << 24, 0);
+        let (mut a, mut c) = (img.clone(), img.clone());
+        grain(&mut a, 150, far, 4000.0, &p);
+        grain_plain(&mut c, 150, far, 4000.0, &p);
+        assert!(differ(&a, &c).is_none() && differ(&a, &img).is_some());
+    }
+
+    #[test]
+    fn halation_in_blocks_has_the_same_bits() {
+        let d = Params::default;
+        let settings = [
+            Params { hal_amt: 30.0, hal_film: true, ..d() },
+            Params { hal_amt: 30.0, hal_film: true, hal_remjet: false, ..d() },
+            Params { hal_amt: 100.0, hal_film: true, hal_remjet: false, hal_size: 100.0, hal_thr: 0.0, ..d() },
+            Params { hal_amt: 70.0, hal_film: true, hal_size: 5.0, hal_thr: 100.0, ..d() },
+            Params { hal_amt: 12.0, hal_film: true, hal_remjet: false, hal_size: 17.0, hal_thr: 31.0, ..d() },
+        ];
+        let (mut changed, mut cases, mut shrunk) = (0usize, 0usize, std::collections::BTreeSet::new());
+        // The long side sets how much the small copy is shrunk: not at all, by a few, and by more than the
+        // picture is wide.
+        for (w, h, long) in [(64usize, 40usize, 800.0f32), (65, 33, 2000.0), (1, 1, 4000.0), (130, 50, 4256.0), (200, 97, 9000.0), (63, 2, 6000.0), (300, 130, 30_000.0), (517, 3, 20_000.0)] {
+            for odd in [false, true] {
+                for (n, p) in settings.iter().enumerate() {
+                    let img = picture(w, h, (w * 5 + h + n) as u32, 2.5, odd);
+                    let mut want = img.clone();
+                    halation_plain(&mut want, w, h, long, p);
+                    changed += (differ(&want, &img).is_some()) as usize;
+                    shrunk.insert(((HAL_SIGMA_UM * (p.hal_size.max(0.0) / 40.0).max(0.05) * long / FRAME_UM / 3.0) as usize).max(1));
+                    for build in builds() {
+                        let mut got = img.clone();
+                        halation_with(&mut got, w, h, long, p, build);
+                        if let Some(i) = differ(&got, &want) {
+                            panic!("settings {n}, {w}x{h} of {long}, odd {odd}, {build:?}: value {i} is {} for {} (from {})", got[i], want[i], img[i]);
+                        }
+                    }
+                    cases += 1;
+                }
+            }
+        }
+        assert!(cases >= 80 && changed > cases * 9 / 10, "{changed} of {cases} pictures got a glow");
+        assert!(shrunk.contains(&1) && shrunk.len() >= 6 && shrunk.iter().any(|f| *f > 64), "small copies shrunk by {shrunk:?}");
+    }
+
+    #[test]
+    fn the_public_halation_is_the_blocks() {
+        let p = Params { hal_amt: 40.0, hal_film: true, hal_remjet: false, ..Params::default() };
+        let img = picture(150, 90, 4, 2.0, false);
+        let (mut a, mut b, mut c) = (img.clone(), img.clone(), img.clone());
+        halation(&mut a, 150, 90, 4000.0, &p);
+        halation_with(&mut b, 150, 90, 4000.0, &p, Build::Plain);
+        halation_plain(&mut c, 150, 90, 4000.0, &p);
+        assert!(differ(&a, &b).is_none() && differ(&a, &c).is_none() && differ(&a, &img).is_some());
+    }
+
+    /// `cargo test --release time_film -- --ignored --nocapture`: 12 MP.
+    #[test]
+    #[ignore]
+    fn time_film() {
+        let (w, h) = (4256usize, 2832usize);
+        let img = picture(w, h, 1, 1.0, false);
+        let best = |f: &mut dyn FnMut()| (0..5).map(|_| { let t = std::time::Instant::now(); f(); t.elapsed().as_secs_f64() * 1e3 }).fold(f64::MAX, f64::min);
+        let mut buf = img.clone();
+        let copy = best(&mut || buf.copy_from_slice(&img));
+        for t in [GrainType::Colour, GrainType::Cubic] {
+            let p = Params { gr_amt: 30.0, gr_type: t, ..Params::default() };
+            let old = best(&mut || { buf.copy_from_slice(&img); grain_plain(&mut buf, w, (0, 0), w as f32, &p); }) - copy;
+            print!("grain {t:?}: old {old:.1} ms");
+            for build in builds() {
+                print!(", blocks {build:?} {:.1} ms", best(&mut || { buf.copy_from_slice(&img); grain_with(&mut buf, w, (0, 0), w as f32, &p, build); }) - copy);
+            }
+            println!();
+        }
+        for remjet in [true, false] {
+            let p = Params { hal_amt: 30.0, hal_film: true, hal_remjet: remjet, ..Params::default() };
+            let old = best(&mut || { buf.copy_from_slice(&img); halation_plain(&mut buf, w, h, w as f32, &p); }) - copy;
+            print!("halation, backing {remjet}: old {old:.1} ms");
+            for build in builds() {
+                print!(", blocks {build:?} {:.1} ms", best(&mut || { buf.copy_from_slice(&img); halation_with(&mut buf, w, h, w as f32, &p, build); }) - copy);
+            }
+            println!();
+        }
+    }
+}
