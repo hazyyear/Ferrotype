@@ -355,12 +355,20 @@ pub fn srgb_to_linear(v: f32) -> f32 {
 /// sRGB encode through a 4096-step table (linear in between): a powf per channel was a big share of a render.
 /// Extended below 0 (mirrored), so a colour outside sRGB keeps its negative channel for a wide-gamut export.
 pub fn linear_to_srgb(v: f32) -> f32 {
-    static T: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
-    let t = T.get_or_init(|| (0..=4096).map(|i| srgb_exact(i as f32 / 4096.0)).collect());
+    let t = srgb_table();
     let x = v.abs().min(1.0) * 4096.0;
     let i = (x as usize).min(4095);
     let e = t[i] + (t[i + 1] - t[i]) * (x - i as f32);
     if v < 0.0 { -e } else { e }
+}
+
+/// The table `linear_to_srgb` reads: the sRGB curve at 0, 1/4096, 2/4096, … 1.
+pub(crate) fn srgb_table() -> &'static [f32; 4097] {
+    static T: std::sync::OnceLock<Box<[f32; 4097]>> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        let t: Box<[f32]> = (0..=4096).map(|i| srgb_exact(i as f32 / 4096.0)).collect();
+        t.try_into().expect("4097 entries")
+    })
 }
 
 /// The inverse of `linear_to_srgb`, extended the same way.
