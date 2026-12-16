@@ -7,6 +7,7 @@ use image::Rgb32FImage;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+mod detail_rows;
 mod tone_block;
 #[cfg(test)]
 mod tone_reference;
@@ -1120,11 +1121,15 @@ fn box_rows(s: &[f32], o: &mut [f32], w: usize, r: usize) {
     }
 }
 
+/// Rows in a band of `box_cols`. Each band starts its running sum afresh, so the sum's rounding depends on this:
+/// `detail_rows`, which makes the same sums a row at a time, starts them at the same rows.
+const COL_BAND: usize = 64;
+
 /// One vertical box pass of radius `r`, edges clamped. Works on whole rows, so it reads memory in order and
 /// vectorises. Each band of rows keeps a running sum of the rows in its window: one row in and one out per
 /// output row, instead of adding up all 2r + 1 again.
 fn box_cols(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize) {
-    const BAND: usize = 64;
+    const BAND: usize = COL_BAND;
     let inv = 1.0 / (2 * r + 1) as f32;
     let row = |y: usize| &src[y.min(h - 1) * w..][..w];
     dst.par_chunks_mut(w * BAND).enumerate().for_each(|(band, out)| {
@@ -1142,10 +1147,21 @@ fn box_cols(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize) {
     });
 }
 
+/// Whether `blur` makes a blur this wide from a smaller copy of the plane.
+fn blur_is_wide(sigma: f32, w: usize, h: usize) -> bool {
+    let f = (sigma / 4.0) as usize;
+    f >= 2 && w > 2 * f && h > 2 * f
+}
+
+/// The radius of the box that, passed three times, is nearest a gaussian of `sigma`.
+fn blur_radius(sigma: f32) -> usize {
+    (((4.0 * sigma * sigma + 1.0).sqrt() - 1.0) / 2.0).round() as usize
+}
+
 pub fn blur(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
     // Wide blurs (clarity, dehaze, halation) are smooth: blur a smaller copy and scale it back up.
     let f = (sigma / 4.0) as usize;
-    if f >= 2 && w > 2 * f && h > 2 * f {
+    if blur_is_wide(sigma, w, h) {
         let (sw, sh) = (w.div_ceil(f), h.div_ceil(f));
         let mut small = vec![0f32; sw * sh];
         small.par_chunks_mut(sw).enumerate().for_each(|(sy, row)| {
@@ -1160,17 +1176,22 @@ pub fn blur(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
             }
         });
         let b = blur_full(&small, sw, sh, ((sigma / f as f32).powi(2) - 1.0 / 12.0).sqrt()); // the averaging already blurred a little
+        // Where each column falls between two columns of the small copy: the same down the whole picture.
+        let cols: Vec<(u32, u32, f32)> = (0..w).map(|x| {
+            let fx = ((x as f32 + 0.5) / f as f32 - 0.5).clamp(0.0, (sw - 1) as f32);
+            let (x0, tx) = (fx as usize, fx.fract());
+            (x0 as u32, (x0 + 1).min(sw - 1) as u32, tx)
+        }).collect();
         let mut out = vec![0f32; w * h];
         out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
             let fy = ((y as f32 + 0.5) / f as f32 - 0.5).clamp(0.0, (sh - 1) as f32);
             let (y0, ty) = (fy as usize, fy.fract());
             let y1 = (y0 + 1).min(sh - 1);
-            for (x, v) in row.iter_mut().enumerate() {
-                let fx = ((x as f32 + 0.5) / f as f32 - 0.5).clamp(0.0, (sw - 1) as f32);
-                let (x0, tx) = (fx as usize, fx.fract());
-                let x1 = (x0 + 1).min(sw - 1);
-                let top = b[y0 * sw + x0] + (b[y0 * sw + x1] - b[y0 * sw + x0]) * tx;
-                let bot = b[y1 * sw + x0] + (b[y1 * sw + x1] - b[y1 * sw + x0]) * tx;
+            let (r0, r1) = (&b[y0 * sw..(y0 + 1) * sw], &b[y1 * sw..(y1 + 1) * sw]);
+            for (v, (x0, x1, tx)) in row.iter_mut().zip(&cols) {
+                let (x0, x1) = (*x0 as usize, *x1 as usize);
+                let top = r0[x0] + (r0[x1] - r0[x0]) * tx;
+                let bot = r1[x0] + (r1[x1] - r1[x0]) * tx;
                 *v = top + (bot - top) * ty;
             }
         });
@@ -1180,10 +1201,16 @@ pub fn blur(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
 }
 
 fn blur_full(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
-    let r = (((4.0 * sigma * sigma + 1.0).sqrt() - 1.0) / 2.0).round() as usize;
+    let r = blur_radius(sigma);
     if r == 0 || w == 0 || h == 0 {
         return src.to_vec();
     }
+    // A large plane a row at a time, so that it is read and written once (the same sums, the same results).
+    detail_rows::blur(src, w, h, r).unwrap_or_else(|| blur_planes(src, w, h, r))
+}
+
+/// `blur_full` as six passes over the whole plane.
+fn blur_planes(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
     // Three box passes each way ≈ a gaussian. Rows go four at a time: each row's running sum waits on its last
     // add, and four independent sums keep the core busy in the meantime (same sums, same order, same results).
     let mut a = vec![0f32; w * h];
@@ -2340,9 +2367,19 @@ fn tone_stage(img: &mut Rgb32FImage, aux: &Aux, p: &Params, at: Place) {
 /// displayable range. `keep_gamut` (a wide-gamut export) keeps the negative channels: `colour::to_space` maps
 /// them into its gamut.
 fn detail_stage(img: &mut Rgb32FImage, p: &Params, scale: f32, keep_gamut: bool) {
-    detail(img, p, scale);
     let lo = if keep_gamut { -1.0 } else { 0.0 };
+    // A large picture a row at a time, with the clip in the same pass (the same results).
+    if detail_rows::run(img, p, scale, lo) {
+        return;
+    }
+    detail(img, p, scale);
     img.par_chunks_mut(1 << 16).for_each(|c| c.iter_mut().for_each(|v| *v = v.clamp(lo, 1.0)));
+}
+
+/// Whether the detail stage sharpens. Tiny previews and thumbnails: sharpening is invisible noise. Small exports
+/// still get it.
+fn sharpen_on(p: &Params, w: usize, h: usize, scale: f32) -> bool {
+    p.sh_amt > 0.0 && (scale > 0.3 || w.max(h) >= 600)
 }
 
 thread_local! {
@@ -2488,8 +2525,7 @@ pub fn load_cube(path: &str) -> Option<std::sync::Arc<Lut>> {
 /// Noise reduction, defringe and sharpening, on the display-encoded image.
 fn detail(img: &mut Rgb32FImage, p: &Params, scale: f32) {
     let (w, h) = (img.width() as usize, img.height() as usize);
-    // Tiny previews and thumbnails: sharpening is invisible noise. Small exports still get it.
-    let sharpen = p.sh_amt > 0.0 && (scale > 0.3 || w.max(h) >= 600);
+    let sharpen = sharpen_on(p, w, h, scale);
     if !sharpen && p.nr_lum == 0.0 && p.nr_col == 0.0 && p.o_fringe == 0.0 {
         return;
     }

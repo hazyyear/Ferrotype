@@ -20,15 +20,15 @@ type Lanes = [f32; B];
 
 /// `smooth` between fixed edges: `a` and `b - a`.
 #[derive(Clone, Copy)]
-struct Smooth(f32, f32);
+pub(super) struct Smooth(f32, f32);
 
 impl Smooth {
-    fn new(a: f32, b: f32) -> Smooth {
+    pub fn new(a: f32, b: f32) -> Smooth {
         Smooth(a, b - a)
     }
 
     #[inline(always)]
-    fn at(self, x: f32) -> f32 {
+    pub fn at(self, x: f32) -> f32 {
         let t = ((x - self.0) / self.1).clamp(0.0, 1.0);
         t * t * (3.0 - 2.0 * t)
     }
@@ -40,6 +40,17 @@ fn bump_at(x: f32, center: f32, width: f32) -> f32 {
     let t = (x - center) / width;
     let u = (1.0 - t * t).max(0.0);
     u * u
+}
+
+/// The hue `rgb_to_hsv` gives, with its one division written once.
+#[inline(always)]
+pub(super) fn hue_of(r: f32, g: f32, b: f32) -> f32 {
+    let (mx, mn) = (r.max(g).max(b), r.min(g).min(b));
+    let d = mx - mn;
+    let (red, green) = (mx == r, mx == g);
+    let q = (if red { g - b } else if green { b - r } else { r - g }) / d;
+    let h = 60.0 * if red { if q < 0.0 { q + 6.0 } else { q } } else if green { q + 2.0 } else { q + 4.0 };
+    if d <= 1e-6 { 0.0 } else { h }
 }
 
 #[inline(always)]
@@ -190,9 +201,15 @@ impl<'a> Tone<'a> {
             // The block's pixels as three planes. A short last block is filled up with its last pixel, so
             // that every step works on whole blocks of ordinary values.
             let px = px3(block);
-            for k in 0..B {
-                let q = px[if n == B { k } else { k.min(n - 1) }];
-                (r[k], g[k], b[k]) = (q[0], q[1], q[2]);
+            if n == B {
+                for k in 0..B {
+                    (r[k], g[k], b[k]) = (px[k][0], px[k][1], px[k][2]);
+                }
+            } else {
+                for k in 0..B {
+                    let q = px[k.min(n - 1)];
+                    (r[k], g[k], b[k]) = (q[0], q[1], q[2]);
+                }
             }
             if let Some(hz) = a.haze {
                 let hz = lanes(hz, i0, n);
@@ -362,17 +379,13 @@ impl<'a> Tone<'a> {
     /// The colour mixer: each pixel's hue, saturation and brightness moved by its band's settings.
     #[inline(always)]
     fn mixer(&self, r: &mut Lanes, g: &mut Lanes, b: &mut Lanes) {
-        // `rgb_to_hsv`, with its one division written once.
+        // `rgb_to_hsv`.
         let (mut hue, mut sat, mut val) = ([0f32; B], [0f32; B], [0f32; B]);
         for k in 0..B {
             let c = [r[k], g[k], b[k]];
             let (mx, mn) = (c[0].max(c[1]).max(c[2]), c[0].min(c[1]).min(c[2]));
-            let d = mx - mn;
-            let (red, green) = (mx == c[0], mx == c[1]);
-            let q = (if red { c[1] - c[2] } else if green { c[2] - c[0] } else { c[0] - c[1] }) / d;
-            let h = 60.0 * if red { if q < 0.0 { q + 6.0 } else { q } } else if green { q + 2.0 } else { q + 4.0 };
-            hue[k] = if d <= 1e-6 { 0.0 } else { h };
-            let s = d / mx;
+            hue[k] = hue_of(c[0], c[1], c[2]);
+            let s = (mx - mn) / mx;
             sat[k] = if mx <= 1e-6 { 0.0 } else { s };
             val[k] = mx;
         }
