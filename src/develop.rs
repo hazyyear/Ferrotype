@@ -8,7 +8,9 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 mod detail_rows;
+mod linear_block;
 mod resample;
+pub(crate) use tone_block::fpow_lanes;
 mod tone_block;
 #[cfg(test)]
 mod tone_reference;
@@ -832,10 +834,12 @@ pub fn px3_mut(s: &mut [f32]) -> &mut [[f32; 3]] {
     s.as_chunks_mut::<3>().0
 }
 
+#[inline]
 pub fn luma(c: [f32; 3]) -> f32 {
     0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
 }
 
+#[inline]
 pub(crate) fn smooth(a: f32, b: f32, x: f32) -> f32 {
     let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
@@ -1070,6 +1074,7 @@ pub fn hue_rotate(c: [f32; 3], deg: f32) -> [f32; 3] {
 
 type M3 = [[f32; 3]; 3];
 
+#[inline]
 fn mul(m: &M3, c: [f32; 3]) -> [f32; 3] {
     [0, 1, 2].map(|i| m[i][0] * c[0] + m[i][1] * c[1] + m[i][2] * c[2])
 }
@@ -2119,10 +2124,7 @@ pub fn mask_weights(m: &Mask, p: &Params, shown: &Rgb32FImage, full: (u32, u32),
 /// The camera curve alone, in place (for the unedited "Before" picture).
 pub fn apply_cam_curve(img: &mut Rgb32FImage, cc: &[[f32; 2]]) {
     if cc.len() >= 2 {
-        px3_mut(img).par_iter_mut().for_each(|c| {
-            let k = cam_gain(cc, luma(*c));
-            *c = c.map(|v| v * k);
-        });
+        linear_block::cam_only(img, cc);
     }
 }
 
@@ -2175,7 +2177,7 @@ fn linear_stage(img: &mut Rgb32FImage, p: &Params, at: Place) {
     let ev = 2f32.powf(p.exposure);
     let gains = wb_gains(p.temp, p.tint).map(|g| g * ev);
     let cal = calibration_matrix(p);
-    // Positions below are in whole-output pixels: (gx, gy) = this pixel's place in the full render.
+    // Positions are in whole-output pixels: the vignetting is centred on the full render.
     let (cx, cy) = (big_w / 2.0, big_h / 2.0);
     let r2max = cx * cx + cy * cy;
     let cal_on = p.cal.iter().flatten().any(|v| *v != 0.0);
@@ -2183,33 +2185,7 @@ fn linear_stage(img: &mut Rgb32FImage, p: &Params, at: Place) {
     let dcp_tone = p.dcp_tone && dcp.as_ref().is_some_and(|d| d.has_tone());
     // The profile's own tone curve, when asked for, takes the place of the camera curve.
     let cam = (!p.neg.enabled && !dcp_tone && p.cam_curve.len() >= 2).then_some(p.cam_curve.as_slice());
-    img.par_chunks_mut(w * 3).enumerate().for_each(|(y, row)| {
-        for (x, px) in px3_mut(row).iter_mut().enumerate() {
-            let (gx, gy) = ((x + x0) as f32, (y + y0) as f32);
-            // The camera's curve first: it was measured on the RAW as shot, before any of these settings.
-            let k = cam.map_or(1.0, |cc| cam_gain(cc, luma(*px)));
-            let mut c = [px[0] * gains[0] * k, px[1] * gains[1] * k, px[2] * gains[2] * k];
-            if let Some(d) = &dcp {
-                c = d.apply(c, dcp_tone);
-            }
-            if cal_on {
-                c = mul(&cal, c);
-            }
-            if p.o_vig != 0.0 {
-                let r2 = ((gx - cx).powi(2) + (gy - cy).powi(2)) / r2max;
-                c = c.map(|v| v * (1.0 + p.o_vig / 100.0 * r2));
-            }
-            if p.cal_sh != 0.0 {
-                let s = (1.0 - smooth(0.0, 0.18, luma(c))) * p.cal_sh / 100.0 * 0.02;
-                c[1] += s;
-            }
-            if p.bw {
-                c = [bw_grey(c, &p.bw_mix); 3];
-            }
-            // Negative channels are colours outside sRGB (kept for wide-gamut exports); negative light isn't.
-            *px = if luma(c) < 0.0 { [0.0; 3] } else { c };
-        }
-    });
+    linear_block::run(img, &linear_block::LinearArgs { p, w, off: (x0, y0), gains, cal, cal_on, dcp, dcp_tone, cam, centre: (cx, cy), r2max });
 
     // Halation: highlights above the threshold, blurred wide and added back as a red-orange glow.
     if p.hal_amt > 0.0 && p.hal_film {

@@ -631,12 +631,14 @@ fn lanes(plane: &[f32], i0: usize, n: usize) -> Lanes {
 
 /// `fpow(x, p)` on every value, the same result bit for bit (see `fpow_slice`; this one is always inlined, so
 /// it is compiled for the same processor as its caller, and leaves out the range check on the conversion to a
-/// whole number, which nothing needs once the values are known to be ordinary).
+/// whole number, which nothing needs once the values are known to be ordinary). Zero and anything below it
+/// count as ordinary too: `fpow` answers those without a logarithm, so they are worked out as if they were 1
+/// and the answer is put in afterwards. Black pixels are common, and one of them no longer slows a block down.
 #[inline(always)]
-fn fpow_lanes(xs: &mut Lanes, p: f32) {
+pub(crate) fn fpow_lanes(xs: &mut Lanes, p: f32) {
     let mut ordinary = p.is_finite();
     for v in xs.iter() {
-        ordinary &= (*v >= f32::MIN_POSITIVE) & (*v <= f32::MAX);
+        ordinary &= (*v <= 0.0) | ((*v >= f32::MIN_POSITIVE) & (*v <= f32::MAX));
     }
     if !ordinary {
         for x in xs.iter_mut() {
@@ -644,16 +646,20 @@ fn fpow_lanes(xs: &mut Lanes, p: f32) {
         }
         return;
     }
+    let of_nothing = if p == 0.0 { 1.0 } else { 0.0 };
     for x in xs.iter_mut() {
+        let nothing = *x <= 0.0;
+        let v = if nothing { 1.0 } else { *x };
         // `exp2_fast`. A finite power times a finite logarithm is not NaN, and the clamp brings it in range.
-        let y = (p * log2_normal(*x)).clamp(-126.0, 127.0);
+        let y = (p * log2_normal(v)).clamp(-126.0, 127.0);
         // SAFETY: y is from -126 to 127.
         let t = unsafe { y.to_int_unchecked::<i32>() };
         let below = t as f32 > y;
         let i = if below { t - 1 } else { t };
         let f = y - i as f32;
         let e = 1.0 + f * (std::f32::consts::LN_2 + f * (0.240_226_5 + f * (0.055_504_1 + f * (0.009_618_13 + f * (0.001_333_36 + f * 0.000_154_04)))));
-        *x = e * f32::from_bits(((i + 127) as u32) << 23);
+        let r = e * f32::from_bits(((i + 127) as u32) << 23);
+        *x = if nothing { of_nothing } else { r };
     }
 }
 
