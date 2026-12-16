@@ -8,6 +8,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 mod detail_rows;
+mod resample;
 mod tone_block;
 #[cfg(test)]
 mod tone_reference;
@@ -1508,11 +1509,23 @@ fn reshape(src: &Rgb32FImage, p: &Params, win: Option<Window>) -> Rgb32FImage {
         return crop_copy(src, (w as f32 * cl) as u32 + x0, (h as f32 * ct) as u32 + y0, ow, oh);
     }
     let m = Mapper::new(p, w, h);
-    let (hw, hh) = (w as f32 / 2.0, h as f32 / 2.0);
     let mut out = Rgb32FImage::new(ow, oh);
+    let at = resample::Place { x0, y0, dx: w as f32 * cl, dy: h as f32 * ct };
+    if !resample::run(src, &m, &at, &mut out) {
+        resample_plain(src, &m, &at, &mut out);
+    }
+    out
+}
+
+/// The resample one pixel after the other: what `resample` does in blocks (and is tested against, bit for bit),
+/// and what still runs for a picture too large for it.
+fn resample_plain(src: &Rgb32FImage, m: &Mapper, at: &resample::Place, out: &mut Rgb32FImage) {
+    let (w, h) = src.dimensions();
+    let ow = out.width();
+    let (hw, hh) = (w as f32 / 2.0, h as f32 / 2.0);
     out.par_chunks_mut(ow as usize * 3).enumerate().for_each(|(oy, row)| {
         for ox in 0..ow as usize {
-            let (x, y, sr, sb, gain) = m.map((ox as u32 + x0) as f32 + w as f32 * cl, (oy as u32 + y0) as f32 + h as f32 * ct);
+            let (x, y, sr, sb, gain) = m.map((ox as u32 + at.x0) as f32 + at.dx, (oy as u32 + at.y0) as f32 + at.dy);
             let mut v = bilinear(src, x, y);
             // Lateral chromatic aberration: red and blue are sampled a little further in or out.
             if sr != 1.0 || sb != 1.0 {
@@ -1522,7 +1535,6 @@ fn reshape(src: &Rgb32FImage, p: &Params, win: Option<Window>) -> Rgb32FImage {
             row[ox * 3..ox * 3 + 3].copy_from_slice(&v.map(|c| c * gain));
         }
     });
-    out
 }
 
 // ---------- the pipeline ----------
