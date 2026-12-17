@@ -591,7 +591,7 @@ pub struct App {
     proof: usize,
     stock_tab: usize,
     mixer_tab: usize,
-    open: [bool; 14],
+    open: [bool; 15],
     zoom: Option<Zoom>,
     curve_chan: usize,
     curve_grab: Option<usize>,
@@ -1016,7 +1016,8 @@ fn describe_change(a: &Params, b: &Params) -> (String, String) {
         ("vig_round", "Vignette roundness"), ("vig_fea", "Vignette feather"), ("vig_hi", "Vignette highlights"), ("gr_amt", "Grain"), ("gr_size", "Grain size"),
         ("gr_rough", "Grain roughness"), ("cal_sh", "Shadows tint"), ("cal", "Calibration"), ("neg", "Negative"), ("border", "Border"), ("spots", "Heal"), ("masks", "Masks"), ("hal_amt", "Halation"), ("hal_size", "Halation size"), ("hal_thr", "Halation threshold"), ("gr_type", "Grain type"), ("gr_color", "Grain colour"), ("hal_film", "Halation model"), ("hal_remjet", "Remjet"), ("curves", "Point curve"), ("lut", "LUT"), ("lut_amt", "LUT amount"), ("rating", "Rating"), ("flag", "Flag"),
         ("rot90", "Rotate 90°"), ("profile", "Profile"), ("label", "Label"), ("ai_nr", "AI denoise"), ("ir_clean", "Infrared clean"), ("snapshots", "Snapshot"),
-        ("bw", "Black & white"), ("agx", "Tone mapper"), ("bw_mix", "B&W mix"), ("dcp", "Camera profile"), ("dcp_tone", "Profile tone curve"), ("title", "Title"), ("caption", "Caption"),
+        ("bw", "Black & white"), ("agx", "Tone mapper"), ("bw_mix", "B&W mix"), ("bw_sens", "B&W film sensitivity"),
+        ("fs_stock", "Film stock"), ("fs_print", "Print"), ("fs_dir", "DIR couplers"), ("fs_scatter", "Emulsion scatter"), ("format", "Film format"), ("dcp", "Camera profile"), ("dcp_tone", "Profile tone curve"), ("title", "Title"), ("caption", "Caption"),
     ];
     let changed: Vec<&(&str, &str)> = names.iter().filter(|(k, _)| ja.get(k) != jb.get(k)).collect();
     // A toner sets several grading values at once: name the toner, not "Colour grading +1".
@@ -1070,7 +1071,7 @@ impl App {
             rendered: None, caches: Default::default(), render_busy: false, photo_gen: 0, tex: None, before_tex: None, last_rgb: None, hover_rgb: None, shown_w: 0.0, bins: [[0.0; 128]; 3], scope: 0, scopes: Default::default(), scope_tex: None, scope_dirty: false, scope_tall: false, darkroom: 0, clip_view: false,
             history: vec![Params::default()], hist_pos: 0, copied: None, view: View::After, holding_before: false, picking_base: false, picking_greys: false,
             status: String::new(), presets, preset_tex: vec![], last_preset: None, preset_mix: None, preset_amt: 100.0, preset_name: String::new(), stock_query: String::new(), my_stocks: negative::custom_stocks(), my_stock_name: String::new(), proof: 0,
-            stock_tab: 0, mixer_tab: 0, open: [true, false, false, false, false, false, false, false, false, false, false, false, false, false], tool: Tool::None,
+            stock_tab: 0, mixer_tab: 0, open: [true, false, false, false, false, false, false, false, false, false, false, false, false, false, false], tool: Tool::None,
             zoom: None, curve_chan: 0, curve_grab: None, curve_big: false, samples: vec![], target_mode: 0, target_hit: None, rename_dlg: None, paste_groups: develop::paste_defaults(), paste_dlg: None, import_dlg: None, import_busy: false, geo_dlg: None, mask_ui: MaskUi::default(), chart: ChartUi::new(), profiles: crate::calib::saved(), dcps: (None, vec![]),
             crop_grab: None, crop_aspect: 0, crop_guide: 0, crop_custom: [5.0, 7.0], crop_portrait: false, straighten: false, straighten_line: None, guided: false, guides: vec![], spot_size: 2.0, heal_mode: 0, spot_sel: None, heal_drag: None, view_map: [1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0], photo_wh: [1.0, 1.0],
             export: ExportOpts::load(), editors: crate::editors::all(), edit_watch: vec![], edit_watch_at: 0.0, export_dialog: None, export_sel: vec![], export_sets: [false; 3], export_presets: crate::ExportPreset::load_all(), export_preset_name: String::new(), rights: crate::output::Rights::load(), info_text: (None, String::new(), String::new()), keymap: Keymap::load(), roll_open: false, keys_open: false, keys_query: String::new(), settings_open: false, colour: crate::colour::Settings::load(), printer: None, binding: None, picking_wb: false,
@@ -5894,7 +5895,7 @@ impl App {
         let d = Params::default();
         let photo = &self.photo;
         let mixer_tab = &mut self.mixer_tab;
-        let [o_basic, o_curve, o_mixer, o_grade, o_detail, o_lens, o_geo, o_fx, o_cal, o_border, o_spot, o_masks, _o_brush, o_lut] = &mut self.open;
+        let [o_basic, o_curve, o_mixer, o_grade, o_detail, o_lens, o_geo, o_fx, o_cal, o_border, o_spot, o_masks, _o_brush, o_lut, o_stock] = &mut self.open;
         let (curve_chan, curve_grab, curve_big) = (&mut self.curve_chan, &mut self.curve_grab, &mut self.curve_big);
         let bins = self.bins;
         let mask_ui = &mut self.mask_ui;
@@ -6047,9 +6048,21 @@ impl App {
                 slider(ui, "Darks", &mut p.c_da, -100.0, 100.0, 0.0, None);
                 slider(ui, "Shadows", &mut p.c_sh, -100.0, 100.0, 0.0, None);
             });
-            section(ui, if p.bw { "B&W mixer" } else { "Colour mixer" }, o_mixer, changed(&["hsl", "bw", "bw_mix"]), |ui| {
+            section(ui, if p.bw { "B&W mixer" } else { "Colour mixer" }, o_mixer, changed(&["hsl", "bw", "bw_mix", "bw_sens"]), |ui| {
                 switch_row(ui, "Black & white", &mut p.bw).on_hover_text("Turn the photo grey. The mixer below then sets how light each colour becomes, like a coloured filter on black-and-white film");
                 if p.bw {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Film sees").size(12.0).color(LABEL)).on_hover_text("The colours the black-and-white film is sensitive to, from the datasheets' spectral sensitivity curves. Orthochromatic film is blind to red (lips and skin blemishes go dark, blue skies white); extended-red film (SFX, Retro 80S) sees into the near infrared, so foliage and skin go light");
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            egui::ComboBox::from_id_salt("bw_sens").width(190.0).selected_text(p.bw_sens.label()).show_ui(ui, |ui| {
+                                for s in crate::spectral::BwSens::ALL {
+                                    if picked(ui, p.bw_sens == s, s.label()).clicked() {
+                                        p.bw_sens = s;
+                                    }
+                                }
+                            });
+                        });
+                    });
                     for (b, name) in ["Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple", "Magenta"].into_iter().enumerate() {
                         let h = HUE_CENTERS[b];
                         // The grey this colour becomes, as bw_grey makes it.
@@ -6319,7 +6332,73 @@ impl App {
             section(ui, "Masks", o_masks, changed(&["masks"]), |ui| {
                 mask_tool_on = masks::masks_panel(ui, mask_ui, p);
             });
-            section(ui, "Effects", o_fx, changed(&["vig","vig_mid","vig_round","vig_fea","vig_hi","gr_amt","gr_size","gr_rough","gr_hi","gr_type","gr_color","hal_amt","hal_size","hal_thr","hal_film","hal_remjet"]), |ui| {
+            section(ui, "Film stock", o_stock, changed(&["fs_stock","fs_print","fs_dir","fs_scatter"]), |ui| {
+                let name = |id: &str| crate::spectral::profile(id).map_or("None".to_string(), |f| f.name.clone());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Stock").size(12.0).color(LABEL)).on_hover_text("Develop the photo as this film would: its spectral sensitivities, characteristic curves and dyes, from the manufacturer's datasheets");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        egui::ComboBox::from_id_salt("fs_stock").width(190.0).selected_text(if p.fs_stock.is_empty() { "None".to_string() } else { name(&p.fs_stock) }).show_ui(ui, |ui| {
+                            if picked(ui, p.fs_stock.is_empty(), "None").clicked() {
+                                p.fs_stock.clear();
+                            }
+                            for f in crate::spectral::films() {
+                                if picked(ui, p.fs_stock == f.id, &f.name).clicked() {
+                                    p.fs_stock = f.id.clone();
+                                    // The same stock's grain and halation, where Ferrotype knows it.
+                                    if let Some(st) = STOCKS.iter().find(|s| negative::spectral_id(s) == Some(f.id.as_str())) {
+                                        negative::film_look(st, p);
+                                    }
+                                }
+                            }
+                        });
+                    });
+                });
+                if let Some(f) = crate::spectral::profile(&p.fs_stock) {
+                    if f.positive {
+                        ui.label(RichText::new("Slide film: viewed directly on a light box, no print.").size(11.5).color(TEXT2));
+                    } else {
+                        ui.label(RichText::new("Printed on").size(12.0).color(LABEL)).on_hover_text("The paper (or cine print film) the negative is printed on, with the enlarger's filtration set so mid grey prints neutral. Scan: the negative's own densities, inverted, as a flat scan would give before any grading");
+                        {
+                            {
+                                let own = f.target_print.as_deref().map(|t| format!("{} (its own)", name(t))).unwrap_or_else(|| "Its own".into());
+                                let shown = if p.fs_print.is_empty() { own.clone() } else if p.fs_print == crate::spectral::SCAN { "Scan (no print)".into() } else { name(&p.fs_print) };
+                                egui::ComboBox::from_id_salt("fs_print").width(ui.available_width()).selected_text(shown).show_ui(ui, |ui| {
+                                    if picked(ui, p.fs_print.is_empty(), own).clicked() {
+                                        p.fs_print.clear();
+                                    }
+                                    for pp in crate::spectral::papers() {
+                                        if picked(ui, p.fs_print == pp.id, &pp.name).clicked() {
+                                            p.fs_print = pp.id.clone();
+                                        }
+                                    }
+                                    if picked(ui, p.fs_print == crate::spectral::SCAN, "Scan (no print)").clicked() {
+                                        p.fs_print = crate::spectral::SCAN.into();
+                                    }
+                                });
+                            }
+                        }
+                    }
+                    slider(ui, "DIR couplers", &mut p.fs_dir, 0.0, 100.0, d.fs_dir, None);
+                    switch_row(ui, "Emulsion scatter", &mut p.fs_scatter).on_hover_text("Light spreading sideways in the emulsion before it is caught, most in the red layer at the bottom");
+                    if p.neg.enabled {
+                        ui.label(RichText::new("Off for scanned negatives: they already went through a film.").size(11.5).color(WARN));
+                    }
+                }
+                ui.label(RichText::new("Film data: spektrafilm by Andrea Volpato, CC BY-SA 4.0.").size(11.0).color(TEXT2));
+            });
+            section(ui, "Effects", o_fx, changed(&["vig","vig_mid","vig_round","vig_fea","vig_hi","gr_amt","gr_size","gr_rough","gr_hi","gr_type","gr_color","hal_amt","hal_size","hal_thr","hal_film","hal_remjet","format"]), |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Film format").size(12.0).color(LABEL)).on_hover_text("The film the picture is taken to be on. Grain, halation, emulsion scatter and DIR edges have a fixed size on the film, so they are finer on a bigger negative");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        egui::ComboBox::from_id_salt("format").width(190.0).selected_text(p.format.label()).show_ui(ui, |ui| {
+                            for fm in crate::spectral::Format::ALL {
+                                if picked(ui, p.format == fm, fm.label()).clicked() {
+                                    p.format = fm;
+                                }
+                            }
+                        });
+                    });
+                });
                 group(ui, "Vignette", None);
                 slider(ui, "Amount", &mut p.vig, -100.0, 100.0, 0.0, Some(&grey_ramp(0.0, 0.85)));
                 slider(ui, "Midpoint", &mut p.vig_mid, 0.0, 100.0, d.vig_mid, None);

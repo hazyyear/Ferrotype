@@ -1,0 +1,21 @@
+Changes to the spektrafilm profiles in spectral.json
+====================================================
+
+Source: https://github.com/andreavolpato/spektrafilm, src/spektrafilm/data/profiles/*.json
+(profiles by Andrea Volpato, CC BY-SA 4.0; licence in SPEKTRAFILM_LICENSE.txt, unchanged).
+spectral.json is made by tools/film_data.py. It is a direct derivative of the profiles and is
+under the same licence, CC BY-SA 4.0.
+
+2026-12-17  Ferrotype
+  - Kept only these fields of each profile: stock id, name, type, support, use, antihalation,
+    target_print, reference and viewing illuminant, log_sensitivity, channel_density (renamed
+    dye_density), base_density, log_exposure (stored as start, step, count) and density_curves.
+    Left out: midscale_neutral_density, density_curves_layers, density_curves_model and the
+    hanatos2025 adaptation parameters.
+  - Spectral arrays transposed from 81 x 3 to 3 x 81.
+  - Values rounded to 4 decimals.
+  - Missing samples (NaN): log_sensitivity set to -10 (no sensitivity); densities set to 0.
+  - Added, not from spektrafilm: the CIE 1931 2 degree observer, illuminants D50, D55, D65,
+    Incandescent ("T"), Kinoton 75P, and a 3400 K blackbody through Schott KG3 heat-absorbing glass (transmission read off the published curve)
+    ("TH-KG3"), and the Mallett-Yuksel 2019 sRGB basis, all from colour-science (BSD-3-Clause),
+    sampled 380-780 nm in 5 nm steps.
