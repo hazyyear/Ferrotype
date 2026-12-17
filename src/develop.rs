@@ -1190,6 +1190,12 @@ pub fn blur(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
     blur_full(src, w, h, sigma)
 }
 
+/// The copy of a plane `f` times smaller a side: each value the average of `f` by `f` (fewer at the right and
+/// bottom edges), as wide blurs make it.
+pub fn shrink(src: &[f32], w: usize, h: usize, f: usize) -> Vec<f32> {
+    wide::shrink(src, w, h, f)
+}
+
 /// The rest of a wide `blur` once the small copy (every `f` by `f` values averaged) is made: the blur there,
 /// and back to full size.
 fn blur_from_small(small: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {

@@ -205,13 +205,16 @@ pub fn film_look(s: &Stock, p: &mut crate::develop::Params) {
         Kind::Bw if tabular(s) => GrainType::Tabular,
         Kind::Bw => GrainType::Cubic,
     };
-    // Weak anti-halation: spektrafilm gives the red layer about 0.08, against 0.30 with none.
+    // Weak anti-halation: spektrafilm gives the red layer about 0.08, against 0.30 with none. Its datasheet
+    // profiles class the consumer stocks (Gold, Ultramax, Fujicolor C200 and Superia X-Tra) and Kodachrome so.
     let weak = |a: f32| 50.0 * a / HAL_BARE;
+    let weak_backing = spectral_id(s).and_then(crate::spectral::profile).is_some_and(|f| f.antihalation.as_deref() == Some("weak"));
     (p.hal_film, p.hal_remjet, p.hal_amt) = match s.kind {
         Kind::Bw => (false, true, 0.0),
         _ if remjet_removed(s) => (true, false, 50.0),
         _ if s.id == "phoenix200" => (true, false, weak(0.08)),
         _ if s.id == "phoenix2" => (true, false, weak(0.06)),
+        _ if weak_backing => (true, false, weak(0.08)),
         _ => (true, true, 50.0),
     };
     // Silver films with a published diffuse RMS granularity: Amount follows it (Tri-X's 17 is 34, about what
@@ -873,6 +876,12 @@ mod tests {
         let ph = look("phoenix200");
         assert!(crate::film::halation_strength(&ph) > crate::film::halation_strength(&v) && crate::film::halation_strength(&ph) < crate::film::halation_strength(&cs));
         assert_eq!(look("hp5").hal_amt, 0.0);
+        // Consumer stocks with a weak anti-halation layer (spektrafilm's profiles): between the two.
+        for id in ["gold200", "ultramax400", "fuji200", "superia400", "kodachrome"] {
+            let h = crate::film::halation_strength(&look(id));
+            assert!((h - 0.08).abs() < 1e-4, "{id}: {h}");
+        }
+        assert!(crate::film::halation_strength(&look("portra400")) < 0.02);
     }
 
     #[test]

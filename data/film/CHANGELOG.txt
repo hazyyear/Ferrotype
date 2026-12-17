@@ -3,19 +3,34 @@ Changes to the spektrafilm profiles in spectral.json
 
 Source: https://github.com/andreavolpato/spektrafilm, src/spektrafilm/data/profiles/*.json
 (profiles by Andrea Volpato, CC BY-SA 4.0; licence in SPEKTRAFILM_LICENSE.txt, unchanged).
-spectral.json is made by tools/film_data.py. It is a direct derivative of the profiles and is
-under the same licence, CC BY-SA 4.0.
+spectral.json, tc.bin and reference.json are made by tools/film_data.py and tools/film_reference.py. They
+are direct derivatives of the profiles and LUTs and are under the same licence, CC BY-SA 4.0.
 
 2026-12-17  Ferrotype
-  - Kept only these fields of each profile: stock id, name, type, support, use, antihalation,
+  - Kept only these fields of each profile: stock id, name, type, stage, support, use, antihalation,
     target_print, reference and viewing illuminant, log_sensitivity, channel_density (renamed
     dye_density), base_density, log_exposure (stored as start, step, count) and density_curves.
-    Left out: midscale_neutral_density, density_curves_layers, density_curves_model and the
-    hanatos2025 adaptation parameters.
+    Left out: midscale_neutral_density, density_curves_layers and the hanatos2025 adaptation
+    parameters (they are baked into tc.bin instead).
   - Spectral arrays transposed from 81 x 3 to 3 x 81.
   - Values rounded to 4 decimals.
-  - Missing samples (NaN): log_sensitivity set to -10 (no sensitivity); densities set to 0.
-  - Added, not from spektrafilm: the CIE 1931 2 degree observer, illuminants D50, D55, D65,
-    Incandescent ("T"), Kinoton 75P, and a 3400 K blackbody through Schott KG3 heat-absorbing glass (transmission read off the published curve)
-    ("TH-KG3"), and the Mallett-Yuksel 2019 sRGB basis, all from colour-science (BSD-3-Clause),
-    sampled 380-780 nm in 5 nm steps.
+  - Missing samples (NaN): log_sensitivity set to -10 (no sensitivity).
+  - Added, not from spektrafilm: the CIE 1931 2 degree observer and the Mallett-Yuksel 2019 sRGB
+    basis from colour-science (BSD-3-Clause), sampled 380-780 nm in 5 nm steps.
+
+2026-12-17  Ferrotype, checked against spektrafilm's own output (spektrafilm 3bb2c2d)
+  - Missing dye and base density samples (NaN, at the ends of the spectra) are now kept, as null:
+    spektrafilm treats them as opaque. They were set to 0 (clear), which let violet and deep red
+    through Kodachrome's shadows and turned them purple.
+  - Print materials (stage "printing"): density_curves are now the curves spektrafilm prints with,
+    its fitted density_curves_model evaluated on the profile's log exposure axis.
+  - Illuminants D50, D55, D65, T (Incandescent), K75P and TH-KG3 (3400 K blackbody through Schott
+    KG3 heat glass, from spektrafilm's measured KG3 transmission) are now made by spektrafilm's own
+    standard_illuminant(), so the enlarger lamp is spektrafilm's. The KG3 curve was read off a
+    published plot before.
+  - Added tc.bin: for each camera film, spektrafilm's hanatos2025 spectral upsampling table (window
+    adaptation on, surface off, input gamut compression on), sampled with spektrafilm's own cubic
+    lookup on a 128 x 128 grid and stored as log2 in 16 bits; and per film "tc" (its table) and
+    "tc_in" (linear sRGB to XYZ adapted from D65 to the film's reference illuminant, CAT16).
+  - Added reference.json: spektrafilm's output for the 24 ColorChecker patches and a grey ramp through
+    every camera film, for Ferrotype's tests.
