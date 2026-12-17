@@ -838,7 +838,7 @@ fn describe_change(a: &Params, b: &Params) -> (String, String) {
         ("nr_col", "Colour NR"), ("o_dist", "Distortion"), ("o_vig", "Lens vignetting"), ("o_fringe", "Defringe"), ("t_vert", "Vertical"), ("t_hor", "Horizontal"),
         ("t_rot", "Rotate"), ("t_scale", "Scale"), ("flip_h", "Flip"), ("crop", "Crop"), ("vig", "Vignette"), ("vig_mid", "Vignette midpoint"),
         ("vig_round", "Vignette roundness"), ("vig_fea", "Vignette feather"), ("vig_hi", "Vignette highlights"), ("gr_amt", "Grain"), ("gr_size", "Grain size"),
-        ("gr_rough", "Grain roughness"), ("cal_sh", "Shadows tint"), ("cal", "Calibration"), ("neg", "Negative"), ("border", "Border"), ("spots", "Heal"), ("masks", "Masks"), ("hal_amt", "Halation"), ("hal_size", "Halation size"), ("hal_thr", "Halation threshold"), ("curves", "Point curve"), ("lut", "LUT"), ("lut_amt", "LUT amount"), ("rating", "Rating"), ("flag", "Flag"),
+        ("gr_rough", "Grain roughness"), ("cal_sh", "Shadows tint"), ("cal", "Calibration"), ("neg", "Negative"), ("border", "Border"), ("spots", "Heal"), ("masks", "Masks"), ("hal_amt", "Halation"), ("hal_size", "Halation size"), ("hal_thr", "Halation threshold"), ("gr_type", "Grain type"), ("gr_color", "Grain colour"), ("hal_film", "Halation model"), ("hal_remjet", "Remjet"), ("curves", "Point curve"), ("lut", "LUT"), ("lut_amt", "LUT amount"), ("rating", "Rating"), ("flag", "Flag"),
         ("rot90", "Rotate 90°"), ("profile", "Profile"), ("label", "Label"), ("ai_nr", "AI denoise"), ("ir_clean", "Infrared clean"), ("snapshots", "Snapshot"),
         ("bw", "Black & white"), ("agx", "Tone mapper"), ("bw_mix", "B&W mix"), ("dcp", "Camera profile"), ("dcp_tone", "Profile tone curve"), ("title", "Title"), ("caption", "Caption"),
     ];
@@ -6050,7 +6050,7 @@ impl App {
             section(ui, "Masks", o_masks, changed(&["masks"]), |ui| {
                 mask_tool_on = masks::masks_panel(ui, mask_ui, p);
             });
-            section(ui, "Effects", o_fx, changed(&["vig","vig_mid","vig_round","vig_fea","vig_hi","gr_amt","gr_size","gr_rough","gr_hi","hal_amt","hal_size","hal_thr"]), |ui| {
+            section(ui, "Effects", o_fx, changed(&["vig","vig_mid","vig_round","vig_fea","vig_hi","gr_amt","gr_size","gr_rough","gr_hi","gr_type","gr_color","hal_amt","hal_size","hal_thr","hal_film","hal_remjet"]), |ui| {
                 group(ui, "Vignette", None);
                 slider(ui, "Amount", &mut p.vig, -100.0, 100.0, 0.0, Some(&grey_ramp(0.0, 0.85)));
                 slider(ui, "Midpoint", &mut p.vig_mid, 0.0, 100.0, d.vig_mid, None);
@@ -6058,21 +6058,42 @@ impl App {
                 slider(ui, "Feather", &mut p.vig_fea, 0.0, 100.0, d.vig_fea, None);
                 slider(ui, "Highlights", &mut p.vig_hi, 0.0, 100.0, 0.0, None);
                 group(ui, "Halation", None);
+                // Classic: a red glow around highlights. Film layers: light reflected off the back of the base
+                // into the red and green layers, held back by the remjet (anti-halation) backing.
+                let mut hm = p.hal_film as usize;
+                segmented(ui, &mut hm, &["Classic", "Film layers"]);
+                p.hal_film = hm == 1;
+                if p.hal_film {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Remjet backing").size(12.5).color(LABEL)).on_hover_text("The anti-halation backing of cine film (an undercoat on still film). Off: removed, as on CineStill or Vision3 with the remjet washed off, for about 20 times more glow");
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| switch(ui, &mut p.hal_remjet));
+                    });
+                }
                 slider(ui, "Amount", &mut p.hal_amt, 0.0, 100.0, 0.0, Some(&|t: f32| lin([0.05 + t / 100.0 * 0.7, 0.03 + t / 100.0 * 0.15, 0.03])));
                 slider(ui, "Size", &mut p.hal_size, 0.0, 100.0, d.hal_size, None);
                 slider(ui, "Threshold", &mut p.hal_thr, 0.0, 100.0, d.hal_thr, Some(&grey_ramp(0.15, 1.0)));
                 egui::ComboBox::from_id_salt("match_stock").width(ui.available_width()).selected_text("Match a film stock's grain and halation…").show_ui(ui, |ui| {
                     for st in STOCKS {
                         if picked(ui, false, format!("{} {}", st.brand, st.name)).clicked() {
-                            (p.gr_amt, p.gr_size, p.hal_amt, p.gr_hi) = negative::character(st);
+                            negative::film_look(st, p);
                         }
                     }
                 });
                 group(ui, "Grain", None);
+                egui::ComboBox::from_id_salt("grain_type").width(ui.available_width()).selected_text(p.gr_type.label()).show_ui(ui, |ui| {
+                    for t in crate::film::GrainType::ALL {
+                        if picked(ui, p.gr_type == t, t.label()).clicked() {
+                            p.gr_type = t;
+                        }
+                    }
+                }).response.on_hover_text("Film types simulate the emulsion layer by layer: each colour layer has a coarse fast and a fine slow sublayer, so grain changes size and colour with exposure");
                 slider(ui, "Amount", &mut p.gr_amt, 0.0, 100.0, 0.0, None);
                 slider(ui, "Size", &mut p.gr_size, 0.0, 100.0, d.gr_size, None);
                 slider(ui, "Roughness", &mut p.gr_rough, 0.0, 100.0, d.gr_rough, None);
                 slider(ui, "Highlight grain", &mut p.gr_hi, 0.0, 100.0, d.gr_hi, None);
+                if p.gr_type.colour() {
+                    slider(ui, "Colour", &mut p.gr_color, 0.0, 100.0, d.gr_color, None);
+                }
             });
             section(ui, "Border", o_border, changed(&["border"]), |ui| {
                 group(ui, "Colour", None);
@@ -6761,7 +6782,7 @@ impl App {
             self.tool = Tool::None;
         }
         if add_character {
-            (self.params.gr_amt, self.params.gr_size, self.params.hal_amt, self.params.gr_hi) = negative::character(st);
+            negative::film_look(st, &mut self.params);
         }
     }
 

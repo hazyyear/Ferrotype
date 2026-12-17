@@ -119,6 +119,15 @@ fn bench_all() {
     b.case("full default", || develop::render(&full, &p0, 1.0), px);
     b.case("full heavy", || develop::render(&full, &ph, 1.0), px);
     b.case("full negative", || develop::render(&full, &pn, 1.0), px);
+    // Film-layer grain (colour, three layers) and halation with the remjet off, on top of the heavy edit.
+    let mut pf = heavy();
+    (pf.gr_type, pf.hal_film, pf.hal_remjet) = (crate::film::GrainType::Colour, true, false);
+    let mut ps = heavy();
+    ps.gr_type = crate::film::GrainType::Cubic;
+    b.case("preview 1400 heavy film", || develop::render(&prev, &pf, sc(&prev)), px);
+    b.case("draft 700 heavy film", || develop::render(&draft, &pf, sc(&draft)), px);
+    b.case("full heavy film", || develop::render(&full, &pf, 1.0), px);
+    b.case("full heavy silver grain", || develop::render(&full, &ps, 1.0), px);
     b.case("auto tone", || develop::auto_tone(&prev, &p0), |p| vec![p.exposure, p.contrast, p.highlights, p.shadows, p.whites, p.blacks]);
     b.case("auto WB", || develop::auto_wb(&prev), |w| vec![w.0, w.1]);
     b.case("scopes", || crate::scopes::build(&shown), |s| s.wave.pixels.iter().chain(&s.parade.pixels).chain(&s.vector.pixels).flat_map(|c| c.to_array().map(f32::from)).collect());

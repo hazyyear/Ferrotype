@@ -34,6 +34,7 @@ mod fill;
 mod dcp;
 mod import;
 mod presets;
+mod film;
 mod bench;
 
 use develop::Params;

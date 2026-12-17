@@ -182,6 +182,38 @@ pub fn character(s: &Stock) -> (f32, f32, f32, f32) {
     (grain, size, halation, highlights)
 }
 
+/// Tabular-grain (T-grain) black-and-white emulsions; the rest are cubic.
+fn tabular(s: &Stock) -> bool {
+    matches!(s.id, "tmax100" | "tmax400" | "tmax3200" | "delta100" | "delta400" | "delta3200")
+}
+
+/// Set the film-layer grain and halation of a stock: `character`'s amounts, the grain type from the emulsion,
+/// and halation from the film's backing. Halation Amount 50 is the film as made: Vision3 and still colour film
+/// keep their anti-halation backing (the remjet switch is on, so turning it off shows Vision3 with the remjet
+/// removed); CineStill and Reflx Lab have none; Harman Phoenix's is weak (no backing, lower amount). Black
+/// and white gets no halation, as before.
+pub fn film_look(s: &Stock, p: &mut crate::develop::Params) {
+    use crate::film::{GrainType, HAL_BARE};
+    let (grain, size, _, highlights) = character(s);
+    (p.gr_amt, p.gr_size, p.gr_hi) = (grain, size, highlights);
+    p.gr_type = match s.kind {
+        Kind::Color | Kind::Cine => GrainType::Colour,
+        Kind::Slide => GrainType::Slide,
+        Kind::Bw if s.id == "xp2" => GrainType::Chromogenic,
+        Kind::Bw if tabular(s) => GrainType::Tabular,
+        Kind::Bw => GrainType::Cubic,
+    };
+    // Weak anti-halation: spektrafilm gives the red layer about 0.08, against 0.30 with none.
+    let weak = |a: f32| 50.0 * a / HAL_BARE;
+    (p.hal_film, p.hal_remjet, p.hal_amt) = match s.kind {
+        Kind::Bw => (false, true, 0.0),
+        _ if remjet_removed(s) => (true, false, 50.0),
+        _ if s.id == "phoenix200" => (true, false, weak(0.08)),
+        _ if s.id == "phoenix2" => (true, false, weak(0.06)),
+        _ => (true, true, 50.0),
+    };
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
 pub enum Look {
     Neutral,
@@ -666,6 +698,30 @@ mod tests {
         // Double-X was read as ISO 5222 once: its grain is that of a 250 film now.
         assert!(character(stock("doublex")).0 < character(stock("tmax3200")).0);
         assert!(character(stock("hp5")).0 > character(stock("fp4")).0);
+    }
+
+    /// Matching a stock picks its emulsion's grain and its backing's halation; Vision3 keeps its remjet (turn
+    /// it off for the CineStill glow), CineStill has none.
+    #[test]
+    fn film_look_follows_emulsion_and_backing() {
+        use crate::develop::Params;
+        use crate::film::GrainType;
+        let look = |id: &str| {
+            let mut p = Params::default();
+            film_look(stock(id), &mut p);
+            p
+        };
+        assert_eq!(look("portra400").gr_type, GrainType::Colour);
+        assert_eq!(look("velvia50").gr_type, GrainType::Slide);
+        assert_eq!(look("trix400").gr_type, GrainType::Cubic);
+        assert_eq!(look("tmax400").gr_type, GrainType::Tabular);
+        assert_eq!(look("xp2").gr_type, GrainType::Chromogenic);
+        let (v, cs) = (look("vision3_500t"), look("cs800t"));
+        assert!(v.hal_film && v.hal_remjet && !cs.hal_remjet && cs.hal_film);
+        assert!(crate::film::halation_strength(&cs) > 15.0 * crate::film::halation_strength(&v));
+        let ph = look("phoenix200");
+        assert!(crate::film::halation_strength(&ph) > crate::film::halation_strength(&v) && crate::film::halation_strength(&ph) < crate::film::halation_strength(&cs));
+        assert_eq!(look("hp5").hal_amt, 0.0);
     }
 
     #[test]
