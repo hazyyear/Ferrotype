@@ -1,4 +1,4 @@
-# Times the pull request against its base on an Apple Silicon runner (macos-14, M1), with the 12 MP test NEF.
+# Times the pull request against its base on an Apple Silicon runner (macos-15, Apple Silicon), with the 12 MP test NEF.
 # Both builds run in turn, twice, so that the runner's speed drifting hits both alike. Where the base doesn't
 # build on Apple Silicon (main before this workflow existed), the PR's first commit stands in for it.
 name: Apple Silicon benchmark
@@ -18,7 +18,7 @@ env:
 
 jobs:
   bench:
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
@@ -73,7 +73,7 @@ jobs:
                           best[k] = (min(med, o[0]), min(mn, o[1]), o[2] if o and o[2] != "identical" else check) if o else (med, mn, check)
               return best
           b, h = read("base"), read("head")
-          print(f"Apple Silicon (macos-14 runner): base {base[:7]} against {head[:7]}, median of 5 runs, better of 2 rounds, ms\n")
+          print(f"Apple Silicon (macos-15 runner): base {base[:7]} against {head[:7]}, median of 5 runs, better of 2 rounds, ms\n")
           print("| case | base | new | x | output |\n|---|---:|---:|---:|---|")
           for k in h:
               if k in b:

@@ -1,5 +1,5 @@
 # Checks every pull request and push to main: formatting-free build and the test suite, on Linux, Windows and
-# macOS on Apple Silicon (macos-14 runners are M1).
+# macOS on Apple Silicon (macos-15 runners are Apple Silicon).
 name: CI
 
 on:
@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, windows-latest, macos-14]
+        os: [ubuntu-22.04, windows-latest, macos-15]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
