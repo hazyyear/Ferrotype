@@ -35,6 +35,7 @@ mod dcp;
 mod import;
 mod presets;
 mod film;
+mod spectral;
 mod jpeg;
 mod bench;
 

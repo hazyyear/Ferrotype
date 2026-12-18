@@ -23,8 +23,8 @@
 //! light only moves from bright parts into dark ones.
 //!
 //! shortcut: the layers' exposures are read back from the finished picture (grain) or taken as the camera's
-//! RGB (halation) instead of from measured spectral sensitivities and characteristic curves, and all film is
-//! taken to be 35 mm (36 mm long side). Particle sizes and halation strengths follow spektrafilm's measured
+//! RGB (halation) instead of from measured spectral sensitivities and characteristic curves (those are in
+//! `spectral`, for the film stocks it has). Sizes are on the film format the settings name (35 mm by default). Particle sizes and halation strengths follow spektrafilm's measured
 //! defaults (see research/film-grain-halation-2026-12-15.md), not scans made for Ferrotype.
 
 use crate::develop::{smooth, wide, Build, Params};
@@ -47,12 +47,16 @@ pub enum GrainType {
     Chromogenic,
     /// Classic black-and-white silver (Tri-X, HP5, Fomapan): clumped cubic crystals.
     Cubic,
-    /// Tabular-grain black and white (T-Max, Delta): flat plates, finer and more even.
+    /// Tabular-grain black and white (T-Max): flat plates, finer and more even.
     Tabular,
+    /// Ilford's Core-Shell crystals (Delta 100, 400, 3200): a uniform size, finer than cubic, clumping a little.
+    CoreShell,
+    /// Fujifilm's Super Fine-Σ (Acros II): very small, very even crystals (RMS 7, the lowest of current films).
+    Sigma,
 }
 
 impl GrainType {
-    pub const ALL: [GrainType; 6] = [GrainType::Classic, GrainType::Colour, GrainType::Slide, GrainType::Chromogenic, GrainType::Cubic, GrainType::Tabular];
+    pub const ALL: [GrainType; 8] = [GrainType::Classic, GrainType::Colour, GrainType::Slide, GrainType::Chromogenic, GrainType::Cubic, GrainType::Tabular, GrainType::CoreShell, GrainType::Sigma];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -61,7 +65,9 @@ impl GrainType {
             GrainType::Slide => "Colour slide (dye clouds)",
             GrainType::Chromogenic => "Chromogenic B&W (XP2)",
             GrainType::Cubic => "Silver, cubic (Tri-X, HP5)",
-            GrainType::Tabular => "Silver, tabular (T-Max, Delta)",
+            GrainType::Tabular => "Silver, tabular (T-Max)",
+            GrainType::CoreShell => "Silver, core-shell (Delta)",
+            GrainType::Sigma => "Silver, Super Fine-Σ (Acros)",
         }
     }
 
@@ -74,6 +80,8 @@ impl GrainType {
         match self {
             GrainType::Cubic => Shape::Cubic,
             GrainType::Tabular => Shape::Tabular,
+            GrainType::CoreShell => Shape::CoreShell,
+            GrainType::Sigma => Shape::Sigma,
             _ => Shape::Dye,
         }
     }
@@ -138,6 +146,8 @@ enum Shape {
     Dye,
     Cubic,
     Tabular,
+    CoreShell,
+    Sigma,
 }
 
 /// Side of a grain texture (a power of two, so wrapping is a mask).
@@ -173,6 +183,8 @@ fn make_texture(shape: Shape) -> Texture {
         Shape::Dye => 0xD1E,
         Shape::Cubic => 0xC0BE,
         Shape::Tabular => 0x7AB,
+        Shape::CoreShell => 0xC5E1,
+        Shape::Sigma => 0x516A,
     };
     // Spread of grain sizes (sigma of ln radius), most particles in a clump, edge softness (fraction of the
     // radius), most elongation, and the particles' total area over the texture's (dye clouds overlap and add up;
@@ -185,6 +197,11 @@ fn make_texture(shape: Shape) -> Texture {
         Shape::Cubic => (0.45, 3, 0.55, 1.35, 1.0),
         // Tabular: flat plates, even in size, seldom clumped, crisp edges.
         Shape::Tabular => (0.18, 1, 0.4, 1.3, 0.75),
+        // Core-shell: octahedral crystals of one controlled size (a narrow spread), rounder than T-grains, in
+        // small clumps; Ilford puts Delta 400's grain near FP4's, finer than HP5's.
+        Shape::CoreShell => (0.22, 2, 0.5, 1.15, 0.85),
+        // Super Fine-Σ: the most even of all, tiny and seldom clumped; soft-edged at the sizes it is seen at.
+        Shape::Sigma => (0.12, 1, 0.6, 1.1, 0.9),
     };
     // Silver lies through the emulsion's depth: the light that gets through meets several planes of grains,
     // so the field is the sum of a few independent planes (each opaque where its grains are), which gives the
@@ -248,7 +265,7 @@ fn make_texture(shape: Shape) -> Texture {
 }
 
 fn texture(shape: Shape) -> &'static Texture {
-    static T: [OnceLock<Texture>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+    static T: [OnceLock<Texture>; 5] = [OnceLock::new(), OnceLock::new(), OnceLock::new(), OnceLock::new(), OnceLock::new()];
     let i = shape as usize;
     T[i].get_or_init(|| make_texture(shape))
 }
@@ -363,7 +380,7 @@ fn grain_with(img: &mut [f32], w: usize, off: (usize, usize), long: f32, p: &Par
     let tex = texture(t.shape());
     let slide = t == GrainType::Slide;
     let fast_share = 0.2 + p.gr_rough.clamp(0.0, 100.0) / 100.0 * 0.5;
-    let r_px = grain_radius_um(p.gr_size) * long / FRAME_UM;
+    let r_px = grain_radius_um(p.gr_size) * long / p.format.long_um();
     let px_avg = (r_px / 0.8).clamp(0.35, 1.0);
     let size_gain = (grain_radius_um(p.gr_size) / grain_radius_um(25.0)).sqrt();
     let amp = p.gr_amt / 100.0 * 0.11 * size_gain * px_avg / peak_sigma(slide, fast_share);
@@ -529,7 +546,7 @@ fn grain_plain(img: &mut [f32], w: usize, off: (usize, usize), long: f32, p: &Pa
     let tex = texture(t.shape());
     let slide = t == GrainType::Slide;
     let fast_share = 0.2 + p.gr_rough.clamp(0.0, 100.0) / 100.0 * 0.5;
-    let r_px = grain_radius_um(p.gr_size) * long / FRAME_UM;
+    let r_px = grain_radius_um(p.gr_size) * long / p.format.long_um();
     // Grain much smaller than a pixel averages out inside it (Selwyn): fainter, but kept visible so the
     // slider still does something on a small preview.
     let px_avg = (r_px / 0.8).clamp(0.35, 1.0);
@@ -625,7 +642,7 @@ fn halation_with(img: &mut [f32], w: usize, h: usize, long: f32, p: &Params, bui
     if a_red <= 0.0 || w == 0 || h == 0 {
         return;
     }
-    let sigma = HAL_SIGMA_UM * (p.hal_size.max(0.0) / 40.0).max(0.05) * long / FRAME_UM;
+    let sigma = HAL_SIGMA_UM * (p.hal_size.max(0.0) / 40.0).max(0.05) * long / p.format.long_um();
     // Lights clipped in the file were far brighter on the film: above Threshold, the light that reaches the
     // base is boosted (as spektrafilm's highlight boost), so lamps and the sun glow as they would on film.
     let t = 0.15 + p.hal_thr / 100.0 * 0.85;
@@ -633,7 +650,9 @@ fn halation_with(img: &mut [f32], w: usize, h: usize, long: f32, p: &Params, bui
     let f = ((sigma / 3.0) as usize).max(1);
     let (sw, sh) = (w.div_ceil(f), h.div_ceil(f));
     let sig = sigma / f as f32;
-    let a_of = |c: usize| LAYERS.iter().find(|l| l.channel == c).map_or(0.0, |l| a_red * l.halation);
+    // Black-and-white film is one silver emulsion: the reflected light exposes it whatever its colour, so the
+    // glow is grey (the red layer's strength in every channel).
+    let a_of = |c: usize| if p.bw { a_red } else { LAYERS.iter().find(|l| l.channel == c).map_or(0.0, |l| a_red * l.halation) };
     // The light that reaches the base, all three channels in one pass over the image. Capped: a lamp already
     // far over white in a RAW file isn't boosted past what a clipped one gets.
     let mut small = [vec![0f32; sw * sh], vec![0f32; sw * sh], vec![0f32; sw * sh]];
@@ -827,7 +846,7 @@ fn halation_plain(img: &mut [f32], w: usize, h: usize, long: f32, p: &Params) {
     if a_red <= 0.0 || w == 0 || h == 0 {
         return;
     }
-    let sigma = HAL_SIGMA_UM * (p.hal_size.max(0.0) / 40.0).max(0.05) * long / FRAME_UM;
+    let sigma = HAL_SIGMA_UM * (p.hal_size.max(0.0) / 40.0).max(0.05) * long / p.format.long_um();
     // Lights clipped in the file were far brighter on the film: above Threshold, the light that reaches the
     // base is boosted (as spektrafilm's highlight boost), so lamps and the sun glow as they would on film.
     let t = 0.15 + p.hal_thr / 100.0 * 0.85;
@@ -1247,7 +1266,7 @@ mod same_as_before {
                     let mut want = img.clone();
                     halation_plain(&mut want, w, h, long, p);
                     changed += (differ(&want, &img).is_some()) as usize;
-                    shrunk.insert(((HAL_SIGMA_UM * (p.hal_size.max(0.0) / 40.0).max(0.05) * long / FRAME_UM / 3.0) as usize).max(1));
+                    shrunk.insert(((HAL_SIGMA_UM * (p.hal_size.max(0.0) / 40.0).max(0.05) * long / p.format.long_um() / 3.0) as usize).max(1));
                     for build in builds() {
                         let mut got = img.clone();
                         halation_with(&mut got, w, h, long, p, build);

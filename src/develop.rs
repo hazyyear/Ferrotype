@@ -94,6 +94,18 @@ pub struct Params {
     pub hal_film: bool,
     /// Film halation: the anti-halation backing (remjet on cine film) is on. Off = remjet removed, strong glow.
     pub hal_remjet: bool,
+    /// Film stock from the datasheets (`spectral`): spektrafilm profile id, "" = off.
+    pub fs_stock: String,
+    /// What the negative is printed on: "" = the stock's own print paper, a paper's id, or "scan".
+    pub fs_print: String,
+    /// DIR coupler strength, 0–100 (50 = as measured).
+    pub fs_dir: f32,
+    /// Light scattering sideways in the emulsion.
+    pub fs_scatter: bool,
+    /// The film format: physical size of grain, halation, scatter and DIR.
+    pub format: crate::spectral::Format,
+    /// Black and white: the colours the film sees.
+    pub bw_sens: crate::spectral::BwSens,
     /// Point curves (x, y in 0..1) for RGB together, then red, green, blue. Empty = straight line.
     pub curves: [Vec<[f32; 2]>; 4],
     /// The RGB point curve changes brightness only, leaving colours as they are (Luminosity mode).
@@ -345,6 +357,8 @@ impl Default for Params {
             vig: 0.0, vig_mid: 50.0, vig_round: 0.0, vig_fea: 50.0, vig_hi: 0.0,
             gr_amt: 0.0, gr_size: 25.0, gr_rough: 50.0, gr_hi: 25.0, hal_amt: 0.0, hal_size: 40.0, hal_thr: 50.0,
             gr_type: crate::film::GrainType::Classic, gr_color: 60.0, hal_film: false, hal_remjet: true,
+            fs_stock: String::new(), fs_print: String::new(), fs_dir: 50.0, fs_scatter: true,
+            format: crate::spectral::Format::Full, bw_sens: crate::spectral::BwSens::Luminance,
             curves: Default::default(), curve_lum: false, lut: String::new(), lut_amt: 100.0, rating: 0, flag: 0,
             cal_sh: 0.0, cal: [[0.0; 2]; 3],
             neg: NegParams::default(),
@@ -366,17 +380,18 @@ impl Default for Params {
 /// The groups Paste and Sync can copy: (name, settings in the group, on unless chosen). The last four are off by
 /// default because they belong to one frame: its geometry, retouching and film conversion, and the camera profile
 /// (made for one camera model).
-pub const PASTE_GROUPS: [(&str, &[&str], bool); 19] = [
+pub const PASTE_GROUPS: [(&str, &[&str], bool); 20] = [
     ("White balance", &["temp", "tint"], true),
     ("Tone", &["exposure", "contrast", "highlights", "shadows", "whites", "blacks", "agx"], true),
     ("Presence", &["texture", "clarity", "dehaze", "vibrance", "saturation"], true),
     ("Tone curve", &["c_hi", "c_li", "c_da", "c_sh", "curves", "curve_lum"], true),
-    ("Colour mixer and B&W", &["hsl", "bw", "bw_mix"], true),
+    ("Colour mixer and B&W", &["hsl", "bw", "bw_mix", "bw_sens"], true),
     ("Colour grading", &["grade", "g_blend", "g_bal"], true),
     ("Sharpening", &["sh_amt", "sh_rad", "sh_det", "sh_mask"], true),
     ("Noise reduction", &["nr_lum", "nr_det", "nr_col", "ai_nr"], true),
     ("Manual lens corrections", &["o_dist", "o_vig", "o_fringe"], true),
-    ("Effects", &["vig", "vig_mid", "vig_round", "vig_fea", "vig_hi", "gr_amt", "gr_size", "gr_rough", "gr_hi", "gr_type", "gr_color", "hal_amt", "hal_size", "hal_thr", "hal_film", "hal_remjet"], true),
+    ("Effects", &["vig", "vig_mid", "vig_round", "vig_fea", "vig_hi", "gr_amt", "gr_size", "gr_rough", "gr_hi", "gr_type", "gr_color", "hal_amt", "hal_size", "hal_thr", "hal_film", "hal_remjet", "format"], true),
+    ("Film stock", &["fs_stock", "fs_print", "fs_dir", "fs_scatter"], true),
     ("Colour look (LUT)", &["lut", "lut_amt"], true),
     ("Calibration", &["cal_sh", "cal"], true),
     ("Border", &["border"], true),
@@ -1175,6 +1190,12 @@ pub fn blur(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
     blur_full(src, w, h, sigma)
 }
 
+/// The copy of a plane `f` times smaller a side: each value the average of `f` by `f` (fewer at the right and
+/// bottom edges), as wide blurs make it.
+pub fn shrink(src: &[f32], w: usize, h: usize, f: usize) -> Vec<f32> {
+    wide::shrink(src, w, h, f)
+}
+
 /// The rest of a wide `blur` once the small copy (every `f` by `f` values averaged) is made: the blur there,
 /// and back to full size.
 fn blur_from_small(small: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
@@ -1738,7 +1759,8 @@ impl Params {
         };
         let neg = Params {
             temp: d.temp, tint: d.tint, exposure: d.exposure, cam_curve: vec![], dcp: String::new(), dcp_tone: d.dcp_tone,
-            cal: d.cal, cal_sh: d.cal_sh, o_vig: d.o_vig, bw: d.bw, bw_mix: d.bw_mix,
+            cal: d.cal, cal_sh: d.cal_sh, o_vig: d.o_vig, bw: d.bw, bw_mix: d.bw_mix, bw_sens: d.bw_sens,
+            fs_stock: String::new(), fs_print: String::new(), fs_dir: d.fs_dir, fs_scatter: d.fs_scatter,
             hal_amt: d.hal_amt, hal_size: d.hal_size, hal_thr: d.hal_thr, hal_film: d.hal_film, hal_remjet: d.hal_remjet,
             ..lin.clone()
         };
@@ -2154,11 +2176,19 @@ fn linear_stage(img: &mut Rgb32FImage, p: &Params, at: Place) {
     // Linear stage: white balance, calibration, exposure, manual lens vignetting.
     let ev = 2f32.powf(p.exposure);
     let gains = wb_gains(p.temp, p.tint).map(|g| g * ev);
-    let cal = calibration_matrix(p);
+    let mut cal = calibration_matrix(p);
     // Positions are in whole-output pixels: the vignetting is centred on the full render.
     let (cx, cy) = (big_w / 2.0, big_h / 2.0);
     let r2max = cx * cx + cy * cy;
-    let cal_on = p.cal.iter().flatten().any(|v| *v != 0.0);
+    let mut cal_on = p.cal.iter().flatten().any(|v| *v != 0.0);
+    // A black-and-white film's spectral sensitivity: scale each channel so that the grey the B&W step takes
+    // (Rec. 709 luminance) comes out as the film's own weighting. The colour filters of the B&W mix then act
+    // on what the film sees: a red filter does little on orthochromatic film, which is blind to red anyway.
+    if let Some(wt) = p.bw.then(|| p.bw_sens.weights()).flatten() {
+        let k = [wt[0] / 0.2126, wt[1] / 0.7152, wt[2] / 0.0722];
+        cal = std::array::from_fn(|i| std::array::from_fn(|j| cal[i][j] * k[i]));
+        cal_on = true;
+    }
     let dcp = (!p.neg.enabled && !p.dcp.is_empty()).then(|| crate::dcp::load(&p.dcp)).flatten();
     let dcp_tone = p.dcp_tone && dcp.as_ref().is_some_and(|d| d.has_tone());
     // The profile's own tone curve, when asked for, takes the place of the camera curve.
@@ -2177,6 +2207,10 @@ fn linear_stage(img: &mut Rgb32FImage, p: &Params, at: Place) {
         let k = p.hal_amt / 100.0 * 3.0;
         wide::add_glow(img, &near, &far, k, build);
     }
+
+    // A film stock from its datasheets: exposure through its spectral sensitivities, scatter, development
+    // with DIR couplers, and the print.
+    crate::spectral::develop(img, w, h, big_w.max(big_h), p);
 }
 
 /// The blurred planes the tone stage reads, made from the linear stage's result: perceptual luminance and its

@@ -185,6 +185,11 @@ fn bench_all() {
     b.case("draft 700 heavy film", || develop::render(&draft, &pf, sc(&draft)), px);
     b.case("full heavy film", || develop::render(&full, &pf, 1.0), px);
     b.case("full heavy silver grain", || develop::render(&full, &ps, 1.0), px);
+    // A film stock from the datasheets (spectral exposure, scatter, DIR couplers, print), on top of the film edit.
+    let mut pk = pf.clone();
+    pk.fs_stock = "kodak_portra_400".into();
+    b.case("preview 1400 heavy film stock", || develop::render(&prev, &pk, sc(&prev)), px);
+    b.case("full heavy film stock", || develop::render(&full, &pk, 1.0), px);
     b.case("auto tone", || develop::auto_tone(&prev, &p0), |p| vec![p.exposure, p.contrast, p.highlights, p.shadows, p.whites, p.blacks]);
     b.case("auto WB", || develop::auto_wb(&prev), |w| vec![w.0, w.1]);
     b.case("scopes", || crate::scopes::build(&shown), |s| s.wave.pixels.iter().chain(&s.parade.pixels).chain(&s.vector.pixels).flat_map(|c| c.to_array().map(f32::from)).collect());

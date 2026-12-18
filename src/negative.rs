@@ -200,18 +200,78 @@ pub fn film_look(s: &Stock, p: &mut crate::develop::Params) {
         Kind::Color | Kind::Cine => GrainType::Colour,
         Kind::Slide => GrainType::Slide,
         Kind::Bw if s.id == "xp2" => GrainType::Chromogenic,
+        Kind::Bw if s.id.starts_with("delta") => GrainType::CoreShell,
+        Kind::Bw if s.id == "acros" => GrainType::Sigma,
         Kind::Bw if tabular(s) => GrainType::Tabular,
         Kind::Bw => GrainType::Cubic,
     };
-    // Weak anti-halation: spektrafilm gives the red layer about 0.08, against 0.30 with none.
+    // Weak anti-halation: spektrafilm gives the red layer about 0.08, against 0.30 with none. Its datasheet
+    // profiles class the consumer stocks (Gold, Ultramax, Fujicolor C200 and Superia X-Tra) and Kodachrome so.
     let weak = |a: f32| 50.0 * a / HAL_BARE;
+    let weak_backing = spectral_id(s).and_then(crate::spectral::profile).is_some_and(|f| f.antihalation.as_deref() == Some("weak"));
     (p.hal_film, p.hal_remjet, p.hal_amt) = match s.kind {
         Kind::Bw => (false, true, 0.0),
         _ if remjet_removed(s) => (true, false, 50.0),
         _ if s.id == "phoenix200" => (true, false, weak(0.08)),
         _ if s.id == "phoenix2" => (true, false, weak(0.06)),
+        _ if weak_backing => (true, false, weak(0.08)),
         _ => (true, true, 50.0),
     };
+    // Silver films with a published diffuse RMS granularity: Amount follows it (Tri-X's 17 is 34, about what
+    // its speed alone gave).
+    if let Some(rms) = rms_granularity(s) {
+        p.gr_amt = 2.0 * rms;
+    }
+    p.bw_sens = bw_sensitivity(s);
+}
+
+/// Diffuse RMS granularity from the manufacturer's datasheet (48 µm aperture, net density 1.0), where one is
+/// published for a black-and-white film. Ilford, Foma and most others don't publish it.
+pub fn rms_granularity(s: &Stock) -> Option<f32> {
+    match s.id {
+        "tmax100" => Some(8.0),   // Kodak F-4016
+        "tmax400" => Some(10.0),  // Kodak F-4016
+        "tmax3200" => Some(18.0), // Kodak F-4016
+        "trix400" => Some(17.0),  // Kodak F-4017
+        "acros" => Some(7.0),     // Fujifilm AF3-083E (Acros II)
+        _ => None,
+    }
+}
+
+/// What a black-and-white film sees, from its datasheet's spectral sensitivity.
+pub fn bw_sensitivity(s: &Stock) -> crate::spectral::BwSens {
+    use crate::spectral::BwSens;
+    match s.id {
+        _ if s.kind != Kind::Bw => BwSens::Luminance,
+        "ortho80" => BwSens::Ortho,
+        "sfx200" | "retro80s" => BwSens::ExtendedRed,
+        "acros" | "adox_chs100" => BwSens::OrthoPan,
+        _ => BwSens::Pan,
+    }
+}
+
+/// The datasheet profile (`spectral`) of a stock, where there is one.
+pub fn spectral_id(s: &Stock) -> Option<&'static str> {
+    Some(match s.id {
+        "portra160" => "kodak_portra_160",
+        "portra400" => "kodak_portra_400",
+        "portra800" => "kodak_portra_800",
+        "ektar100" => "kodak_ektar_100",
+        "gold200" => "kodak_gold_200",
+        "ultramax400" => "kodak_ultramax_400",
+        "vision3_50d" | "cs50d" => "kodak_vision3_50d",
+        "vision3_250d" => "kodak_vision3_250d",
+        "vision3_200t" => "kodak_vision3_200t",
+        "vision3_500t" | "cs800t" => "kodak_vision3_500t",
+        "ektachrome" => "kodak_ektachrome_100",
+        "kodachrome" => "kodak_kodachrome_64",
+        "pro400h" => "fujifilm_pro_400h",
+        "superia400" => "fujifilm_xtra_400",
+        "fuji200" => "fujifilm_c200",
+        "velvia100" => "fujifilm_velvia_100",
+        "provia100f" => "fujifilm_provia_100f",
+        _ => return None,
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
@@ -816,6 +876,12 @@ mod tests {
         let ph = look("phoenix200");
         assert!(crate::film::halation_strength(&ph) > crate::film::halation_strength(&v) && crate::film::halation_strength(&ph) < crate::film::halation_strength(&cs));
         assert_eq!(look("hp5").hal_amt, 0.0);
+        // Consumer stocks with a weak anti-halation layer (spektrafilm's profiles): between the two.
+        for id in ["gold200", "ultramax400", "fuji200", "superia400", "kodachrome"] {
+            let h = crate::film::halation_strength(&look(id));
+            assert!((h - 0.08).abs() < 1e-4, "{id}: {h}");
+        }
+        assert!(crate::film::halation_strength(&look("portra400")) < 0.02);
     }
 
     #[test]
