@@ -793,7 +793,8 @@ mod tests {
                 }
             }
         }
-        assert!(cases > 1500, "{cases}");
+        // About 750 cases for each build (ARM has only the plain one: NEON is always on there).
+        assert!(cases > 750 * builds().len(), "{cases}");
     }
 
     #[test]

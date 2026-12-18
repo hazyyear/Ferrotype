@@ -550,10 +550,18 @@ fn roll_off(x: f32, toe: f32, shoulder: f32) -> f32 {
 
 /// Invert a negative scan in place, producing a linear positive for the develop pipeline.
 pub fn convert(img: &mut Rgb32FImage, np: &NegParams) {
-    convert_with(img, np, cfg!(target_arch = "x86_64") && std::is_x86_feature_detected!("avx2"));
+    convert_with(img, np, has_avx2());
 }
 
 /// `convert` with the build for AVX2 (only where the processor has it) or the plain one.
+/// Whether the processor runs AVX2 (always false off x86-64, where the plain build is the fast one).
+fn has_avx2() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return std::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
 fn convert_with(img: &mut Rgb32FImage, np: &NegParams, avx2: bool) {
     let st = stock(&np.stock);
     if st.kind == Kind::Slide {
@@ -1079,7 +1087,7 @@ mod same_as_before {
 
     #[test]
     fn both_builds_have_the_same_bits_as_the_old_code() {
-        let builds: &[bool] = if cfg!(target_arch = "x86_64") && std::is_x86_feature_detected!("avx2") { &[false, true] } else { &[false] };
+        let builds: &[bool] = if has_avx2() { &[false, true] } else { &[false] };
         let (mut pixels, mut kinds) = (0usize, std::collections::BTreeSet::new());
         for (n, np) in settings().iter().enumerate() {
             kinds.insert(format!("{:?}", stock(&np.stock).kind));
@@ -1144,7 +1152,7 @@ mod same_as_before {
     #[ignore]
     fn time_convert() {
         let src = scan(4256, 2832, 3, false);
-        let avx2 = cfg!(target_arch = "x86_64") && std::is_x86_feature_detected!("avx2");
+        let avx2 = has_avx2();
         let best = |f: &dyn Fn()| (0..9).map(|_| { let t = std::time::Instant::now(); f(); t.elapsed().as_secs_f64() * 1e3 }).fold(f64::MAX, f64::min);
         let np = NegParams::default();
         println!("analysis: old {:.2} ms, new {:.2} ms (samples {:.2} ms)", best(&|| { analyse_plain(&src, &np); }), best(&|| { analyse(&src, &np); }), best(&|| { samples(&src); }));
