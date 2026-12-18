@@ -380,10 +380,23 @@ pub fn orange_mask(base: [f32; 3]) -> bool {
 }
 
 pub fn auto_base(img: &Rgb32FImage) -> [f32; 3] {
-    [0, 1, 2].map(|c| {
-        let mut v: Vec<f32> = img.chunks(3).step_by(stride(img)).map(|p| p[c]).collect();
-        percentile(&mut v, 0.998).max(1e-4)
-    })
+    base_of(&samples(img))
+}
+
+/// The pixels the analysis looks at: every `stride`th one, the first included. They lie far apart in memory, so
+/// they are fetched once, on every core, and both the base and the levels are worked out from this one copy.
+fn samples(img: &Rgb32FImage) -> Vec<[f32; 3]> {
+    let (px, step) = (crate::develop::px3(img), stride(img));
+    (0..px.len().div_ceil(step)).into_par_iter().map(|k| px[k * step]).collect()
+}
+
+fn base_of(px: &[[f32; 3]]) -> [f32; 3] {
+    let mut base = [0f32; 3];
+    base.par_iter_mut().enumerate().for_each(|(c, b)| {
+        let mut v: Vec<f32> = px.iter().map(|p| p[c]).collect();
+        *b = percentile(&mut v, 0.998).max(1e-4);
+    });
+    base
 }
 
 fn bw(st: &Stock) -> bool {
@@ -397,14 +410,24 @@ fn densities(c: &[f32], base: [f32; 3], mono: bool) -> [f32; 3] {
 
 /// Analyse a frame: base and per-channel density range. Used for auto mode and for "lock roll".
 pub fn analyse(img: &Rgb32FImage, np: &NegParams) -> ([f32; 3], [[f32; 2]; 3]) {
-    let base = np.base.unwrap_or_else(|| auto_base(img));
+    let px = samples(img);
+    let base = np.base.unwrap_or_else(|| base_of(&px));
     let mono = bw(stock(&np.stock));
-    let ds: Vec<[f32; 3]> = img.chunks(3).step_by(stride(img)).map(|c| densities(c, base, mono)).collect();
-    let levels = [0, 1, 2].map(|c| {
+    // `densities` for every sample. The clamp leaves nothing `log2_normal` answers differently from `log2_fast`.
+    let mut ds = px;
+    for d in ds.iter_mut() {
+        let v = [(d[0] / base[0]).clamp(1e-4, 1.0), (d[1] / base[1]).clamp(1e-4, 1.0), (d[2] / base[2]).clamp(1e-4, 1.0)];
+        *d = [-crate::develop::log2_normal(v[0]) * std::f32::consts::LOG10_2, -crate::develop::log2_normal(v[1]) * std::f32::consts::LOG10_2, -crate::develop::log2_normal(v[2]) * std::f32::consts::LOG10_2];
+        if mono {
+            *d = [(d[0] + d[1] + d[2]) / 3.0; 3];
+        }
+    }
+    let mut levels = [[0f32; 2]; 3];
+    levels.par_iter_mut().enumerate().for_each(|(c, l)| {
         let mut v: Vec<f32> = ds.iter().map(|d| d[c]).collect();
         let lo = percentile(&mut v, 0.001);
         let hi = percentile(&mut v, 0.998);
-        [lo, hi.max(lo + 0.05)]
+        *l = [lo, hi.max(lo + 0.05)];
     });
     (base, levels)
 }
@@ -459,6 +482,7 @@ pub fn grey_fix(greys: &[[f32; 3]], base: [f32; 3], levels: &[[f32; 2]; 3], mono
 }
 
 /// Quadratic toe and shoulder joins: C1-continuous soft clipping of the print curve.
+#[inline(always)]
 fn roll_off(x: f32, toe: f32, shoulder: f32) -> f32 {
     let (a, b) = ((toe / 100.0 * 0.3).max(1e-4), (shoulder / 100.0 * 0.3).max(1e-4));
     if x < -a { 0.0 } else if x < a { (x + a).powi(2) / (4.0 * a) } else if x <= 1.0 - b { x } else if x < 1.0 + b { 1.0 - (1.0 - x + b).powi(2) / (4.0 * b) } else { 1.0 }
@@ -466,6 +490,11 @@ fn roll_off(x: f32, toe: f32, shoulder: f32) -> f32 {
 
 /// Invert a negative scan in place, producing a linear positive for the develop pipeline.
 pub fn convert(img: &mut Rgb32FImage, np: &NegParams) {
+    convert_with(img, np, cfg!(target_arch = "x86_64") && std::is_x86_feature_detected!("avx2"));
+}
+
+/// `convert` with the build for AVX2 (only where the processor has it) or the plain one.
+fn convert_with(img: &mut Rgb32FImage, np: &NegParams, avx2: bool) {
     let st = stock(&np.stock);
     if st.kind == Kind::Slide {
         return;
@@ -492,50 +521,115 @@ pub fn convert(img: &mut Rgb32FImage, np: &NegParams) {
     // A stop is 0.3 density of light: as a share of this frame's density range, per channel.
     let expo = levels.map(|l| np.print_exp * std::f32::consts::LOG10_2 / (l[1] - l[0]).max(0.05));
     let fix = grey_fix(&np.greys, base, &levels, mono);
-    // Per pixel as `densities` and the steps below, a block at a time and one step for all of it, so the logs and
-    // powers run on every SIMD lane. The same arithmetic in the same order: results are bit for bit the same.
-    const B: usize = 64;
     let span = levels.map(|l| l[1] - l[0]);
-    img.par_chunks_mut(B * 3 * 64).for_each(|chunk| {
-        let mut ch = [[0f32; B]; 3];
+    let print = Print { base, levels, span, fix, mono, dens, expo, gamma, bal, sat, curve, toe: np.toe, shoulder: np.shoulder };
+    img.par_chunks_mut(B * 3 * 64).for_each(|chunk| print.part(chunk, avx2));
+}
+
+const B: usize = 64;
+
+/// What `convert` works out before it touches a pixel.
+struct Print {
+    base: [f32; 3],
+    levels: [[f32; 2]; 3],
+    span: [f32; 3],
+    fix: [[f32; 2]; 3],
+    mono: bool,
+    dens: f32,
+    expo: [f32; 3],
+    gamma: f32,
+    bal: [f32; 3],
+    sat: f32,
+    curve: bool,
+    toe: f32,
+    shoulder: f32,
+}
+
+impl Print {
+    fn part(&self, chunk: &mut [f32], avx2: bool) {
+        #[cfg(target_arch = "x86_64")]
+        if avx2 {
+            // SAFETY: `avx2` is only set where the processor has AVX2.
+            return unsafe { self.part_avx2(chunk) };
+        }
+        let _ = avx2;
+        self.part_body(chunk)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    fn part_avx2(&self, chunk: &mut [f32]) {
+        self.part_body(chunk)
+    }
+
+    /// Per pixel as `densities` and the steps after it, a block at a time and one step for all of it, so the
+    /// logs and powers run on every SIMD lane. The same arithmetic in the same order as one pixel at a time:
+    /// results are bit for bit the same. Every loop runs over the whole block (what is past the end of a short
+    /// one is worked out from leftovers and not stored), so each is one plain loop of a fixed length.
+    #[inline(always)]
+    fn part_body(&self, chunk: &mut [f32]) {
+        let (base, levels, span, fix) = (self.base, self.levels, self.span, self.fix);
+        let (dens, expo, gamma, bal, sat) = (self.dens, self.expo, self.gamma, self.bal, self.sat);
+        // Leftover lanes start as an ordinary value, so they never send a whole block down the slow path.
+        let mut ch = [[0.5f32; B]; 3];
         for block in chunk.chunks_mut(B * 3) {
-            let n = block.len() / 3;
-            for (k, px) in crate::develop::px3(block).iter().enumerate() {
-                for c in 0..3 {
-                    // Density: -log10 of the share of the base's light; the clamp keeps it a normal number.
-                    ch[c][k] = (px[c] / base[c]).clamp(1e-4, 1.0);
+            let px = crate::develop::px3(block);
+            if let Some(px) = px.first_chunk::<B>() {
+                for k in 0..B {
+                    (ch[0][k], ch[1][k], ch[2][k]) = (px[k][0], px[k][1], px[k][2]);
+                }
+            } else {
+                for (k, px) in px.iter().enumerate() {
+                    (ch[0][k], ch[1][k], ch[2][k]) = (px[0], px[1], px[2]);
                 }
             }
             for c in 0..3 {
-                ch[c][..n].iter_mut().for_each(|v| *v = -crate::develop::log2_normal(*v) * std::f32::consts::LOG10_2);
+                for k in 0..B {
+                    // Density: -log10 of the share of the base's light; the clamp keeps it a normal number.
+                    let v = (ch[c][k] / base[c]).clamp(1e-4, 1.0);
+                    ch[c][k] = -crate::develop::log2_normal(v) * std::f32::consts::LOG10_2;
+                }
             }
-            if mono {
-                for k in 0..n {
+            if self.mono {
+                for k in 0..B {
                     let d = (ch[0][k] + ch[1][k] + ch[2][k]) / 3.0;
                     (ch[0][k], ch[1][k], ch[2][k]) = (d, d, d);
                 }
             }
             for c in 0..3 {
-                ch[c][..n].iter_mut().for_each(|v| {
-                    let nv = (*v - levels[c][0]) / span[c] * fix[c][0] + fix[c][1];
-                    *v = (0.5 + (nv - 0.5 - dens - expo[c]) * gamma) + bal[c];
-                });
-            }
-            for k in 0..n {
-                let m = (ch[0][k] + ch[1][k] + ch[2][k]) / 3.0;
-                for c in ch.iter_mut() {
-                    c[k] = m + (c[k] - m) * sat;
+                for k in 0..B {
+                    let nv = (ch[c][k] - levels[c][0]) / span[c] * fix[c][0] + fix[c][1];
+                    ch[c][k] = (0.5 + (nv - 0.5 - dens - expo[c]) * gamma) + bal[c];
                 }
             }
-            for c in ch.iter_mut() {
-                c[..n].iter_mut().for_each(|v| *v = if curve { roll_off(*v, np.toe, np.shoulder) } else { v.clamp(0.0, 1.0) });
-                crate::develop::fpow_slice(&mut c[..n], 2.2);
+            for k in 0..B {
+                let m = (ch[0][k] + ch[1][k] + ch[2][k]) / 3.0;
+                (ch[0][k], ch[1][k], ch[2][k]) = (m + (ch[0][k] - m) * sat, m + (ch[1][k] - m) * sat, m + (ch[2][k] - m) * sat);
             }
-            for (k, px) in crate::develop::px3_mut(block).iter_mut().enumerate() {
-                *px = [ch[0][k], ch[1][k], ch[2][k]];
+            for c in ch.iter_mut() {
+                if self.curve {
+                    for k in 0..B {
+                        c[k] = roll_off(c[k], self.toe, self.shoulder);
+                    }
+                } else {
+                    for k in 0..B {
+                        c[k] = c[k].clamp(0.0, 1.0);
+                    }
+                }
+                crate::develop::fpow_lanes(c, 2.2);
+            }
+            let px = crate::develop::px3_mut(block);
+            if let Some(px) = px.first_chunk_mut::<B>() {
+                for k in 0..B {
+                    px[k] = [ch[0][k], ch[1][k], ch[2][k]];
+                }
+            } else {
+                for (k, px) in px.iter_mut().enumerate() {
+                    *px = [ch[0][k], ch[1][k], ch[2][k]];
+                }
             }
         }
-    });
+    }
 }
 
 #[cfg(test)]
@@ -762,5 +856,252 @@ mod custom_tests {
         assert_eq!(applied.base, Some([0.7, 0.4, 0.2]));
         std::fs::write(&f, "not json").unwrap();
         assert!(CustomStock::from_file(&f).is_err());
+    }
+}
+
+/// The conversion in its two builds against the code it replaced: every bit of every pixel.
+#[cfg(test)]
+mod same_as_before {
+    use super::*;
+
+    /// `auto_base` and `analyse` as they were when each went over the picture on its own.
+    fn auto_base_plain(img: &Rgb32FImage) -> [f32; 3] {
+        [0, 1, 2].map(|c| {
+            let mut v: Vec<f32> = img.chunks(3).step_by(stride(img)).map(|p| p[c]).collect();
+            percentile(&mut v, 0.998).max(1e-4)
+        })
+    }
+
+    fn analyse_plain(img: &Rgb32FImage, np: &NegParams) -> ([f32; 3], [[f32; 2]; 3]) {
+        let base = np.base.unwrap_or_else(|| auto_base_plain(img));
+        let mono = bw(stock(&np.stock));
+        let ds: Vec<[f32; 3]> = img.chunks(3).step_by(stride(img)).map(|c| densities(c, base, mono)).collect();
+        let levels = [0, 1, 2].map(|c| {
+            let mut v: Vec<f32> = ds.iter().map(|d| d[c]).collect();
+            let lo = percentile(&mut v, 0.001);
+            let hi = percentile(&mut v, 0.998);
+            [lo, hi.max(lo + 0.05)]
+        });
+        (base, levels)
+    }
+
+    /// `convert` as it was before it had a build for AVX2, word for word (but for the name of the analysis).
+    fn convert_plain(img: &mut Rgb32FImage, np: &NegParams) {
+        let st = stock(&np.stock);
+        if st.kind == Kind::Slide {
+            return;
+        }
+        let (base, levels) = match (np.base, np.levels) {
+            (Some(b), Some(l)) => (b, l), // roll lock: nothing to measure
+            _ => {
+                let (b, l) = analyse_plain(img, np);
+                (b, np.levels.unwrap_or(l))
+            }
+        };
+        let mono = bw(st);
+        let (look_sat, look_warm, look_con, curve) = match np.look {
+            Look::Neutral => (1.0, 0.0, 1.0, true),
+            Look::Frontier => (1.08, 0.01, 1.04, true), // Fuji Frontier: a touch warmer, punchy greens
+            Look::Noritsu => (0.96, 0.0, 1.02, true),   // Noritsu: neutral, softer colour
+            Look::Linear => (0.9, 0.0, 0.85, false),    // flat, for heavy grading later
+        };
+        let gamma = st.contrast * look_con * (1.0 + np.contrast / 100.0 * 0.5) * grade_factor(np.grade);
+        let sat = if mono { 0.0 } else { st.sat * look_sat };
+        let warm = st.warm + look_warm;
+        let bal = [np.cy / 100.0 * 0.1 + warm, np.mg / 100.0 * 0.1 + st.green, np.yb / 100.0 * 0.1 - warm];
+        let dens = np.density / 100.0 * 0.3;
+        // A stop is 0.3 density of light: as a share of this frame's density range, per channel.
+        let expo = levels.map(|l| np.print_exp * std::f32::consts::LOG10_2 / (l[1] - l[0]).max(0.05));
+        let fix = grey_fix(&np.greys, base, &levels, mono);
+        // Per pixel as `densities` and the steps below, a block at a time and one step for all of it, so the logs and
+        // powers run on every SIMD lane. The same arithmetic in the same order: results are bit for bit the same.
+        const B: usize = 64;
+        let span = levels.map(|l| l[1] - l[0]);
+        img.par_chunks_mut(B * 3 * 64).for_each(|chunk| {
+            let mut ch = [[0f32; B]; 3];
+            for block in chunk.chunks_mut(B * 3) {
+                let n = block.len() / 3;
+                for (k, px) in crate::develop::px3(block).iter().enumerate() {
+                    for c in 0..3 {
+                        // Density: -log10 of the share of the base's light; the clamp keeps it a normal number.
+                        ch[c][k] = (px[c] / base[c]).clamp(1e-4, 1.0);
+                    }
+                }
+                for c in 0..3 {
+                    ch[c][..n].iter_mut().for_each(|v| *v = -crate::develop::log2_normal(*v) * std::f32::consts::LOG10_2);
+                }
+                if mono {
+                    for k in 0..n {
+                        let d = (ch[0][k] + ch[1][k] + ch[2][k]) / 3.0;
+                        (ch[0][k], ch[1][k], ch[2][k]) = (d, d, d);
+                    }
+                }
+                for c in 0..3 {
+                    ch[c][..n].iter_mut().for_each(|v| {
+                        let nv = (*v - levels[c][0]) / span[c] * fix[c][0] + fix[c][1];
+                        *v = (0.5 + (nv - 0.5 - dens - expo[c]) * gamma) + bal[c];
+                    });
+                }
+                for k in 0..n {
+                    let m = (ch[0][k] + ch[1][k] + ch[2][k]) / 3.0;
+                    for c in ch.iter_mut() {
+                        c[k] = m + (c[k] - m) * sat;
+                    }
+                }
+                for c in ch.iter_mut() {
+                    c[..n].iter_mut().for_each(|v| *v = if curve { roll_off(*v, np.toe, np.shoulder) } else { v.clamp(0.0, 1.0) });
+                    crate::develop::fpow_slice(&mut c[..n], 2.2);
+                }
+                for (k, px) in crate::develop::px3_mut(block).iter_mut().enumerate() {
+                    *px = [ch[0][k], ch[1][k], ch[2][k]];
+                }
+            }
+        });
+    }
+
+    /// A scan with every kind of value in it: ordinary ones, and here and there the awkward ones.
+    fn scan(w: u32, h: u32, seed: u32, awkward: bool) -> Rgb32FImage {
+        let mut s = seed.wrapping_mul(2_654_435_761).wrapping_add(12_345);
+        let mut next = move || {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            s
+        };
+        let odd = [0.0, -0.0, -0.3, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e-40, 1e-30, 1e30, 1.0, 0.5, f32::MIN_POSITIVE, 3.0e-5, 0.999_999];
+        let mut img = Rgb32FImage::new(w, h);
+        for v in img.iter_mut() {
+            let r = next();
+            *v = if awkward && r % 23 == 0 { odd[(r / 23) as usize % odd.len()] } else { 0.01 + (r >> 8) as f32 / (1u32 << 24) as f32 * 0.9 };
+        }
+        img
+    }
+
+    fn settings() -> Vec<NegParams> {
+        let d = NegParams::default;
+        let locked = || NegParams { base: Some([0.82, 0.55, 0.36]), levels: Some([[0.08, 1.4], [0.1, 1.6], [0.12, 1.9]]), ..d() };
+        let mut all = vec![
+            d(),
+            locked(),
+            NegParams { base: Some([0.7, 0.5, 0.3]), ..d() },
+            NegParams { levels: Some([[0.05, 1.2]; 3]), ..d() },
+            NegParams { look: Look::Frontier, density: 35.0, contrast: -40.0, ..locked() },
+            NegParams { look: Look::Noritsu, cy: 22.0, mg: -31.0, yb: 47.0, ..locked() },
+            NegParams { look: Look::Linear, print_exp: 0.7, grade: 4.5, ..locked() },
+            NegParams { toe: 0.0, shoulder: 0.0, ..locked() },
+            NegParams { toe: 100.0, shoulder: 100.0, print_exp: -1.5, grade: 0.0, ..locked() },
+            NegParams { greys: vec![[0.3, 0.2, 0.12]], ..locked() },
+            NegParams { greys: vec![[0.3, 0.2, 0.12], [0.6, 0.36, 0.2]], ..d() },
+            NegParams { density: -80.0, contrast: 90.0, ..locked() },
+            // Density and print exposure together: each is taken off on its own, one after the other.
+            NegParams { look: Look::Frontier, density: 25.0, print_exp: 0.6, ..locked() },
+            NegParams { density: -45.0, print_exp: -1.1, cy: 10.0, ..d() },
+        ];
+        // One of every kind of film, and each of them with its levels locked and found.
+        for kind in [Kind::Color, Kind::Bw, Kind::Slide] {
+            if let Some(st) = STOCKS.iter().find(|s| s.kind == kind) {
+                all.push(NegParams { stock: st.id.to_string(), ..d() });
+                all.push(NegParams { stock: st.id.to_string(), greys: vec![[0.4, 0.3, 0.2]], ..locked() });
+            }
+        }
+        all
+    }
+
+    fn same(got: &Rgb32FImage, want: &Rgb32FImage) -> Option<usize> {
+        got.as_raw().iter().zip(want.as_raw()).position(|(a, b)| a.to_bits() != b.to_bits() && !(a.is_nan() && b.is_nan()))
+    }
+
+    #[test]
+    fn both_builds_have_the_same_bits_as_the_old_code() {
+        let builds: &[bool] = if cfg!(target_arch = "x86_64") && std::is_x86_feature_detected!("avx2") { &[false, true] } else { &[false] };
+        let (mut pixels, mut kinds) = (0usize, std::collections::BTreeSet::new());
+        for (n, np) in settings().iter().enumerate() {
+            kinds.insert(format!("{:?}", stock(&np.stock).kind));
+            for (w, h) in [(1, 1), (5, 3), (63, 1), (64, 2), (65, 3), (129, 5), (200, 37), (4096, 1), (4097, 3)] {
+                for awkward in [false, true] {
+                    let src = scan(w, h, (n as u32) << 8 | w, awkward);
+                    let mut want = src.clone();
+                    convert_plain(&mut want, np);
+                    for &avx2 in builds {
+                        let mut got = src.clone();
+                        convert_with(&mut got, np, avx2);
+                        if let Some(i) = same(&got, &want) {
+                            panic!("settings {n}, {w}x{h}, awkward {awkward}, avx2 {avx2}: value {i} is {:?}, was {:?} (from {:?})", got.as_raw()[i], want.as_raw()[i], src.as_raw()[i]);
+                        }
+                    }
+                    pixels += (w * h) as usize;
+                }
+            }
+        }
+        assert_eq!(kinds.len(), 3, "a colour negative, a black and white one and a slide film: {kinds:?}");
+        assert!(pixels > 100_000);
+    }
+
+    #[test]
+    fn the_analysis_from_one_copy_of_the_samples_is_the_same() {
+        let bits = |(b, l): ([f32; 3], [[f32; 2]; 3])| (b.map(f32::to_bits), l.map(|c| c.map(f32::to_bits)));
+        let mut frames = 0;
+        for (n, np) in settings().iter().enumerate() {
+            // Strides of 1 (small pictures), 2 and 7, with and without a last pixel that falls on the stride.
+            for (w, h) in [(1, 1), (7, 5), (300, 41), (500, 400), (500, 401), (1000, 700), (999, 701)] {
+                for awkward in [false, true] {
+                    let img = scan(w, h, (n as u32) << 8 | w, awkward);
+                    assert_eq!(bits(analyse(&img, np)), bits(analyse_plain(&img, np)), "settings {n}, {w}x{h}, awkward {awkward}");
+                    assert_eq!(auto_base(&img).map(f32::to_bits), auto_base_plain(&img).map(f32::to_bits), "{w}x{h}");
+                    // The samples themselves: every one the old code read, the last one too, in its order.
+                    let want: Vec<[u32; 3]> = img.chunks(3).step_by(stride(&img)).map(|p| [p[0].to_bits(), p[1].to_bits(), p[2].to_bits()]).collect();
+                    let got: Vec<[u32; 3]> = samples(&img).iter().map(|p| p.map(f32::to_bits)).collect();
+                    assert_eq!(got, want, "samples of {w}x{h}");
+                    frames += 1;
+                }
+            }
+        }
+        assert!(frames > 100);
+        assert_eq!(stride(&scan(1000, 700, 1, false)), 7);
+    }
+
+    /// `convert` is the build this processor allows, and it changes a negative (so the test above compares something).
+    #[test]
+    fn the_public_function_is_one_of_the_two() {
+        let np = NegParams::default();
+        let src = scan(300, 41, 9, false);
+        let (mut a, mut b, mut c) = (src.clone(), src.clone(), src.clone());
+        convert(&mut a, &np);
+        convert_with(&mut b, &np, false);
+        convert_plain(&mut c, &np);
+        assert!(same(&a, &b).is_none() && same(&a, &c).is_none());
+        assert!(same(&a, &src).is_some());
+    }
+
+    /// `cargo test --release time_convert -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn time_convert() {
+        let src = scan(4256, 2832, 3, false);
+        let avx2 = cfg!(target_arch = "x86_64") && std::is_x86_feature_detected!("avx2");
+        let best = |f: &dyn Fn()| (0..9).map(|_| { let t = std::time::Instant::now(); f(); t.elapsed().as_secs_f64() * 1e3 }).fold(f64::MAX, f64::min);
+        let np = NegParams::default();
+        println!("analysis: old {:.2} ms, new {:.2} ms (samples {:.2} ms)", best(&|| { analyse_plain(&src, &np); }), best(&|| { analyse(&src, &np); }), best(&|| { samples(&src); }));
+        let locked = NegParams { base: Some([0.82, 0.55, 0.36]), levels: Some([[0.08, 1.4], [0.1, 1.6], [0.12, 1.9]]), ..NegParams::default() };
+        let dark = NegParams { print_exp: 1.5, ..locked.clone() };
+        for (name, np) in [("levels found for the frame", NegParams::default()), ("levels locked", locked), ("locked, printed dark", dark)] {
+            let time = |f: &dyn Fn(&mut Rgb32FImage)| {
+                let mut best = f64::MAX;
+                for _ in 0..7 {
+                    let mut img = src.clone();
+                    let t = std::time::Instant::now();
+                    f(&mut img);
+                    best = best.min(t.elapsed().as_secs_f64() * 1e3);
+                }
+                best
+            };
+            let old = time(&|img| convert_plain(img, &np));
+            let plain = time(&|img| convert_with(img, &np, false));
+            let fast = time(&|img| convert_with(img, &np, avx2));
+            let mut img = src.clone();
+            convert(&mut img, &np);
+            let black = img.iter().filter(|v| **v == 0.0).count() as f64 / img.len() as f64;
+            println!("{name:28} old {old:6.1} ms   plain {plain:6.1} ms   avx2 {fast:6.1} ms   ({:.0}% of values black)", black * 100.0);
+        }
     }
 }

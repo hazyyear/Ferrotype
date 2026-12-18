@@ -35,10 +35,11 @@ mod dcp;
 mod import;
 mod presets;
 mod film;
+mod jpeg;
 mod bench;
 
 use develop::Params;
-use image::{Rgb32FImage, codecs::jpeg::JpegEncoder};
+use image::Rgb32FImage;
 use std::path::{Path, PathBuf};
 
 /// Edits live next to the photo: `IMG_0001.NEF.ferrotype.json`.
@@ -512,12 +513,7 @@ pub fn save_output_with(img: Rgb32FImage, out: &Path, quality: u8, e: &output::E
 
 /// A JPEG of `rgb` at `quality`, with what `e` holds.
 fn encode_jpeg(rgb: &image::RgbImage, quality: u8, e: &output::Embed) -> Result<Vec<u8>, String> {
-    let mut bytes = vec![];
-    let mut enc = JpegEncoder::new_with_quality(&mut bytes, quality.clamp(1, 100));
-    if let Some(d) = e.dpi {
-        enc.set_pixel_density(image::codecs::jpeg::PixelDensity::dpi(d));
-    }
-    rgb.write_with_encoder(enc).map_err(|e| e.to_string())?;
+    let mut bytes = jpeg::encode(rgb.as_raw(), rgb.width(), rgb.height(), 3, quality.clamp(1, 100), e.dpi)?;
     let segs = output::jpeg_segments(e);
     if !segs.is_empty() {
         bytes = output::insert_segment(&bytes, &segs);
@@ -584,6 +580,35 @@ pub fn export_stem(path: &Path) -> String {
 /// Render one file with its sidecar edits. `n` is its number in the batch (for `{n}` in the name pattern).
 pub fn export_file(path: &Path, out_dir: &Path, o: &ExportOpts, n: usize, overrides: impl Fn(&mut Params)) -> Result<PathBuf, String> {
     export_prepared(path, &export_source(path, overrides)?, out_dir, o, n)
+}
+
+/// Largest decoded photo (bytes) beside which the next one is read while it is exported. Above this, one photo
+/// at a time as before: full-size renders of big files take several GB each.
+const AHEAD_BYTES: usize = 400 << 20;
+
+/// The export sources of `files`, in order, each handed to `each` (with its place and file). While `each`
+/// renders and encodes one photo, the next is already being read: encoding a JPEG keeps one core busy and
+/// leaves the rest idle, and so does part of reading a RAW, so the two overlap. `overrides` is given the
+/// photo's place in `files`. The files written are the same.
+pub fn export_sources<T>(files: &[PathBuf], overrides: impl Fn(usize, &mut Params) + Sync, mut each: impl FnMut(usize, &Path, Result<(Params, Rgb32FImage), String>) -> T) -> Vec<T> {
+    let overrides = &overrides;
+    std::thread::scope(|s| {
+        let mut ahead: Option<std::thread::ScopedJoinHandle<Result<(Params, Rgb32FImage), String>>> = None;
+        let mut out = Vec::with_capacity(files.len());
+        for (i, f) in files.iter().enumerate() {
+            let src = match ahead.take() {
+                Some(h) => h.join().unwrap_or_else(|_| Err("could not be read".into())),
+                None => export_source(f, |p| overrides(i, p)),
+            };
+            if let (Ok((_, img)), Some(next)) = (&src, files.get(i + 1))
+                && img.as_raw().len() * 4 <= AHEAD_BYTES
+            {
+                ahead = Some(s.spawn(move || export_source(next, |p| overrides(i + 1, p))));
+            }
+            out.push(each(i, f, src));
+        }
+        out
+    })
 }
 
 /// A photo ready to export: its edits, and its picture after infrared clean and AI denoise. Several exports of one
@@ -844,27 +869,43 @@ fn cli_export(args: &[String]) -> Result<(), String> {
         return Err(format!("unknown film stock '{s}' (run `ferrotype stocks` for the list)"));
     }
     let mut failed = 0;
-    for (n, (out, f)) in jobs.iter().enumerate() {
-        std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
-        let found = if lens_auto { lens::detect(f) } else { None };
-        if lens_auto && found.is_none() {
+    // A folder that can't be made stops the export there, as it always did.
+    let mut stopped: Option<String> = None;
+    let files: Vec<PathBuf> = jobs.iter().map(|j| j.1.clone()).collect();
+    // The lens of each photo, looked up when its turn comes (the next photo is read while this one is exported).
+    let lens_of = |n: usize| if lens_auto { lens::detect(&files[n]) } else { None };
+    export_sources(&files, |n, p| {
+        if let Some(s) = &neg {
+            p.neg.enabled = true;
+            p.neg.stock = s.clone();
+        }
+        if p.lens.is_empty()
+            && let Some((l, focal, fnum, crop)) = lens_of(n)
+        {
+            (p.lens, p.lens_focal, p.lens_f, p.lens_crop) = (l, focal, fnum, crop);
+        }
+    }, |n, f, src| {
+        if stopped.is_some() {
+            return;
+        }
+        let out = &jobs[n].0;
+        if let Err(e) = std::fs::create_dir_all(out) {
+            stopped = Some(e.to_string());
+            return;
+        }
+        if lens_auto && lens_of(n).is_none() {
             eprintln!("{}: no lens profile found", f.display());
         }
-        match export_file(f, out, &o, n + 1, |p| {
-            if let Some(s) = &neg {
-                p.neg.enabled = true;
-                p.neg.stock = s.clone();
-            }
-            if let Some((l, focal, fnum, crop)) = found.clone().filter(|_| p.lens.is_empty()) {
-                (p.lens, p.lens_focal, p.lens_f, p.lens_crop) = (l, focal, fnum, crop);
-            }
-        }) {
+        match src.and_then(|src| export_prepared(f, &src, out, &o, n + 1)) {
             Ok(o) => println!("{} -> {}", f.display(), o.display()),
             Err(e) => {
                 failed += 1;
                 eprintln!("{}: {e}", f.display());
             }
         }
+    });
+    if let Some(e) = stopped {
+        return Err(e);
     }
     if failed > 0 { Err(format!("{failed} file(s) failed")) } else { Ok(()) }
 }

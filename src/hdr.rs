@@ -74,6 +74,12 @@ fn mpf(primary_len: u32, map_len: u32, map_offset: u32) -> Vec<u8> {
 }
 
 fn encode(img: image::DynamicImage, quality: u8, dpi: Option<u16>) -> Result<Vec<u8>, String> {
+    // The two kinds made here go through our own encoder (the same bytes, on every core).
+    match &img {
+        image::DynamicImage::ImageLuma8(g) => return crate::jpeg::encode(g.as_raw(), g.width(), g.height(), 1, quality, dpi),
+        image::DynamicImage::ImageRgb8(c) => return crate::jpeg::encode(c.as_raw(), c.width(), c.height(), 3, quality, dpi),
+        _ => {}
+    }
     let mut v = vec![];
     let mut enc = JpegEncoder::new_with_quality(&mut v, quality);
     if let Some(d) = dpi {

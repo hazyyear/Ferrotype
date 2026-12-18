@@ -1,0 +1,425 @@
+//! The geometry resample (crop, straighten, perspective, scale, flip, lens distortion) 64 pixels at a time.
+//!
+//! `resample_plain` works out one pixel after the other: where it comes from in the source (`Mapper::map`),
+//! then the four source pixels around that place, blended (`bilinear`). Here the same arithmetic runs for a
+//! block of pixels step by step, each step a plain loop over the block that the compiler turns into SIMD:
+//! where the pixels come from, which source pixels and weights that means, the source pixels fetched (four
+//! values at a time, the fourth one unused), and the blend. Each value is worked out by the same operations in
+//! the same order, so the picture is the same bit for bit (the tests compare the two).
+
+use super::{LensMap, Mapper};
+use super::tone_block::Build;
+use image::Rgb32FImage;
+use rayon::prelude::*;
+
+const B: usize = 64;
+type Lanes = [f32; B];
+/// One value for each channel of each pixel of a block, with a fourth that is never used: four values are
+/// fetched and blended at once.
+type Quads = [[f32; 4]; B];
+
+/// Where the output sits in the frame: output pixel (x, y) is frame position (`x + x0` + `dx`, `y + y0` + `dy`).
+pub(super) struct Place {
+    pub x0: u32,
+    pub y0: u32,
+    pub dx: f32,
+    pub dy: f32,
+}
+
+/// Fills `out`. False, with nothing done, for a picture too large for the 32-bit positions used here.
+pub(super) fn run(src: &Rgb32FImage, m: &Mapper, at: &Place, out: &mut Rgb32FImage) -> bool {
+    run_with(src, m, at, out, Build::best())
+}
+
+pub(super) fn run_with(src: &Rgb32FImage, m: &Mapper, at: &Place, out: &mut Rgb32FImage, build: Build) -> bool {
+    let (w, h) = (src.width() as usize, src.height() as usize);
+    let (ow, oh) = (out.width() as usize, out.height() as usize);
+    let fits = |v: u64| v <= i32::MAX as u64 - B as u64;
+    if w == 0 || h == 0 || ow == 0 || !fits(w as u64 * h as u64 * 3 + 4) || !fits(at.x0 as u64 + ow as u64) || !fits(at.y0 as u64 + oh as u64) {
+        return false;
+    }
+    let raw: &[f32] = src.as_raw();
+    out.par_chunks_mut(ow * 3).enumerate().for_each(|(oy, row)| match build {
+        Build::Plain => row_plain(raw, (w, h), m, at, oy, row),
+        // SAFETY: `Build::Avx2` is only made where the processor has AVX2.
+        #[cfg(target_arch = "x86_64")]
+        Build::Avx2 => unsafe { row_avx2(raw, (w, h), m, at, oy, row) },
+    });
+    true
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn row_avx2(raw: &[f32], size: (usize, usize), m: &Mapper, at: &Place, oy: usize, row: &mut [f32]) {
+    row_body(raw, size, m, at, oy, row)
+}
+
+fn row_plain(raw: &[f32], size: (usize, usize), m: &Mapper, at: &Place, oy: usize, row: &mut [f32]) {
+    row_body(raw, size, m, at, oy, row)
+}
+
+/// Where a block of pixels comes from, worked out before the pixels are fetched: the source positions, and
+/// for each the four source pixels around it and their weights.
+struct Block {
+    x: Lanes,
+    y: Lanes,
+    sr: Lanes,
+    sb: Lanes,
+    gain: Lanes,
+    places: Places,
+}
+
+/// For a block of source positions: where the four pixels around each start in the source, the weights (each
+/// four times over, one for each value of a pixel), and whether the position is in the picture at all (all bits
+/// set) or comes out black (none).
+struct Places {
+    at: [[u32; B]; 4],
+    ux: Quads,
+    wx: Quads,
+    uy: Quads,
+    wy: Quads,
+    keep: [[u32; 4]; B],
+}
+
+impl Places {
+    fn new() -> Places {
+        Places { at: [[0; B]; 4], ux: [[0.0; 4]; B], wx: [[0.0; 4]; B], uy: [[0.0; 4]; B], wy: [[0.0; 4]; B], keep: [[0; 4]; B] }
+    }
+}
+
+impl Block {
+    fn new() -> Block {
+        Block { x: [0.0; B], y: [0.0; B], sr: [1.0; B], sb: [1.0; B], gain: [1.0; B], places: Places::new() }
+    }
+}
+
+#[inline(always)]
+fn row_body(raw: &[f32], (w, h): (usize, usize), m: &Mapper, at: &Place, oy: usize, row: &mut [f32]) {
+    let fy = (oy as u32 + at.y0) as f32 + at.dy;
+    let (hw, hh) = (w as f32 / 2.0, h as f32 / 2.0);
+    let tca = m.lens.as_ref().is_some_and(|l| l.tca.is_some());
+    let ow = row.len() / 3;
+    let (mut now, mut next) = (Block::new(), Block::new());
+    let (mut v, mut t, mut other) = ([[0f32; 4]; B], [[0f32; 4]; B], Places::new());
+    prepare(m, (w, h), at, fy, &mut now, 0);
+    for (b, out) in row.chunks_mut(B * 3).enumerate() {
+        let n = out.len() / 3;
+        // The next block's places are worked out before this block's pixels are fetched, and its source pixels
+        // asked for: a turned picture is read along slanted lines, which the processor doesn't see coming.
+        if (b + 1) * B < ow {
+            prepare(m, (w, h), at, fy, &mut next, b + 1);
+            ask_for(raw, &next.places);
+        }
+        blend(raw, &now.places, &mut v);
+        // Lateral chromatic aberration: red and blue are sampled a little further in or out.
+        if tca && (0..n).any(|l| now.sr[l] != 1.0 || now.sb[l] != 1.0) {
+            for (red, channel) in [(true, 0), (false, 2)] {
+                let scale = if red { &now.sr } else { &now.sb };
+                let (mut cx, mut cy) = ([0f32; B], [0f32; B]);
+                for l in 0..B {
+                    cx[l] = hw + (now.x[l] - hw) * scale[l];
+                    cy[l] = hh + (now.y[l] - hh) * scale[l];
+                }
+                place(w, h, &cx, &cy, &mut other);
+                blend(raw, &other, &mut t);
+                for l in 0..B {
+                    if now.sr[l] != 1.0 || now.sb[l] != 1.0 {
+                        v[l][channel] = t[l][channel];
+                    }
+                }
+            }
+        }
+        for (l, px) in out.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            *px = [v[l][0] * now.gain[l], v[l][1] * now.gain[l], v[l][2] * now.gain[l]];
+        }
+        std::mem::swap(&mut now, &mut next);
+    }
+}
+
+/// Where block `b` of a row (at frame height `fy`) comes from.
+#[inline(always)]
+fn prepare(m: &Mapper, (w, h): (usize, usize), at: &Place, fy: f32, blk: &mut Block, b: usize) {
+    let ox = b * B;
+    // Positions below 2^31 (checked in `run_with`), so the signed conversion gives what the unsigned one does.
+    let mut fx = [0f32; B];
+    for l in 0..B {
+        fx[l] = ((ox + l) as i32).wrapping_add(at.x0 as i32) as f32 + at.dx;
+    }
+    match &m.lens {
+        None => map_lanes(m, &fx, fy, &mut blk.x, &mut blk.y),
+        Some(lens) => map_lanes_lens(m, lens, &fx, fy, blk),
+    }
+    place(w, h, &blk.x, &blk.y, &mut blk.places);
+}
+
+/// `Mapper::map` without a lens profile, for a block of places along a row.
+#[inline(always)]
+fn map_lanes(m: &Mapper, fx: &Lanes, fy: f32, ox: &mut Lanes, oy: &mut Lanes) {
+    for l in 0..B {
+        let (mut x, mut y) = ((fx[l] - m.hw) * m.scale, (fy - m.hh) * m.scale);
+        (x, y) = (x * m.cos - y * m.sin, x * m.sin + y * m.cos);
+        x *= 1.0 + m.kv * y / m.hh;
+        y *= 1.0 + m.kh * x / m.hw;
+        if m.flip {
+            x = -x;
+        }
+        let f = 1.0 + m.k * (x * x + y * y) / m.diag2;
+        (x, y) = (x * f, y * f);
+        ox[l] = x + m.hw;
+        oy[l] = y + m.hh;
+    }
+}
+
+/// `Mapper::map` with a lens profile, for a block of places along a row: also how much further in or out red
+/// and blue are sampled, and the vignetting gain.
+#[inline(always)]
+fn map_lanes_lens(m: &Mapper, lens: &LensMap, fx: &Lanes, fy: f32, blk: &mut Block) {
+    for l in 0..B {
+        let (mut x, mut y) = ((fx[l] - m.hw) * m.scale, (fy - m.hh) * m.scale);
+        (x, y) = (x * m.cos - y * m.sin, x * m.sin + y * m.cos);
+        x *= 1.0 + m.kv * y / m.hh;
+        y *= 1.0 + m.kh * x / m.hw;
+        if m.flip {
+            x = -x;
+        }
+        let f = 1.0 + m.k * (x * x + y * y) / m.diag2;
+        (x, y) = (x * f, y * f);
+        (x, y) = (x * lens.auto, y * lens.auto);
+        // `LensMap::dist_factor`, worked out for every place and kept where the radius is above zero.
+        let r = (x * x + y * y).sqrt();
+        let factor = match lens.dist {
+            Some(d) => {
+                let ru = r * lens.hugin;
+                let f = 1.0 + lens.da * (d.apply(ru) / ru - 1.0);
+                if r > 0.0 { f } else { 1.0 }
+            }
+            None => 1.0,
+        };
+        (x, y) = (x * factor, y * factor);
+        let r = (x * x + y * y).sqrt();
+        let (mut sr, mut sb, mut gain) = (1.0, 1.0, 1.0);
+        if let Some(t) = lens.tca {
+            let rh = r * lens.hugin;
+            (sr, sb) = ((t[2] * rh + t[1]) * rh + t[0], (t[5] * rh + t[4]) * rh + t[3]);
+        }
+        if let Some(k) = lens.vig {
+            let r2 = (r * lens.vscale).powi(2);
+            let c = 1.0 + r2 * (k[0] + r2 * (k[1] + r2 * k[2]));
+            gain = 1.0 / (1.0 + lens.va * (c - 1.0)).max(0.05);
+        }
+        (blk.x[l], blk.y[l], blk.sr[l], blk.sb[l], blk.gain[l]) = (x + m.hw, y + m.hh, sr, sb, gain);
+    }
+}
+
+/// The first half of `bilinear` for a block of positions: which pixels, and their weights.
+#[inline(always)]
+fn place(w: usize, h: usize, x: &Lanes, y: &Lanes, p: &mut Places) {
+    let (wmax, hmax) = ((w - 1) as f32, (h - 1) as f32);
+    let (wi, hi) = (w as i32, h as i32);
+    let (mut fx, mut fy, mut keep) = ([0f32; B], [0f32; B], [0u32; B]);
+    for l in 0..B {
+        let (px, py) = (x[l], y[l]);
+        let inside = !(px < 0.0 || py < 0.0 || px > wmax || py > hmax);
+        // NaN gets past that test, as it does in `bilinear`, where `as u32` then makes 0 of it.
+        let tx = if inside && px == px { px } else { 0.0 };
+        let ty = if inside && py == py { py } else { 0.0 };
+        // SAFETY: both are between 0 and the picture's size less one, which fits (checked in `run_with`).
+        let (x0, y0) = unsafe { (tx.to_int_unchecked::<i32>(), ty.to_int_unchecked::<i32>()) };
+        let (x1, y1) = ((x0 + 1).min(wi - 1), (y0 + 1).min(hi - 1));
+        fx[l] = px - x0 as f32;
+        fy[l] = py - y0 as f32;
+        p.at[0][l] = ((y0 * wi + x0) * 3) as u32;
+        p.at[1][l] = ((y0 * wi + x1) * 3) as u32;
+        p.at[2][l] = ((y1 * wi + x0) * 3) as u32;
+        p.at[3][l] = ((y1 * wi + x1) * 3) as u32;
+        keep[l] = if inside { u32::MAX } else { 0 };
+    }
+    for l in 0..B {
+        p.ux[l] = [1.0 - fx[l]; 4];
+        p.wx[l] = [fx[l]; 4];
+        p.uy[l] = [1.0 - fy[l]; 4];
+        p.wy[l] = [fy[l]; 4];
+        p.keep[l] = [keep[l]; 4];
+    }
+}
+
+/// Asks the processor to start reading the source pixels of a block: a hint, which changes no value.
+#[inline(always)]
+fn ask_for(raw: &[f32], p: &Places) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        // The upper and the lower row of pixels, one request for every few pixels (a cache line holds five).
+        for row in [&p.at[0], &p.at[2]] {
+            for l in (0..B).step_by(4) {
+                // SAFETY: a prefetch reads nothing and cannot fault; the address is inside `raw` anyway.
+                unsafe { _mm_prefetch::<_MM_HINT_T0>(raw.as_ptr().wrapping_add(row[l] as usize) as *const i8) };
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (raw, p);
+}
+
+/// The second half of `bilinear`: the pixels fetched and blended. Red, green and blue are the first three
+/// values of each of `out`.
+#[inline(always)]
+fn blend(raw: &[f32], p: &Places, out: &mut Quads) {
+    // The pixels themselves: three values and whatever follows them (nothing after the picture's last pixel).
+    let mut taps = [[[0f32; 4]; B]; 4];
+    for (taps, at) in taps.iter_mut().zip(&p.at) {
+        for l in 0..B {
+            let i = at[l] as usize;
+            taps[l] = match raw.get(i..i + 4) {
+                Some(s) => [s[0], s[1], s[2], s[3]],
+                None => [raw[i], raw[i + 1], raw[i + 2], 0.0],
+            };
+        }
+    }
+    let [a, b, c, d] = &taps;
+    let (a, b, c, d) = (a.as_flattened(), b.as_flattened(), c.as_flattened(), d.as_flattened());
+    let (ux, wx, uy, wy, keep) = (p.ux.as_flattened(), p.wx.as_flattened(), p.uy.as_flattened(), p.wy.as_flattened(), p.keep.as_flattened());
+    let out = out.as_flattened_mut();
+    for j in 0..4 * B {
+        let v = (a[j] * ux[j] + b[j] * wx[j]) * uy[j] + (c[j] * ux[j] + d[j] * wx[j]) * wy[j];
+        out[j] = f32::from_bits(v.to_bits() & keep[j]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Mapper, Params, crop_of, output_size, resample_plain};
+    use super::*;
+
+    struct Rng(u32);
+    impl Rng {
+        fn next(&mut self) -> f32 {
+            self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (self.0 >> 8) as f32 / (1u32 << 24) as f32
+        }
+    }
+
+    fn picture(w: u32, h: u32, seed: u32, odd: bool) -> Rgb32FImage {
+        let mut r = Rng(seed);
+        let v: Vec<f32> = (0..w * h * 3).map(|i| {
+            let v = r.next() * 1.5;
+            // Values no picture should hold, here and there.
+            if odd { match i % 97 { 0 => f32::NAN, 1 => f32::INFINITY, 2 => -1e30, 3 => -0.0, 4 => 1e-40, _ => v } } else { v }
+        }).collect();
+        Rgb32FImage::from_raw(w, h, v).unwrap()
+    }
+
+    fn differ(a: &[f32], b: &[f32]) -> Option<usize> {
+        assert_eq!(a.len(), b.len());
+        (0..a.len()).find(|&i| a[i].to_bits() != b[i].to_bits() && !(a[i].is_nan() && b[i].is_nan()))
+    }
+
+    fn builds() -> Vec<Build> {
+        let mut b = vec![Build::Plain];
+        if Build::best() != Build::Plain {
+            b.push(Build::best());
+        }
+        b
+    }
+
+    /// Both ways of resampling `src` for `p`, for the whole frame and for windows of it.
+    fn check(src: &Rgb32FImage, p: &Params, what: &str) -> usize {
+        let (w, h) = src.dimensions();
+        let (fw, fh) = output_size(w, h, p);
+        let [cl, ct, ..] = crop_of(p);
+        let m = Mapper::new(p, w, h);
+        let mut black = 0;
+        for [x0, y0, ow, oh] in [[0, 0, fw, fh], [fw / 3, fh / 4, (fw / 2).max(1), (fh / 3).max(1)], [fw - 1, fh - 1, 1, 1], [0, fh / 2, fw, 1], [5.min(fw - 1), 0, 65.min(fw - 5.min(fw - 1)), 2.min(fh)]] {
+            let at = Place { x0, y0, dx: w as f32 * cl, dy: h as f32 * ct };
+            let mut want = Rgb32FImage::new(ow, oh);
+            resample_plain(src, &m, &at, &mut want);
+            black += want.as_chunks::<3>().0.iter().filter(|px| px.iter().all(|v| v.to_bits() == 0)).count();
+            for build in builds() {
+                let mut got = Rgb32FImage::new(ow, oh);
+                assert!(run_with(src, &m, &at, &mut got, build));
+                if let Some(i) = differ(&got, &want) {
+                    panic!("{what}, window {:?}, {build:?}: value {i} (pixel {},{}): {} for {}", [x0, y0, ow, oh], i / 3 % ow as usize, i / 3 / ow as usize, got.as_raw()[i], want.as_raw()[i]);
+                }
+            }
+        }
+        black
+    }
+
+    #[test]
+    fn blocks_have_the_same_bits_as_one_pixel_at_a_time() {
+        let mut black = 0;
+        for (w, h) in [(300, 200), (201, 333), (64, 64), (65, 3), (1, 1), (2, 70)] {
+            for odd in [false, true] {
+                let src = picture(w, h, w * 31 + h, odd);
+                let d = Params::default();
+                let cases = [
+                    ("a small turn", Params { t_rot: 2.0, ..d.clone() }),
+                    ("a big turn the other way", Params { t_rot: -37.5, ..d.clone() }),
+                    ("keystone", Params { t_vert: 40.0, t_hor: -25.0, ..d.clone() }),
+                    ("zoomed out past the edges", Params { t_scale: 55.0, t_rot: 11.0, ..d.clone() }),
+                    ("zoomed in", Params { t_scale: 180.0, ..d.clone() }),
+                    ("flipped", Params { flip_h: true, ..d.clone() }),
+                    ("barrel", Params { o_dist: 80.0, ..d.clone() }),
+                    ("pincushion, turned, flipped and cropped", Params { o_dist: -100.0, t_rot: 5.0, flip_h: true, crop: [0.1, 0.2, 0.15, 0.05], ..d.clone() }),
+                    ("everything", Params { t_rot: -3.3, t_vert: -60.0, t_hor: 35.0, t_scale: 90.0, flip_h: true, o_dist: 30.0, crop: [0.05, 0.0, 0.3, 0.1], ..d.clone() }),
+                    ("far outside", Params { t_scale: 1.0, t_vert: 100.0, t_hor: 100.0, o_dist: -100.0, ..d.clone() }),
+                ];
+                for (what, p) in cases {
+                    black += check(&src, &p, &format!("{what}, {w}x{h}, odd values {odd}"));
+                }
+            }
+        }
+        assert!(black > 10_000, "some pixels should come from outside the picture, got {black}");
+    }
+
+    #[test]
+    fn lens_profiles_have_the_same_bits_too() {
+        let mut with_tca = 0;
+        // Zooms and primes with distortion, vignetting and (some of them) lateral chromatic aberration.
+        for (make, lens, focal) in [("Sony", "FE 24-70mm F2.8 GM", 24.0), ("Sony", "FE 24-70mm F2.8 GM", 70.0), ("Canon", "EF 24-105mm f/4L IS USM", 24.0), ("Nikon", "AF-S Nikkor 50mm f/1.8G", 50.0), ("Fujifilm", "XF 18-55mm F2.8-4 R LM OIS", 18.0)] {
+            let Some(found) = crate::lens::find(&crate::lens::Shot { make: make.into(), lens: lens.into(), ..Default::default() }) else { continue };
+            let name = found.name();
+            with_tca += crate::lens::profile(&name, focal, 4.0, 1.0).is_some_and(|pr| pr.tca.is_some()) as usize;
+            for (w, h) in [(300, 200), (131, 197)] {
+                let src = picture(w, h, 7, false);
+                let d = Params { lens: name.clone(), lens_focal: focal, lens_f: 4.0, lens_crop: 1.0, ..Default::default() };
+                check(&src, &d, &format!("{lens} at {focal}"));
+                check(&src, &Params { t_rot: 4.0, t_vert: 20.0, lens_dist: 60.0, lens_vig: 140.0, crop: [0.1, 0.0, 0.0, 0.2], ..d.clone() }, &format!("{lens} at {focal}, turned"));
+                check(&src, &Params { lens_crop: 1.5, flip_h: true, ..d.clone() }, &format!("{lens} at {focal}, crop sensor"));
+            }
+        }
+        assert!(with_tca >= 1, "at least one of the lenses should have chromatic aberration data");
+    }
+
+    #[test]
+    fn the_geometry_step_takes_the_blocks() {
+        // `geometry` itself gives what the plain loop gives.
+        let src = picture(240, 160, 3, false);
+        let p = Params { t_rot: 2.0, crop: [0.1, 0.1, 0.1, 0.1], ..Default::default() };
+        let got = super::super::geometry(&src, &p);
+        let (w, h) = src.dimensions();
+        let [cl, ct, ..] = crop_of(&p);
+        let mut want = Rgb32FImage::new(got.width(), got.height());
+        resample_plain(&src, &Mapper::new(&p, w, h), &Place { x0: 0, y0: 0, dx: w as f32 * cl, dy: h as f32 * ct }, &mut want);
+        assert_eq!(differ(&got, &want), None);
+    }
+
+    /// `cargo test --release time_resample -- --ignored --nocapture`: a 12 MP picture turned by 2 degrees.
+    #[test]
+    #[ignore]
+    fn time_resample() {
+        let src = picture(4256, 2832, 1, false);
+        let (w, h) = src.dimensions();
+        let best = |f: &mut dyn FnMut()| (0..7).map(|_| { let t = std::time::Instant::now(); f(); t.elapsed().as_secs_f64() * 1e3 }).fold(f64::MAX, f64::min);
+        let lens = crate::lens::find(&crate::lens::Shot { make: "Sony".into(), lens: "FE 24-70mm F2.8 GM".into(), ..Default::default() }).map(|l| l.name()).unwrap_or_default();
+        for (what, p) in [("turned 2 degrees", Params { t_rot: 2.0, ..Default::default() }), ("lens profile", Params { lens, lens_focal: 24.0, lens_f: 2.8, lens_crop: 1.0, ..Default::default() })] {
+            let m = Mapper::new(&p, w, h);
+            let at = Place { x0: 0, y0: 0, dx: 0.0, dy: 0.0 };
+            let mut out = Rgb32FImage::new(w, h);
+            eprintln!("{what}: plain {:.1} ms", best(&mut || resample_plain(&src, &m, &at, &mut out)));
+            for build in builds() {
+                eprintln!("{what}: blocks {build:?} {:.1} ms", best(&mut || { run_with(&src, &m, &at, &mut out, build); }));
+            }
+        }
+    }
+}

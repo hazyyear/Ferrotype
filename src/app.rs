@@ -10,13 +10,13 @@ use crate::load::{self, linear_to_srgb};
 use crate::negative::{self, Kind, Look, STOCKS};
 use crate::widgets::*;
 use crate::keys::{self, Keymap};
-use crate::{ExportOpts, save_contact_sheets, denoise, export_file, import_xmp_preset, read_params, scan, write_export, write_params};
+use crate::{ExportOpts, save_contact_sheets, denoise, import_xmp_preset, read_params, scan, write_export, write_params};
 use eframe::egui;
 use egui::{Align, Align2, Color32, ColorImage, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2};
 use image::Rgb32FImage;
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 
 const PREVIEW: u32 = 1400;
 /// Smaller copy rendered while a slider is being dragged, so dragging stays smooth (about 4× faster).
@@ -230,6 +230,8 @@ enum Msg {
     Loaded(PathBuf, Result<Box<Opened>, String>),
     /// A preview render finished on the render thread.
     Rendered(Box<RenderOut>),
+    /// The looks panel's thumbnails, for the photo and presets of this generation.
+    Looks(u64, Vec<ColorImage>),
     Status(String),
     /// A chart profile was fitted off the UI thread: photo generation, profile name, result.
     ChartFit(usize, String, Result<crate::calib::Fit, String>),
@@ -296,29 +298,160 @@ struct GeoDlg {
 }
 
 /// A photo read on the loader thread, with its preview sizes already made, so opening doesn't stall the UI.
-struct Opened {
-    full: Rgb32FImage,
-    delta: Option<Vec<f32>>,
-    preview: Rgb32FImage,
-    draft: Rgb32FImage,
-    before: ColorImage,
+/// The pictures are shared, so a copy of this costs nothing.
+#[derive(Clone)]
+pub(crate) struct Opened {
+    full: Arc<Rgb32FImage>,
+    delta: Option<Arc<Vec<f32>>>,
+    preview: Arc<Rgb32FImage>,
+    draft: Arc<Rgb32FImage>,
+    before: Arc<ColorImage>,
     auto_base: [f32; 3],
     /// The camera's tone curve for a RAW (empty for other files).
     cam: Vec<[f32; 2]>,
+    /// The preview's render stages, already made with the photo's saved settings when it was read ahead: its
+    /// first picture is then a matter of showing them.
+    warm: Option<Arc<Mutex<develop::Cache>>>,
+}
+
+impl Opened {
+    /// Decode `path` and make everything opening it needs (all but a finished AI denoise, which depends on the
+    /// photo's settings).
+    pub(crate) fn read(path: &Path) -> Result<Opened, String> {
+        // The camera's JPEG (for its tone curve) is read while the RAW decodes.
+        let raw_photo = load::is_raw_photo(path);
+        let (r, jpg) = rayon::join(|| load::load(path), || if raw_photo { load::camera_jpeg_lumas(path) } else { None });
+        let full = r?;
+        let preview = load::fit(&full, PREVIEW);
+        let draft = load::fit(&preview, DRAFT);
+        let cam = load::camera_curve_from(&full, jpg);
+        // "Before" is the photo as the camera rendered it: with its tone curve, without edits.
+        let mut shown = preview.clone();
+        develop::apply_cam_curve(&mut shown, &cam);
+        let before = to_color_image(&encode(&shown));
+        let auto_base = negative::auto_base(&preview);
+        Ok(Opened { full: Arc::new(full), delta: None, preview: Arc::new(preview), draft: Arc::new(draft), before: Arc::new(before), auto_base, cam, warm: None })
+    }
+
+    /// The settings `path` opens with: its saved edits, and for a RAW opened the first time its camera's curve.
+    fn first_settings(&self, path: &Path) -> Params {
+        self.with_cam_curve(read_params(path).unwrap_or_default())
+    }
+
+    /// `p` as the photo opens with it: a RAW that has no camera curve yet gets the one measured from it.
+    pub(crate) fn with_cam_curve(&self, mut p: Params) -> Params {
+        if crate::wants_cam_curve(&p) && !self.cam.is_empty() {
+            p.cam_curve = self.cam.clone();
+        }
+        p
+    }
+
+    /// The photo's first picture as the app makes it, for the benchmark.
+    #[cfg(test)]
+    pub(crate) fn first_picture(&self, p: &Params) -> RenderOut {
+        let fresh = Arc::new(Mutex::new(develop::Cache::default()));
+        let cache = self.warm.as_ref().unwrap_or(&fresh);
+        render_preview(&self.preview, self.full.width(), p, None, false, 0, None, false, &mut cache.lock().unwrap())
+    }
+
+    /// Render the preview with `p` and keep the stages, for a photo read ahead. Whatever the settings turn out
+    /// to be when it is opened, the stages they still match are used and the rest is made then.
+    pub(crate) fn warm_up(&mut self, p: &Params) {
+        let mut cache = develop::Cache::default();
+        develop::render_cached(&self.preview, &Params { border: Default::default(), ..p.clone() }, self.preview.width() as f32 / self.full.width() as f32, None, &mut cache);
+        self.warm = Some(Arc::new(Mutex::new(cache)));
+    }
+
+    /// Memory held, in bytes.
+    fn bytes(&self) -> usize {
+        let warm = self.warm.as_ref().and_then(|w| Some(w.try_lock().ok()?.bytes())).unwrap_or(0);
+        (self.full.as_raw().len() + self.preview.as_raw().len() + self.draft.as_raw().len() + self.before.pixels.len()) * 4 + warm
+    }
+
+    /// For the benchmark's output check.
+    #[cfg(test)]
+    pub(crate) fn check(&self) -> Vec<f32> {
+        let px = self.before.pixels.iter().flat_map(|c| [c.r() as f32, c.g() as f32, c.b() as f32]);
+        self.full.as_raw().iter().copied().chain(self.preview.as_raw().iter().copied()).chain(self.draft.as_raw().iter().copied()).chain(px).chain(self.auto_base).chain(self.cam.iter().flatten().copied()).collect()
+    }
+}
+
+/// When a file was last written and how long it is: what tells it from the one a kept photo was read from.
+type Stamp = (Option<std::time::SystemTime>, u64);
+
+pub(crate) fn stamp(path: &Path) -> Option<Stamp> {
+    let real = load::copy_of(path);
+    let m = std::fs::metadata(real.as_deref().unwrap_or(path)).ok()?;
+    Some((m.modified().ok(), m.len()))
+}
+
+/// Most memory for photos kept decoded besides the one on screen: seven 12 MP photos, three of 24 MP, one of
+/// 45 or 61 MP. A photo that alone takes more is not kept, nor read ahead.
+const KEPT_BYTES: usize = 1 << 30;
+
+/// Photos kept decoded, newest first: the ones opened lately, and the next one in the folder, read while the
+/// one on screen is looked at. Opening one of them takes no decode. Decoding is most of the time it takes to
+/// open a photo, and a file decodes no faster than it does, so the only way past that is not to wait for it.
+#[derive(Default)]
+pub(crate) struct Kept {
+    items: Vec<(PathBuf, Stamp, Opened)>,
+}
+
+impl Kept {
+    fn has(&self, path: &Path, stamp: Stamp) -> bool {
+        self.items.iter().any(|(p, s, _)| p == path && *s == stamp)
+    }
+
+    /// The kept photo read from `path` as it is now on disk (and it becomes the newest).
+    pub(crate) fn get(&mut self, path: &Path, stamp: Stamp) -> Option<Opened> {
+        let i = self.items.iter().position(|(p, ..)| p == path)?;
+        let it = self.items.remove(i);
+        if it.1 != stamp {
+            return None; // the file changed since: forget the old picture
+        }
+        let mut it = it;
+        // The stages made ahead go to whoever opens the photo: they become its live ones.
+        let o = Opened { warm: it.2.warm.take(), ..it.2.clone() };
+        self.items.insert(0, it);
+        Some(o)
+    }
+
+    /// Keep `o` as the newest. `on_screen` is held by the app anyway, so it costs nothing here and always stays;
+    /// of the rest, the longest unused go until what is left fits.
+    pub(crate) fn put(&mut self, path: PathBuf, stamp: Stamp, o: Opened, on_screen: Option<&Path>) {
+        self.put_within(path, stamp, o, on_screen, KEPT_BYTES);
+    }
+
+    fn put_within(&mut self, path: PathBuf, stamp: Stamp, o: Opened, on_screen: Option<&Path>, most: usize) {
+        self.items.retain(|(p, ..)| *p != path);
+        self.items.insert(0, (path, stamp, Opened { delta: None, ..o }));
+        let mut held = 0;
+        self.items.retain(|(p, _, o)| {
+            if Some(p.as_path()) == on_screen {
+                return true;
+            }
+            let fits = held + o.bytes() <= most;
+            if fits {
+                held += o.bytes();
+            }
+            fits
+        });
+    }
 }
 
 /// Settings, clipping view, draft, proof, mask overlay, and which source image (the cleaned or denoised one
 /// replaces it in place, so a render of the old one must not count).
-type RenderKey = (Params, bool, bool, usize, Option<usize>, usize, u8);
+type RenderKey = (Params, bool, bool, usize, Option<usize>, usize, u8, bool);
 
 /// What the render thread hands back for the preview.
-struct RenderOut {
+pub(crate) struct RenderOut {
     /// Which photo this is for (see `App::photo_gen`) and the settings it shows.
     generation: usize,
     key: RenderKey,
-    /// For the screen (its colour profile applied), and plain sRGB for colour readouts.
-    image: ColorImage,
-    srgb: ColorImage,
+    /// For the screen (its colour profile applied), and plain sRGB for colour readouts: the same pixels, held
+    /// once, when the screen is sRGB.
+    image: Arc<ColorImage>,
+    srgb: Arc<ColorImage>,
     bins: [[f32; 128]; 3],
     scopes: crate::scopes::Scopes,
     view_map: [f32; 8],
@@ -376,6 +509,13 @@ pub struct App {
     thumb_gen: Arc<std::sync::atomic::AtomicUsize>,
     /// Bumped by every `select`: a load still queued for an earlier frame is dropped before decoding.
     load_gen: Arc<std::sync::atomic::AtomicUsize>,
+    /// Photos kept decoded; the photo whose neighbour was last read ahead; whether the last step went back.
+    kept: Arc<Mutex<Kept>>,
+    ahead_of: Option<PathBuf>,
+    stepped_back: bool,
+    /// Counts what the looks panel's thumbnails were made for, and whether they are being made.
+    looks_gen: u64,
+    looks_busy: bool,
     /// Why the open frame could not be opened, shown in place of the photo.
     open_error: Option<String>,
     /// Edited / film scan / rating / flag of each photo with a sidecar. Read once per folder, not every frame.
@@ -402,6 +542,9 @@ pub struct App {
     params: Params,
     prev_params: Option<Params>,
     rendered: Option<RenderKey>,
+    /// The stages of the last preview, draft and 1:1 window renders (`develop::Cache`), so the next render
+    /// redoes only what the change touches. Each is used by one render thread at a time.
+    caches: [Arc<Mutex<develop::Cache>>; 3],
     /// A preview render is running on the render thread (only one at a time; the newest settings go next).
     render_busy: bool,
     /// Counts photos opened, so a render of the previous photo that finishes late is dropped.
@@ -409,7 +552,7 @@ pub struct App {
     tex_scale: f32,
     tex: Option<TextureHandle>,
     before_tex: Option<TextureHandle>,
-    last_rgb: Option<ColorImage>,
+    last_rgb: Option<Arc<ColorImage>>,
     hover_rgb: Option<[u8; 3]>,
     shown_w: f32,
     bins: [[f32; 128]; 3],
@@ -593,21 +736,25 @@ fn user_preset_dir() -> Option<PathBuf> {
 }
 
 /// The preview as shown: the photo rendered, the mask overlay and clipping marks, the border, the paper proof.
-/// Runs on the render thread; `key` and `generation` are filled in by the caller.
-fn render_preview(src: &Rgb32FImage, full_w: u32, shown: &Params, overlay: Option<usize>, clip_view: bool, proof: usize, printer: Option<Arc<crate::colour::Proof>>) -> RenderOut {
+/// Runs on the render thread; `key` and `generation` are filled in by the caller. `cache` holds the stages of
+/// the last render of `src`, so only what the change since then touches is redone. `scopes` = the waveform,
+/// parade or vectorscope is on screen (the histogram is always made).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_preview(src: &Arc<Rgb32FImage>, full_w: u32, shown: &Params, overlay: Option<usize>, clip_view: bool, proof: usize, printer: Option<Arc<crate::colour::Proof>>, scopes: bool, cache: &mut develop::Cache) -> RenderOut {
     let tex_scale = src.width() as f32 / full_w as f32;
     // Histogram from the photo alone; the border is added afterwards so it does not skew it.
-    let out = develop::render(src, &Params { border: Default::default(), ..shown.clone() }, tex_scale);
+    let out = develop::render_cached(src, &Params { border: Default::default(), ..shown.clone() }, tex_scale, None, cache);
     let (w, h) = out.dimensions();
     let (cw, ch, ox, oy, _) = develop::border_layout(w, h, &shown.border);
     let (fw, fh, fox, foy) = develop::frame_of(shown, w as usize, h as usize);
-    let bins = histogram_bins(&out);
-    let scopes = crate::scopes::build(&out);
-    let mut out = out;
+    let bins = histogram_bins(out);
+    let scopes = if scopes { crate::scopes::build(out) } else { Default::default() };
+    // The render stays in the cache: only a view that draws on the picture takes a copy of it.
+    let mut drawn: Option<Rgb32FImage> = None;
     // The selected mask in red, like Lightroom's overlay.
     if let Some(m) = overlay.and_then(|i| shown.masks.get(i)) {
-        let wts = develop::mask_weights(m, shown, &out, (w, h), (0, 0));
-        out.par_chunks_mut(3).zip(wts.par_iter()).for_each(|(px, wt)| {
+        let wts = develop::mask_weights(m, shown, out, (w, h), (0, 0));
+        drawn.get_or_insert_with(|| out.clone()).par_chunks_mut(3).zip(wts.par_iter()).for_each(|(px, wt)| {
             let a = wt * 0.5;
             for (k, red) in [0.95, 0.15, 0.15].into_iter().enumerate() {
                 px[k] = px[k] * (1.0 - a) + red * a;
@@ -616,7 +763,7 @@ fn render_preview(src: &Rgb32FImage, full_w: u32, shown: &Params, overlay: Optio
     }
     if clip_view {
         // Mark clipping on the photo only, so a white or black border is not flagged.
-        out.par_chunks_mut(3).for_each(|p| {
+        drawn.get_or_insert_with(|| out.clone()).par_chunks_mut(3).for_each(|p| {
             if p.iter().any(|v| *v >= 254.5 / 255.0) {
                 p.copy_from_slice(&[1.0, 0.16, 0.16]);
             } else if p.iter().all(|v| *v < 0.5 / 255.0) {
@@ -624,33 +771,45 @@ fn render_preview(src: &Rgb32FImage, full_w: u32, shown: &Params, overlay: Optio
             }
         });
     }
-    let mut out = develop::add_border(out, &shown.border);
+    if (cw, ch) != (w, h) {
+        drawn = Some(develop::add_border(drawn.take().unwrap_or_else(|| out.clone()), &shown.border));
+    }
     // `proof` past the papers: the printer profile (+1), with the gamut warning (+2).
     let papers = crate::output::PROOF_PAPERS.len();
     if let Some(pr) = printer.filter(|_| proof > papers) {
+        let img = drawn.get_or_insert_with(|| out.clone());
         // Through the printer profile; the gamut warning marks what the print can't hold in grey-blue.
-        let off = (proof == papers + 2).then(|| pr.out_of_gamut(&out));
-        pr.apply(&mut out);
+        let off = (proof == papers + 2).then(|| pr.out_of_gamut(img));
+        pr.apply(img);
         if let Some(off) = off {
-            out.par_chunks_mut(3).zip(off.par_iter()).for_each(|(p, o)| {
+            img.par_chunks_mut(3).zip(off.par_iter()).for_each(|(p, o)| {
                 if *o {
                     p.copy_from_slice(&[0.45, 0.55, 0.75]);
                 }
             });
         }
     } else if proof > 0 && proof <= papers {
-        crate::output::proof(&mut out, proof - 1);
+        crate::output::proof(drawn.get_or_insert_with(|| out.clone()), proof - 1);
     }
+    let (image, srgb) = screen_and_srgb(drawn.as_ref().unwrap_or(out));
     RenderOut {
         generation: 0,
-        key: (Params::default(), false, false, 0, None, 0, 0),
-        image: to_color_image(&out),
-        srgb: srgb_color_image(&out),
+        key: (Params::default(), false, false, 0, None, 0, 0, false),
+        image,
+        srgb,
         bins,
         scopes,
         view_map: [cw as f32, ch as f32, ox as f32, oy as f32, fw, fh, fox, foy],
         photo_wh: [w as f32, h as f32],
         tex_scale,
+    }
+}
+
+#[cfg(test)]
+impl RenderOut {
+    /// The texture pixels and the histogram, for the benchmark's output check.
+    pub(crate) fn check(&self) -> Vec<f32> {
+        self.image.as_raw().iter().chain(self.srgb.as_raw()).map(|v| *v as f32).chain(self.bins.iter().flatten().copied()).collect()
     }
 }
 
@@ -684,9 +843,9 @@ fn render_darkroom(src: &Rgb32FImage, full_w: u32, shown: &Params, view: u8) -> 
     let (w, h) = out.dimensions();
     RenderOut {
         generation: 0,
-        key: (Params::default(), false, false, 0, None, 0, 0),
-        image: to_color_image(&out),
-        srgb: srgb_color_image(&out),
+        key: (Params::default(), false, false, 0, None, 0, 0, false),
+        image: Arc::new(to_color_image(&out)),
+        srgb: Arc::new(srgb_color_image(&out)),
         bins: histogram_bins(&out),
         scopes: crate::scopes::build(&out),
         view_map: [w as f32, h as f32, 0.0, 0.0, w as f32, h as f32, 0.0, 0.0],
@@ -698,16 +857,33 @@ fn render_darkroom(src: &Rgb32FImage, full_w: u32, shown: &Params, view: u8) -> 
 /// Pixels between ring-around cells.
 const RING_GAP: u32 = 6;
 
-/// An sRGB-encoded picture as 8-bit sRGB pixels (for colour readouts).
+/// An sRGB-encoded picture as 8-bit sRGB pixels (for colour readouts). Straight to texture pixels on every
+/// core: the same values as `ColorImage::from_rgb` of the rounded bytes, which made them on one.
 fn srgb_color_image(img: &Rgb32FImage) -> ColorImage {
-    let bytes: Vec<u8> = img.par_iter().map(|v| (v * 255.0 + 0.5) as u8).collect();
-    ColorImage::from_rgb([img.width() as usize, img.height() as usize], &bytes)
+    let px: Vec<Color32> = develop::px3(img).par_iter().map(|c| Color32::from_rgb((c[0] * 255.0 + 0.5) as u8, (c[1] * 255.0 + 0.5) as u8, (c[2] * 255.0 + 0.5) as u8)).collect();
+    ColorImage::new([img.width() as usize, img.height() as usize], px)
+}
+
+/// Every preset on a small copy of the photo, for the looks panel.
+pub(crate) fn look_thumbs(preview: &Rgb32FImage, presets: &[(String, Params)], params: &Params) -> Vec<ColorImage> {
+    let small = load::fit(preview, 96);
+    presets.par_iter().map(|(_, p)| to_color_image(&develop::render(&small, &params.with_look_of(&Params { border: params.border.clone(), ..p.clone() }), 0.05))).collect()
 }
 
 /// An sRGB-encoded picture as a texture, through the screen's colour profile when one is set.
 fn to_color_image(img: &Rgb32FImage) -> ColorImage {
+    if !crate::colour::screen_profile_on() {
+        // An sRGB screen: the picture's own pixels, opaque.
+        return srgb_color_image(img);
+    }
     let bytes: Vec<u8> = img.par_iter().map(|v| (v * 255.0 + 0.5) as u8).collect();
     ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], &crate::colour::for_screen(&bytes))
+}
+
+/// `to_color_image` and `srgb_color_image` of one picture: one set of pixels for both when the screen is sRGB.
+fn screen_and_srgb(img: &Rgb32FImage) -> (Arc<ColorImage>, Arc<ColorImage>) {
+    let srgb = Arc::new(srgb_color_image(img));
+    if crate::colour::screen_profile_on() { (Arc::new(to_color_image(img)), srgb) } else { (srgb.clone(), srgb) }
 }
 
 fn encode(img: &Rgb32FImage) -> Rgb32FImage {
@@ -888,10 +1064,10 @@ impl App {
             presets.extend(user);
         }
         Self {
-            module: Module::Library, shown_module: Module::Library, folder: None, files: vec![], thumbs: Default::default(), thumb_used: Default::default(), thumb_want: Default::default(), thumb_pending: Default::default(), thumb_ready: Default::default(), frame: 0, thumb_gen: Default::default(), load_gen: Default::default(), open_error: None, meta: Default::default(), lib_rating: 0,
+            module: Module::Library, shown_module: Module::Library, folder: None, files: vec![], thumbs: Default::default(), thumb_used: Default::default(), thumb_want: Default::default(), thumb_pending: Default::default(), thumb_ready: Default::default(), frame: 0, thumb_gen: Default::default(), load_gen: Default::default(), kept: Default::default(), ahead_of: None, stepped_back: false, looks_gen: 0, looks_busy: false, open_error: None, meta: Default::default(), lib_rating: 0,
             subdirs: vec![], tex_scale: 1.0, thumb_size: 190.0, lib_sel: None, lib_query: String::new(),
             lib_filter: [true; 4], lib_status: 0, stack_bursts: false, bursts: vec![], burst_of: Default::default(), burst_open: Default::default(), bursts_key: None, current: None, photo: None, loading: false, params: Params::default(), prev_params: None,
-            rendered: None, render_busy: false, photo_gen: 0, tex: None, before_tex: None, last_rgb: None, hover_rgb: None, shown_w: 0.0, bins: [[0.0; 128]; 3], scope: 0, scopes: Default::default(), scope_tex: None, scope_dirty: false, scope_tall: false, darkroom: 0, clip_view: false,
+            rendered: None, caches: Default::default(), render_busy: false, photo_gen: 0, tex: None, before_tex: None, last_rgb: None, hover_rgb: None, shown_w: 0.0, bins: [[0.0; 128]; 3], scope: 0, scopes: Default::default(), scope_tex: None, scope_dirty: false, scope_tall: false, darkroom: 0, clip_view: false,
             history: vec![Params::default()], hist_pos: 0, copied: None, view: View::After, holding_before: false, picking_base: false, picking_greys: false,
             status: String::new(), presets, preset_tex: vec![], last_preset: None, preset_mix: None, preset_amt: 100.0, preset_name: String::new(), stock_query: String::new(), my_stocks: negative::custom_stocks(), my_stock_name: String::new(), proof: 0,
             stock_tab: 0, mixer_tab: 0, open: [true, false, false, false, false, false, false, false, false, false, false, false, false, false], tool: Tool::None,
@@ -1105,6 +1281,7 @@ impl App {
         self.lib_sel = Some(path.clone());
         self.photo = None;
         self.rendered = None;
+        self.drop_stages();
         self.loading = true;
         self.open_error = None;
         self.picking_base = false;
@@ -1119,30 +1296,136 @@ impl App {
         let (tx, ctx2) = (self.tx.clone(), ctx.clone());
         let nr = self.params.ai_nr > 0.0;
         let (load_gen, mine) = (self.load_gen.clone(), self.load_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1);
+        // A photo kept decoded (opened lately, or read ahead) opens now, with no decode. A finished AI denoise
+        // is read from disk, so that goes through the loader thread.
+        let at = stamp(&path);
+        let kept = |k: &Arc<Mutex<Kept>>| at.and_then(|at| k.lock().ok()?.get(&path, at));
+        if !nr && let Some(o) = kept(&self.kept) {
+            self.show_opened(ctx, &path, Ok(Box::new(o)));
+            return;
+        }
+        let k = self.kept.clone();
         std::thread::spawn(move || {
-            let _one = DECODE.lock().unwrap_or_else(|e| e.into_inner());
-            if load_gen.load(std::sync::atomic::Ordering::Relaxed) != mine {
-                return; // another frame was chosen while this one waited
-            }
+            let kept = |k: &Arc<Mutex<Kept>>| at.and_then(|at| k.lock().ok()?.get(&path, at));
+            let o = match kept(&k) {
+                Some(o) => Ok(o),
+                None => {
+                    let _one = DECODE.lock().unwrap_or_else(|e| e.into_inner());
+                    if load_gen.load(std::sync::atomic::Ordering::Relaxed) != mine {
+                        return; // another frame was chosen while this one waited
+                    }
+                    // What it waited for may have been this very photo being read ahead.
+                    match kept(&k) {
+                        Some(o) => Ok(o),
+                        None => Opened::read(&path).inspect(|o| {
+                            if let (Some(at), Ok(mut k)) = (at, k.lock()) {
+                                k.put(path.clone(), at, o.clone(), Some(&path));
+                            }
+                        }),
+                    }
+                }
+            };
             // A finished AI denoise is read back from its cache rather than run again.
-            // The camera's JPEG (for its tone curve) is read while the RAW decodes.
-            let raw_photo = load::is_raw_photo(&path);
-            let (r, jpg) = rayon::join(|| load::load(&path), || if raw_photo { load::camera_jpeg_lumas(&path) } else { None });
-            let r = r.map(|full| {
-                let delta = if nr { denoise::cached_delta(&path, full.len()) } else { None };
-                let preview = load::fit(&full, PREVIEW);
-                let draft = load::fit(&preview, DRAFT);
-                let cam = load::camera_curve_from(&full, jpg);
-                // "Before" is the photo as the camera rendered it: with its tone curve, without edits.
-                let mut shown = preview.clone();
-                develop::apply_cam_curve(&mut shown, &cam);
-                let before = to_color_image(&encode(&shown));
-                let auto_base = negative::auto_base(&preview);
-                Box::new(Opened { full, delta, preview, draft, before, auto_base, cam })
-            });
+            let r = o.map(|o| Box::new(Opened { delta: if nr { denoise::cached_delta(&path, o.full.len()).map(Arc::new) } else { None }, ..o }));
             let _ = tx.send(Msg::Loaded(path, r));
             ctx2.request_repaint();
         });
+    }
+
+    /// Read the next photo in the folder (the one before, after a step back) while this one is looked at, so
+    /// stepping to it takes no decode. Once per photo, after its first picture is on screen.
+    fn read_ahead(&mut self) {
+        let (Some(cur), Some(ph)) = (self.current.clone(), &self.photo) else { return };
+        if self.ahead_of.as_ref() == Some(&cur) {
+            return;
+        }
+        self.ahead_of = Some(cur.clone());
+        // Photos of a folder are mostly one size: when this one is too big to keep, so is the next.
+        if ph.orig.as_raw().len() * 4 > KEPT_BYTES {
+            return;
+        }
+        let Some(i) = self.files.iter().position(|f| *f == cur) else { return };
+        let j = if self.stepped_back { i.checked_sub(1) } else { Some(i + 1).filter(|j| *j < self.files.len()) };
+        let Some(next) = j.map(|j| self.files[j].clone()) else { return };
+        let (k, load_gen) = (self.kept.clone(), self.load_gen.clone());
+        let mine = load_gen.load(std::sync::atomic::Ordering::Relaxed);
+        std::thread::spawn(move || {
+            let Some(at) = stamp(&next) else { return };
+            if k.lock().is_ok_and(|k| k.has(&next, at)) {
+                return;
+            }
+            let _one = DECODE.lock().unwrap_or_else(|e| e.into_inner());
+            if load_gen.load(std::sync::atomic::Ordering::Relaxed) != mine {
+                return; // another photo was chosen meanwhile: its own load comes first
+            }
+            let Ok(mut o) = Opened::read(&next) else { return };
+            // Its first picture too, unless another photo was chosen meanwhile (then the cores are that one's).
+            if load_gen.load(std::sync::atomic::Ordering::Relaxed) == mine {
+                o.warm_up(&o.first_settings(&next));
+            }
+            if let Ok(mut k) = k.lock() {
+                k.put(next, at, o, Some(&cur));
+            }
+        });
+    }
+
+    /// A photo finished opening (or could not be read): take it as the one on screen.
+    fn show_opened(&mut self, ctx: &egui::Context, p: &Path, r: Result<Box<Opened>, String>) {
+        self.loading = false;
+        match r {
+            Ok(o) => {
+                let Opened { full, delta, preview, draft, before, auto_base, cam, warm } = *o;
+                // Stages made while the photo before was on screen take the place of the preview's (a render
+                // of that photo still running keeps the old ones to itself).
+                if let Some(w) = warm {
+                    self.caches[0] = w;
+                }
+                // First open of a RAW: measure the camera's curve once. It's part of the photo, so the
+                // whole history gets it and it isn't an edit. Edits saved before Ferrotype had it were
+                // made on the flat look: those keep it (`main::wants_cam_curve`).
+                if crate::wants_cam_curve(&self.params) && !cam.is_empty() {
+                    self.params.cam_curve = cam.clone();
+                    for h in &mut self.history {
+                        h.cam_curve = cam.clone();
+                    }
+                }
+                self.before_tex = Some(ctx.load_texture("before", before, TextureOptions::LINEAR));
+                // Keep the damaged-edits warning from `select` visible: the size alone used to replace it
+                // the moment the photo opened.
+                self.status = if crate::sidecar_damaged(p) {
+                    format!("{} × {}. This photo's edits file was damaged, so it starts fresh. The old file is kept as .damaged", full.width(), full.height())
+                } else {
+                    format!("{} × {}", full.width(), full.height())
+                };
+                self.photo = Some(Photo { full: full.clone(), orig: full, delta, nr_applied: 0.0, ir_base: None, has_ir: None, ir_busy: false, ir_applied: 0.0, preview, draft, auto_base });
+                // The previous photo's picture must not show under this one's name.
+                self.tex = None;
+                self.photo_gen += 1;
+                self.drop_looks();
+                self.convert_if_negative();
+            }
+            Err(e) => {
+                self.status = format!("Could not open: {e}");
+                self.open_error = Some(e);
+            }
+        }
+    }
+
+    /// The looks panel's thumbnails are out of date (another photo, another screen, a new preset): make them again.
+    fn drop_looks(&mut self) {
+        self.preset_tex.clear();
+        self.looks_gen += 1;
+    }
+
+    /// Free the render stages kept for the photo being left (a cache also starts again by itself when it is
+    /// handed another picture; this gives the memory back sooner). One still in use by a render is left to that.
+    fn drop_stages(&self) {
+        for (i, c) in self.caches.iter().enumerate() {
+            if let Ok(mut c) = c.try_lock() {
+                // The preview's and the draft's buffers serve the next photo; the 1:1 window's are freed.
+                if i < 2 { c.recycle() } else { c.clear() }
+            }
+        }
     }
 
     fn step(&mut self, ctx: &egui::Context, d: isize) {
@@ -1150,6 +1433,7 @@ impl App {
         if let Some(i) = self.files.iter().position(|f| f == cur) {
             let j = (i as isize + d).clamp(0, self.files.len() as isize - 1) as usize;
             if j != i {
+                self.stepped_back = d < 0;
                 self.select(ctx, self.files[j].clone());
             }
         }
@@ -1204,47 +1488,23 @@ impl App {
                         }
                     }
                 }
-                Msg::Loaded(p, r) if Some(&p) == self.current.as_ref() => {
-                    self.loading = false;
-                    match r {
-                        Ok(o) => {
-                            let Opened { full, delta, preview, draft, before, auto_base, cam } = *o;
-                            // First open of a RAW: measure the camera's curve once. It's part of the photo, so the
-                            // whole history gets it and it isn't an edit. Edits saved before Ferrotype had it were
-                            // made on the flat look: those keep it (`main::wants_cam_curve`).
-                            if crate::wants_cam_curve(&self.params) && !cam.is_empty() {
-                                self.params.cam_curve = cam.clone();
-                                for h in &mut self.history {
-                                    h.cam_curve = cam.clone();
-                                }
-                            }
-                            self.before_tex = Some(ctx.load_texture("before", before, TextureOptions::LINEAR));
-                            // Keep the damaged-edits warning from `select` visible: the size alone used to replace it
-                            // the moment the photo opened.
-                            self.status = if crate::sidecar_damaged(&p) {
-                                format!("{} × {}. This photo's edits file was damaged, so it starts fresh. The old file is kept as .damaged", full.width(), full.height())
-                            } else {
-                                format!("{} × {}", full.width(), full.height())
-                            };
-                            let full = Arc::new(full);
-                            self.photo = Some(Photo { full: full.clone(), orig: full, delta: delta.map(Arc::new), nr_applied: 0.0, ir_base: None, has_ir: None, ir_busy: false, ir_applied: 0.0, preview: Arc::new(preview), draft: Arc::new(draft), auto_base });
-                            // The previous photo's picture must not show under this one's name.
-                            self.tex = None;
-                            self.photo_gen += 1;
-                            self.preset_tex.clear();
-                            self.convert_if_negative();
-                        }
-                        Err(e) => {
-                            self.status = format!("Could not open: {e}");
-                            self.open_error = Some(e);
-                        }
-                    }
-                }
+                Msg::Loaded(p, r) if Some(&p) == self.current.as_ref() => self.show_opened(ctx, &p, r),
                 Msg::Loaded(..) => {}
                 Msg::Rendered(r) => {
                     self.render_busy = false;
                     if r.generation == self.photo_gen && self.photo.is_some() {
+                        let settled = !r.key.2;
                         self.apply_render(ctx, *r);
+                        if settled {
+                            self.read_ahead();
+                        }
+                    }
+                }
+                Msg::Looks(generation, imgs) => {
+                    self.looks_busy = false;
+                    // Thumbnails of a photo that was left meanwhile are dropped; the next frame asks again.
+                    if generation == self.looks_gen {
+                        self.preset_tex = imgs.into_iter().enumerate().map(|(i, img)| ctx.load_texture(format!("preset{i}"), img, TextureOptions::LINEAR)).collect();
                     }
                 }
                 Msg::Status(s) => self.status = s,
@@ -1594,12 +1854,16 @@ impl App {
     fn refresh_render(&mut self, ctx: &egui::Context) {
         self.update_denoise(ctx);
         let Some(photo) = &self.photo else { return };
-        if self.preset_tex.is_empty() {
-            let small = load::fit(&photo.preview, 96);
-            self.preset_tex = self.presets.iter().enumerate().map(|(i, (_, p))| {
-                let q = self.params.with_look_of(&Params { border: self.params.border.clone(), ..p.clone() });
-                ctx.load_texture(format!("preset{i}"), to_color_image(&develop::render(&small, &q, 0.05)), TextureOptions::LINEAR)
-            }).collect();
+        // The looks panel's thumbnails (every preset on this photo): made on another thread once the photo's own
+        // picture is up, so neither the window nor that first picture waits for them.
+        if self.preset_tex.is_empty() && !self.looks_busy && self.rendered.is_some() && !self.presets.is_empty() {
+            self.looks_busy = true;
+            let (preview, presets, params) = (photo.preview.clone(), self.presets.clone(), self.params.clone());
+            let (generation, tx, ctx2) = (self.looks_gen, self.tx.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                let _ = tx.send(Msg::Looks(generation, look_thumbs(&preview, &presets, &params)));
+                ctx2.request_repaint();
+            });
         }
         // While a slider is held, render the small draft; the full preview follows on release.
         let busy = ctx.input(|i| i.pointer.any_down()) || ctx.memory(|m| m.has_focus(egui::Id::NULL.with("caption")));
@@ -1608,7 +1872,9 @@ impl App {
         let shown = if matches!(self.tool, Tool::Crop | Tool::Chart) { Params { crop: [0.0; 4], border: Default::default(), ..self.params.clone() } } else { self.params.clone() };
         let overlay = (self.tool == Tool::Mask && self.mask_ui.overlay && self.mask_ui.sel < shown.masks.len()).then_some(self.mask_ui.sel);
         let darkroom = self.darkroom_view();
-        let key = (shown.clone(), self.clip_view, draft, self.proof, overlay, Arc::as_ptr(&photo.preview) as usize, darkroom);
+        // The scopes are only built while one is on screen; switching to one renders again (from the cache).
+        let scopes = self.scope != 0;
+        let key = (shown.clone(), self.clip_view, draft, self.proof, overlay, Arc::as_ptr(&photo.preview) as usize, darkroom, scopes);
         if self.rendered.as_ref() == Some(&key) {
             return;
         }
@@ -1622,9 +1888,10 @@ impl App {
         let full_w = photo.full.width();
         let (proof, clip_view, generation, tx, ctx2) = (self.proof, self.clip_view, self.photo_gen, self.tx.clone(), ctx.clone());
         let printer = self.printer.clone();
+        let cache = self.caches[draft as usize].clone();
         std::thread::spawn(move || {
             let out = match darkroom {
-                0 => render_preview(&src, full_w, &shown, overlay, clip_view, proof, printer),
+                0 => render_preview(&src, full_w, &shown, overlay, clip_view, proof, printer, scopes, &mut cache.lock().unwrap_or_else(|e| e.into_inner())),
                 v => render_darkroom(&src, full_w, &shown, v),
             };
             let _ = tx.send(Msg::Rendered(Box::new(RenderOut { generation, key, ..out })));
@@ -1642,8 +1909,8 @@ impl App {
         self.scopes = r.scopes;
         self.scope_dirty = true;
         match &mut self.tex {
-            Some(t) => t.set(r.image.clone(), TextureOptions::LINEAR),
-            None => self.tex = Some(ctx.load_texture("preview", r.image.clone(), TextureOptions::LINEAR)),
+            Some(t) => t.set(r.image, TextureOptions::LINEAR),
+            None => self.tex = Some(ctx.load_texture("preview", r.image, TextureOptions::LINEAR)),
         }
         self.last_rgb = Some(r.srgb);
         let darkroom = r.key.6;
@@ -1860,13 +2127,14 @@ impl App {
             let done = std::sync::atomic::AtomicUsize::new(0);
             // One photo at a time: each render already uses every core, and parallel full-size renders
             // of 45 MP RAWs need several GB each.
-            let failed: Vec<String> = files.iter().enumerate().filter_map(|(i, f)| {
+            // (The next photo is read while this one is encoded, which leaves most cores idle: `export_sources`.)
+            let failed: Vec<String> = crate::export_sources(&files, |_, _| {}, |i, f, src| {
                 let out = &jobs[i].0;
-                let r = std::fs::create_dir_all(out).map_err(|e| e.to_string()).and_then(|_| export_file(f, out, &o, i + 1, |_| {}));
+                let r = std::fs::create_dir_all(out).map_err(|e| e.to_string()).and_then(|_| crate::export_prepared(f, &src?, out, &o, i + 1));
                 let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 let _ = tx.send(Msg::Status(format!("Printed {n}/{}", files.len())));
                 r.err().map(|e| format!("{}: {e}", f.display()))
-            }).collect();
+            }).into_iter().flatten().collect();
             let _ = tx.send(Msg::Status(if failed.is_empty() { format!("Printed {} frames", files.len()) } else { format!("{} failed, first: {}", failed.len(), failed[0]) }));
         });
     }
@@ -1888,8 +2156,7 @@ impl App {
                 Some((sub, ExportOpts { ext: "jpg", hdr: false, canvas: *canvas, long_edge: *long, quality: *q, print: [0.0, 0.0, 300.0], ..base.clone() }))
             }).collect();
             // Photo by photo, each decoded once for all its sets (it was decoded again for every set).
-            for (i, f) in files.iter().enumerate() {
-                let src = crate::export_source(f, |_| {});
+            crate::export_sources(&files, |_, _| {}, |i, f, src| {
                 for t in &targets {
                     let ok = match (t, &src) {
                         (Some((sub, o)), Ok(src)) => crate::export_prepared(f, src, sub, o, i + 1).is_ok(),
@@ -1899,7 +2166,7 @@ impl App {
                     done += 1;
                     let _ = tx.send(Msg::Status(format!("Printed {done}/{total}")));
                 }
-            }
+            });
             let _ = tx.send(Msg::Status(if failed == 0 { format!("Printed {total} files into {} folders", sets.len()) } else { format!("{failed} of {total} prints failed") }));
         });
     }
@@ -3192,6 +3459,7 @@ impl App {
                 z.busy = true;
                 let (full, tx, ctx) = (ph.full.clone(), self.tx.clone(), ui.ctx().clone());
                 let preview = (p.neg.enabled && p.neg.levels.is_none()).then(|| ph.preview.clone());
+                let cache = self.caches[2].clone();
                 std::thread::spawn(move || {
                     let mut zp = p.clone();
                     if let Some(pv) = preview {
@@ -3199,11 +3467,12 @@ impl App {
                         let (b, l) = negative::analyse(&develop::geometry(&pv, &zp), &zp.neg);
                         (zp.neg.base, zp.neg.levels) = (Some(b), Some(l));
                     }
-                    let mut img = develop::render_window(&full, &zp, 1.0, Some(win));
-                    if rscale < 1.0 {
-                        img = load::fit(&img, ((win[2].max(win[3]) as f32 * rscale).ceil() as u32).max(1));
-                    }
-                    let _ = tx.send(Msg::Zoomed(p, win, rscale, to_color_image(&img)));
+                    // The same window again (a setting changed while zoomed in) starts from the stages it kept.
+                    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+                    let img = develop::render_cached(&full, &zp, 1.0, Some(win), &mut cache);
+                    let ci = if rscale < 1.0 { to_color_image(&load::fit(img, ((win[2].max(win[3]) as f32 * rscale).ceil() as u32).max(1))) } else { to_color_image(img) };
+                    drop(cache);
+                    let _ = tx.send(Msg::Zoomed(p, win, rscale, ci));
                     ctx.request_repaint();
                 });
             } else {
@@ -4432,7 +4701,7 @@ impl App {
         let name = std::iter::once(clean.clone()).chain((2..).map(|k| format!("{clean} {k}"))).find(|n| !taken(n)).unwrap();
         crate::write_atomic(&dir.join(format!("{name}.json")), serde_json::to_string_pretty(&p).map_err(|e| e.to_string())?.as_bytes()).map_err(|e| e.to_string())?;
         self.presets.push((name.clone(), p));
-        self.preset_tex.clear();
+        self.drop_looks();
         Ok(name)
     }
 
@@ -7032,6 +7301,10 @@ impl App {
     /// Apply the screen colour setting to every picture shown from now on, and save it.
     fn apply_screen(&mut self) {
         let name = crate::colour::set_screen(&self.colour.screen);
+        // The Before pictures of photos kept decoded were made for the screen as it was.
+        if let Ok(mut k) = self.kept.lock() {
+            *k = Kept::default();
+        }
         if self.colour.screen.profile.trim().is_empty() || self.colour.screen.profile == "srgb" {
             self.status = "Screen colour: sRGB".into();
         } else {
@@ -7044,7 +7317,7 @@ impl App {
         self.rendered = None;
         self.thumbs.clear();
         self.thumb_ready.clear();
-        self.preset_tex.clear();
+        self.drop_looks();
     }
 
     /// Settings that belong to this computer rather than a photo. Screen colour is the only one so far.
@@ -7472,5 +7745,62 @@ mod lr_gap_tests {
         let w = straighten_angle(pos2(0.0, 0.0), pos2(100.0 * 3f32.to_radians().tan(), 100.0)).unwrap();
         assert!((w + 3.0).abs() < 0.01, "{w}");
         assert!(straighten_angle(pos2(0.0, 0.0), pos2(3.0, 2.0)).is_none());
+    }
+}
+
+#[cfg(test)]
+mod kept_tests {
+    use super::*;
+
+    fn photo(px: u32) -> Opened {
+        let img = |n: u32| Arc::new(Rgb32FImage::new(n, 1));
+        Opened { full: img(px), delta: Some(Arc::new(vec![0.0; 4])), preview: img(1), draft: img(1), before: Arc::new(ColorImage::filled([1, 1], Color32::BLACK)), auto_base: [1.0; 3], cam: vec![], warm: None }
+    }
+
+    fn names(k: &Kept) -> Vec<&str> {
+        k.items.iter().map(|(p, ..)| p.to_str().unwrap()).collect()
+    }
+
+    #[test]
+    fn a_kept_photo_comes_back_until_its_file_changes() {
+        let (then, now) = ((None, 10), (None, 11));
+        let mut k = Kept::default();
+        let o = photo(100);
+        k.put("a".into(), then, o.clone(), None);
+        let back = k.get(Path::new("a"), then).expect("kept");
+        assert!(Arc::ptr_eq(&back.full, &o.full), "the same picture, not a copy");
+        assert!(back.delta.is_none(), "a denoise result belongs to the photo's settings, not to the file");
+        assert!(k.has(Path::new("a"), then) && !k.has(Path::new("a"), now) && !k.has(Path::new("b"), then));
+        // The file was written again: the old picture is not it, and is forgotten.
+        assert!(k.get(Path::new("a"), now).is_none());
+        assert!(k.get(Path::new("a"), then).is_none());
+        assert!(k.get(Path::new("b"), then).is_none());
+    }
+
+    #[test]
+    fn the_longest_unused_photos_go_first_and_the_one_on_screen_stays() {
+        let at = (None, 0);
+        let one = photo(100).bytes();
+        let mut k = Kept::default();
+        for name in ["a", "b", "c"] {
+            k.put_within(name.into(), at, photo(100), None, one * 3);
+        }
+        assert_eq!(names(&k), ["c", "b", "a"]);
+        // Opening one makes it the newest.
+        k.get(Path::new("a"), at).unwrap();
+        assert_eq!(names(&k), ["a", "c", "b"]);
+        // One more than fits: the longest unused goes.
+        k.put_within("d".into(), at, photo(100), None, one * 3);
+        assert_eq!(names(&k), ["d", "a", "c"]);
+        // The photo on screen costs nothing here (the app holds it anyway) and stays whatever its age.
+        k.put_within("e".into(), at, photo(100), Some(Path::new("c")), one * 2);
+        assert_eq!(names(&k), ["e", "d", "c"]);
+        // A photo too big to keep is not kept, and pushes nothing out that fits.
+        k.put_within("big".into(), at, photo(1000), Some(Path::new("c")), one * 2);
+        assert_eq!(names(&k), ["e", "d", "c"]);
+        // Putting a photo again replaces it.
+        k.put_within("d".into(), (None, 5), photo(100), Some(Path::new("c")), one * 2);
+        assert_eq!(names(&k), ["d", "e", "c"]);
+        assert!(k.has(Path::new("d"), (None, 5)));
     }
 }
