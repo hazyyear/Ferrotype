@@ -104,10 +104,45 @@ fn turn_in(rows: [&[f32]; 4], t: &mut [Across], lane: usize) {
             x += 4;
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let rows = rows.map(|r| &r[..w]);
+        while x + 4 <= w {
+            // SAFETY: NEON is part of AArch64; the same reads and writes as the x86-64 code above.
+            unsafe {
+                let i = [0, 1, 2, 3].map(|j| rows[j].as_ptr().add(x));
+                let o = t.as_mut_ptr().add(x) as *mut f32;
+                let o = [0, 1, 2, 3].map(|k| o.add(k * LANES + lane));
+                neon_turn4(i, o);
+            }
+            x += 4;
+        }
+    }
     for x in x..w {
         for j in 0..4 {
             t[x][lane + j] = rows[j][x];
         }
+    }
+}
+
+/// A 4 x 4 block turned over with NEON: value `k` of output `j` is value `j` of input `k`. Only moves bits.
+///
+/// # Safety
+/// Each `i[k]` must be readable and each `o[k]` writable for four f32s.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn neon_turn4(i: [*const f32; 4], o: [*mut f32; 4]) {
+    use std::arch::aarch64::*;
+    // SAFETY: the caller's promise; NEON is part of AArch64.
+    unsafe {
+        let (a, b, c, d) = (vld1q_f32(i[0]), vld1q_f32(i[1]), vld1q_f32(i[2]), vld1q_f32(i[3]));
+        // a0 b0 a2 b2, a1 b1 a3 b3, c0 d0 c2 d2, c1 d1 c3 d3
+        let (ab0, ab1, cd0, cd1) = (vtrn1q_f32(a, b), vtrn2q_f32(a, b), vtrn1q_f32(c, d), vtrn2q_f32(c, d));
+        let (ab0, ab1, cd0, cd1) = (vreinterpretq_f64_f32(ab0), vreinterpretq_f64_f32(ab1), vreinterpretq_f64_f32(cd0), vreinterpretq_f64_f32(cd1));
+        vst1q_f32(o[0], vreinterpretq_f32_f64(vtrn1q_f64(ab0, cd0)));
+        vst1q_f32(o[1], vreinterpretq_f32_f64(vtrn1q_f64(ab1, cd1)));
+        vst1q_f32(o[2], vreinterpretq_f32_f64(vtrn2q_f64(ab0, cd0)));
+        vst1q_f32(o[3], vreinterpretq_f32_f64(vtrn2q_f64(ab1, cd1)));
     }
 }
 
@@ -133,6 +168,19 @@ fn turn_out(t: &[Across], lane: usize, rows: &mut [f32], n: usize) {
                 _mm_storeu_ps(o.add(w + x), _mm_movehl_ps(cd_lo, ab_lo));
                 _mm_storeu_ps(o.add(2 * w + x), _mm_movelh_ps(ab_hi, cd_hi));
                 _mm_storeu_ps(o.add(3 * w + x), _mm_movehl_ps(cd_hi, ab_hi));
+            }
+            x += 4;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    if n == 4 {
+        let rows = &mut rows[..4 * w];
+        while x + 4 <= w {
+            // SAFETY: as in the x86-64 code above: four lanes of each of t[x..x + 4] read, x..x + 4 of each row written.
+            unsafe {
+                let i = t.as_ptr().add(x) as *const f32;
+                let o = rows.as_mut_ptr();
+                neon_turn4([0, 1, 2, 3].map(|k| i.add(k * LANES + lane)), [0, 1, 2, 3].map(|j| o.add(j * w + x)));
             }
             x += 4;
         }
@@ -330,9 +378,10 @@ fn turn_rows<'r>(t: &mut [Across], i: usize, n: usize, row: impl Fn(usize) -> &'
 }
 
 /// How many bands a task takes. A task with blurs first works through the two bands above its own to arrive at
-/// its first row with the right sums, so there is one task for each thread and no more.
+/// its first row with the right sums, so there is one task for each thread and no more, except where some cores
+/// are slower efficiency cores (`cpu::tasks_per_thread`).
 fn task_bands(h: usize) -> usize {
-    h.div_ceil(COL_BAND).div_ceil(rayon::current_num_threads().max(1)).max(1)
+    h.div_ceil(COL_BAND).div_ceil(rayon::current_num_threads().max(1) * crate::cpu::tasks_per_thread()).max(1)
 }
 
 /// Which build of a task to run (as in `tone_block`).
@@ -793,7 +842,8 @@ mod tests {
                 }
             }
         }
-        assert!(cases > 1500, "{cases}");
+        // About 750 cases for each build (ARM has only the plain one: NEON is always on there).
+        assert!(cases > 750 * builds().len(), "{cases}");
     }
 
     #[test]

@@ -1,0 +1,90 @@
+# Times the pull request against its base on an Apple Silicon runner (macos-15, Apple Silicon), with the 12 MP test NEF.
+# Both builds run in turn, twice, so that the runner's speed drifting hits both alike. Where the base doesn't
+# build on Apple Silicon (main before this workflow existed), the PR's first commit stands in for it.
+name: Apple Silicon benchmark
+
+on:
+  pull_request:
+    paths: ["src/**", "Cargo.toml", "Cargo.lock", ".github/workflows/bench-apple-silicon.yml"]
+  workflow_dispatch:
+    inputs:
+      base:
+        description: "Commit or branch to compare against"
+        default: main
+
+env:
+  CARGO_TERM_COLOR: always
+  FERROTYPE_GPU: "off"
+
+jobs:
+  bench:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Machine
+        run: |
+          sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+          sysctl hw.nperflevels hw.perflevel0.logicalcpu hw.perflevel1.logicalcpu 2>/dev/null || true
+      - name: Test photo
+        run: curl -sSfL -o "$RUNNER_TEMP/test.nef" https://raw.githubusercontent.com/letmaik/rawpy/main/test/iss030e122639.NEF
+      - name: Build both
+        run: |
+          # The PR's own head (HEAD is GitHub's merge of it into the base).
+          head="${{ github.event.pull_request.head.sha }}"; head=${head:-$(git rev-parse HEAD)}
+          base="${{ github.event.inputs.base || github.event.pull_request.base.sha }}"
+          base=$(git rev-parse -q --verify "origin/$base^{commit}" || git rev-parse --verify "$base^{commit}")
+          build() { # commit, dir
+            git worktree add -f "$2" "$1" >/dev/null
+            (cd "$2" && cargo test --release --locked --no-run --target-dir "$RUNNER_TEMP/t-$(basename "$2")" 2>&1 | tail -1)
+          }
+          if ! build "$base" "$RUNNER_TEMP/base"; then
+            echo "base $base doesn't build on Apple Silicon; using the first commit of this branch"
+            rm -rf "$RUNNER_TEMP/base"; git worktree prune
+            base=$(git rev-list --reverse "$base..$head" | head -1)
+            build "$base" "$RUNNER_TEMP/base"
+          fi
+          build "$head" "$RUNNER_TEMP/head"
+          echo "BASE=$base" >> "$GITHUB_ENV"; echo "HEAD_SHA=$head" >> "$GITHUB_ENV"
+      - name: Run in turn
+        run: |
+          # The base's first round saves each case's output; every later run is checked against it.
+          run() { # name, round
+            (cd "$RUNNER_TEMP/$1" && BENCH_FILE="$RUNNER_TEMP/test.nef" BENCH_OUT="$RUNNER_TEMP/out" BENCH_RUNS=5 cargo test --release --locked --target-dir "$RUNNER_TEMP/t-$1" bench_all -- --ignored --nocapture --test-threads=1 2> "$RUNNER_TEMP/$1-$2.txt" >/dev/null) || true
+          }
+          for round in 1 2; do run base $round; run head $round; done
+      - name: Table
+        run: |
+          python3 - "$RUNNER_TEMP" "$BASE" "$HEAD_SHA" <<'PY' | tee "$RUNNER_TEMP/bench.txt"
+          import re, sys
+          d, base, head = sys.argv[1:]
+          def read(name):
+              best = {}
+              for r in (1, 2):
+                  for line in open(f"{d}/{name}-{r}.txt", errors="replace"):
+                      m = re.match(r"(.{46}) +([\d.]+) ms +\(min +([\d.]+)\) *(.*)", line)
+                      if m:
+                          k = m.group(1).strip(); med, mn = float(m.group(2)), float(m.group(3))
+                          o = best.get(k)
+                          check = m.group(4).strip() if name == "head" else ""
+                          best[k] = (min(med, o[0]), min(mn, o[1]), o[2] if o and o[2] != "identical" else check) if o else (med, mn, check)
+              return best
+          b, h = read("base"), read("head")
+          print(f"Apple Silicon (macos-15 runner): base {base[:7]} against {head[:7]}, median of 5 runs, better of 2 rounds, ms\n")
+          print("| case | base | new | x | output |\n|---|---:|---:|---:|---|")
+          for k in h:
+              if k in b:
+                  print(f"| {k} | {b[k][0]:.3f} | {h[k][0]:.3f} | {b[k][0] / max(h[k][0], 1e-9):.2f} | {h[k][2]} |")
+          PY
+          cat "$RUNNER_TEMP/bench.txt" >> "$GITHUB_STEP_SUMMARY"
+          grep -h "threads" "$RUNNER_TEMP"/head-1.txt "$RUNNER_TEMP"/base-1.txt || true
+          if grep -h "max diff\|SIZE CHANGED\|panicked" "$RUNNER_TEMP"/head-*.txt; then echo "outputs differ"; exit 1; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-apple-silicon
+          path: ${{ runner.temp }}/*.txt
