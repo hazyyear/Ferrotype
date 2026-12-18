@@ -2,8 +2,10 @@
 //! performance cores with slower efficiency cores, and work split into one equal task per thread then waits
 //! for the slowest core.
 
-/// Cores of each kind on this Mac: (performance, efficiency). None where the system doesn't say (not macOS, or
-/// a Mac with one kind of core).
+/// Cores of each kind on this Mac: (fast, efficiency). The system numbers its kinds from the fastest; the last
+/// is the efficiency cores and every kind before it counts as fast (M1 to M4 have two kinds, later chips can
+/// have three, with "super" cores ahead of the performance cores). None where the system doesn't say (not
+/// macOS, or a Mac with one kind of core).
 pub fn core_kinds() -> Option<(usize, usize)> {
     #[cfg(target_os = "macos")]
     {
@@ -11,7 +13,9 @@ pub fn core_kinds() -> Option<(usize, usize)> {
         if levels < 2 {
             return None;
         }
-        return Some((mac::sysctl("hw.perflevel0.logicalcpu")?, mac::sysctl("hw.perflevel1.logicalcpu")?));
+        let count = |l: usize| mac::sysctl(&format!("hw.perflevel{l}.logicalcpu"));
+        let fast = (0..levels - 1).map(count).sum::<Option<usize>>()?;
+        return Some((fast, count(levels - 1)?));
     }
     #[allow(unreachable_code)]
     None

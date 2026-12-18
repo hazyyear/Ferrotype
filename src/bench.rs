@@ -105,7 +105,7 @@ fn bench_all() {
     develop_on_cpu();
     // The app's worker threads (on macOS: on the performance cores first).
     crate::cpu::start_workers();
-    eprintln!("threads {}, cores {:?} (performance, efficiency), {} tasks a thread", rayon::current_num_threads(), crate::cpu::core_kinds(), crate::cpu::tasks_per_thread());
+    eprintln!("threads {}, cores {:?} (fast, efficiency), {} tasks a thread", rayon::current_num_threads(), crate::cpu::core_kinds(), crate::cpu::tasks_per_thread());
     let full = crate::load::load(&file).unwrap();
     eprintln!("{} : {}x{}", file.display(), full.width(), full.height());
     let sc = |img: &Rgb32FImage| img.width() as f32 / full.width() as f32;
