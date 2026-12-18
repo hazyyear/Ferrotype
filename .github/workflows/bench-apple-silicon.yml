@@ -34,16 +34,17 @@ jobs:
         run: curl -sSfL -o "$RUNNER_TEMP/test.nef" https://raw.githubusercontent.com/letmaik/rawpy/main/test/iss030e122639.NEF
       - name: Build both
         run: |
-          head=$(git rev-parse HEAD)
+          # The PR's own head (HEAD is GitHub's merge of it into the base).
+          head="${{ github.event.pull_request.head.sha }}"; head=${head:-$(git rev-parse HEAD)}
           base="${{ github.event.inputs.base || github.event.pull_request.base.sha }}"
-          base=$(git rev-parse "origin/$base" 2>/dev/null || git rev-parse "$base")
+          base=$(git rev-parse -q --verify "origin/$base^{commit}" || git rev-parse --verify "$base^{commit}")
           build() { # commit, dir
             git worktree add -f "$2" "$1" >/dev/null
             (cd "$2" && cargo test --release --locked --no-run --target-dir "$RUNNER_TEMP/t-$(basename "$2")" 2>&1 | tail -1)
           }
           if ! build "$base" "$RUNNER_TEMP/base"; then
             echo "base $base doesn't build on Apple Silicon; using the first commit of this branch"
-            git worktree remove -f "$RUNNER_TEMP/base"
+            rm -rf "$RUNNER_TEMP/base"; git worktree prune
             base=$(git rev-list --reverse "$base..$head" | head -1)
             build "$base" "$RUNNER_TEMP/base"
           fi
