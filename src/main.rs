@@ -38,6 +38,7 @@ mod film;
 mod spectral;
 mod jpeg;
 mod bench;
+mod cpu;
 
 use develop::Params;
 use image::Rgb32FImage;
@@ -1269,6 +1270,7 @@ fn cli_contact(args: &[String]) -> Result<(), String> {
 }
 
 fn main() {
+    cpu::start_workers();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("export") => cli_export(&args[1..]),

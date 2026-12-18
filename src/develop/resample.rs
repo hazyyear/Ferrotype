@@ -257,7 +257,16 @@ fn ask_for(raw: &[f32], p: &Places) {
             }
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    for row in [&p.at[0], &p.at[2]] {
+        // Apple's cache lines hold 128 bytes (ten pixels), so one request for every eight pixels.
+        for l in (0..B).step_by(8) {
+            let a = raw.as_ptr().wrapping_add(row[l] as usize);
+            // SAFETY: PRFM is a hint: it reads nothing the program sees and cannot fault.
+            unsafe { std::arch::asm!("prfm pldl1keep, [{a}]", a = in(reg) a, options(nostack, preserves_flags, readonly)) };
+        }
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let _ = (raw, p);
 }
 

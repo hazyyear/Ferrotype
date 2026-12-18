@@ -816,7 +816,9 @@ impl<'a> Rows<'a> {
 /// a few per thread so that one busy core doesn't hold the others up.
 fn task_rows(h: usize) -> usize {
     let threads = rayon::current_num_threads().max(1);
-    let tasks = threads * (h / (threads * 192)).clamp(1, 4);
+    // At least `cpu::tasks_per_thread` each, for chips whose efficiency cores take longer.
+    let least = crate::cpu::tasks_per_thread();
+    let tasks = threads * (h / (threads * 192)).clamp(least, least.max(4));
     h.div_ceil(tasks).max(32)
 }
 
