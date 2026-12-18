@@ -59,7 +59,7 @@ jobs:
           for round in 1 2; do run base $round; run head $round; done
       - name: Table
         run: |
-          python3 - "$RUNNER_TEMP" "$BASE" "$HEAD_SHA" <<'PY' | tee "$RUNNER_TEMP/bench.txt" >> "$GITHUB_STEP_SUMMARY"
+          python3 - "$RUNNER_TEMP" "$BASE" "$HEAD_SHA" <<'PY' | tee "$RUNNER_TEMP/bench.txt"
           import re, sys
           d, base, head = sys.argv[1:]
           def read(name):
@@ -80,6 +80,7 @@ jobs:
               if k in b:
                   print(f"| {k} | {b[k][0]:.3f} | {h[k][0]:.3f} | {b[k][0] / max(h[k][0], 1e-9):.2f} | {h[k][2]} |")
           PY
+          cat "$RUNNER_TEMP/bench.txt" >> "$GITHUB_STEP_SUMMARY"
           grep -h "threads" "$RUNNER_TEMP"/head-1.txt "$RUNNER_TEMP"/base-1.txt || true
           if grep -h "max diff\|SIZE CHANGED\|panicked" "$RUNNER_TEMP"/head-*.txt; then echo "outputs differ"; exit 1; fi
       - uses: actions/upload-artifact@v4
