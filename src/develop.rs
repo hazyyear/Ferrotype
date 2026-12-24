@@ -1635,8 +1635,21 @@ pub fn remap_marks(old: &Params, new: &mut Params, w: u32, h: u32) {
         let (p, q) = (m.map(x * wf, y * hf), m.map(x * wf + 1.0, y * hf));
         ((q.0 - p.0).powi(2) + (q.1 - p.1).powi(2)).sqrt().max(1e-3)
     };
+    // A step in the frame, from one place to a nearby one, as it is after the change.
+    let step = |c: [f32; 2], d: (f32, f32)| {
+        let (mut c1, mut e) = (c, [c[0] + d.0 / wf, c[1] + d.1 / hf]);
+        for q in [&mut c1, &mut e] {
+            let [x, y] = q;
+            mv(x, y);
+        }
+        ((e[0] - c1[0]) * wf, (e[1] - c1[1]) * hf)
+    };
+    let mirrored = old.flip_h != new.flip_h;
     for s in &mut new.spots {
         let before = mag(&a, s.x, s.y);
+        if mirrored {
+            s.angle = -s.angle;
+        }
         mv(&mut s.x, &mut s.y);
         mv(&mut s.sx, &mut s.sy);
         for q in &mut s.path {
@@ -1667,12 +1680,17 @@ pub fn remap_marks(old: &Params, new: &mut Params, w: u32, h: u32) {
                     mv(x, y);
                 }
             }
-            Shape::Radial { c, rx, ry, .. } => {
-                let before = mag(&a, c[0], c[1]);
+            Shape::Radial { c, rx, ry, angle, .. } => {
+                // The oval turns and stretches with the photo under it: follow its two axes.
+                const FAR: f32 = 8.0;
+                let (sin, cos) = angle.to_radians().sin_cos();
+                let (u, v) = (step(*c, (cos * FAR, sin * FAR)), step(*c, (-sin * FAR, cos * FAR)));
+                (*rx, *ry) = (*rx * u.0.hypot(u.1) / FAR, *ry * v.0.hypot(v.1) / FAR);
+                let turned = u.1.atan2(u.0).to_degrees();
+                // (An oval looks the same half a turn round: the nearer of the two, so that the number stays put.)
+                *angle += (turned - *angle + 90.0).rem_euclid(180.0) - 90.0;
                 let [x, y] = c;
                 mv(x, y);
-                let k = before / mag(&b, c[0], c[1]);
-                (*rx, *ry) = (*rx * k, *ry * k);
             }
             Shape::Brush { dabs } => dabs.iter_mut().for_each(dab),
             _ => {}
@@ -3573,6 +3591,33 @@ mod tests {
         let p1 = b.map(s1.x * w as f32, s1.y * h as f32);
         assert!((p0.0 - p1.0).abs() < 0.05 && (p0.1 - p1.1).abs() < 0.05, "{p0:?} {p1:?}");
         assert!(s1.x != s0.x && s1.r != s0.r);
+    }
+
+    #[test]
+    fn an_oval_mask_turns_and_mirrors_with_the_photo() {
+        let (w, h) = (900, 600);
+        let shape = Shape::Radial { c: [0.35, 0.4], rx: 0.2, ry: 0.05, angle: 25.0, feather: 50.0 };
+        let old = Params { masks: vec![Mask { parts: vec![MaskPart { shape, op: MaskOp::Add, invert: false }], ..Default::default() }], spots: vec![Spot { x: 0.5, y: 0.5, angle: 30.0, ..Default::default() }], ..Default::default() };
+        let weights = |p: &Params| mask_weights(&p.masks[0], p, &Rgb32FImage::new(w, h), (w, h), (0, 0));
+        // The mask as painted, carried through the same change as the photo, is the mask after the change.
+        for (change, turn) in [(Params { flip_h: true, ..old.clone() }, -50.0), (Params { t_rot: 12.0, ..old.clone() }, 12.0)] {
+            let mut new = change.clone();
+            remap_marks(&old, &mut new, w, h);
+            let painted = weights(&old);
+            let carried = geometry(&Rgb32FImage::from_fn(w, h, |x, y| image::Rgb([painted[(y * w + x) as usize]; 3])), &new);
+            let now = weights(&new);
+            let worst = carried.pixels().zip(&now).map(|(a, b)| (a.0[0] - b).abs()).fold(0f32, f32::max);
+            assert!(worst < 0.05, "off by {worst}");
+            let Shape::Radial { angle, .. } = new.masks[0].parts[0].shape else { unreachable!() };
+            assert!((angle - 25.0 - turn).abs() < 0.1, "{angle}");
+            // A cloned patch's own turn is mirrored by a flip, and by nothing else.
+            assert_eq!(new.spots[0].angle, if new.flip_h { -30.0 } else { 30.0 });
+            // And back again.
+            let mut back = Params { flip_h: false, t_rot: 0.0, ..new.clone() };
+            remap_marks(&new, &mut back, w, h);
+            let Shape::Radial { rx, ry, angle, .. } = back.masks[0].parts[0].shape else { unreachable!() };
+            assert!((rx - 0.2).abs() < 1e-3 && (ry - 0.05).abs() < 1e-3 && (angle - 25.0).abs() < 0.1, "{rx} {ry} {angle}");
+        }
     }
 
     #[test]
