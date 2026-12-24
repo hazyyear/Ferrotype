@@ -979,7 +979,7 @@ impl App {
                 });
                 if rejected > 0 && self.folder.is_some() {
                     ui.add_space(8.0);
-                    away = ui.add(egui::Button::new(format!("Move {rejected} reject{} to _rejects", if rejected == 1 { "" } else { "s" })).min_size(vec2(0.0, 32.0)))
+                    away = ui.add(egui::Button::new(format!("Move {rejected} reject{} to _rejects…", if rejected == 1 { "" } else { "s" })).min_size(vec2(0.0, 32.0)))
                         .on_hover_text("Moves the rejected files and their settings into a _rejects folder next to this roll. Nothing is deleted").clicked();
                 }
                 ui.add_space(12.0);
@@ -991,7 +991,7 @@ impl App {
             self.lib_sel = self.files.first().cloned();
         }
         if away {
-            self.move_rejects(ui.ctx());
+            self.choose(menus::Cmd::MoveRejects);
         }
         if first {
             self.cull.end = false;
@@ -1230,8 +1230,8 @@ impl App {
             ui.label(caps("Files"));
             ui.label(RichText::new(format!("Moves {rejects} rejected file{} and their settings into a _rejects folder next to this roll. Nothing is deleted.", if rejects == 1 { "" } else { "s" })).size(11.0).color(TEXT3));
             ui.add_space(4.0);
-            if ui.add(egui::Button::new(format!("Move {rejects} reject{} to _rejects", if rejects == 1 { "" } else { "s" })).min_size(vec2(ui.available_width(), 32.0))).clicked() {
-                self.move_rejects(ui.ctx());
+            if ui.add(egui::Button::new(format!("Move {rejects} reject{} to _rejects…", if rejects == 1 { "" } else { "s" })).min_size(vec2(ui.available_width(), 32.0))).clicked() {
+                self.choose(menus::Cmd::MoveRejects);
             }
         }
     }
