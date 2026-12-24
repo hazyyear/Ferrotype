@@ -259,7 +259,7 @@ impl App {
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     if why.is_some() {
-                        again = primary(ui, "Try again", true).clicked();
+                        again = primary_enter(ui, "Try again", true);
                     }
                     stay = ui.button("Keep the window open").clicked();
                     if ui.button("Quit without saving").on_hover_text("These edits are lost").clicked() {

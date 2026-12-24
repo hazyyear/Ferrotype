@@ -277,7 +277,7 @@ fn run(plan: &Plan, st: &JobState, tick: &dyn Fn()) -> Result<(), String> {
         for (sub, o) in &plan.outs {
             let r = src.clone().map_err(|e| format!("this file can't be read as a photo. It may be damaged, or not all there yet ({e})")).and_then(|(p, img)| caught(|| {
                 let dir = dir.join(sub);
-                std::fs::create_dir_all(&dir).map_err(|e| format!("could not make {}: {e}", dir.display()))?;
+                std::fs::create_dir_all(&dir).map_err(|e| format!("could not make {}: {}", dir.display(), crate::saver::why(&e)))?;
                 let stem = crate::export_name(f, p, o, n);
                 let Some(out) = output_file(&dir, &stem, o.ext, plan.taken, &from, &mine)? else { return Ok(None) };
                 let had = std::fs::metadata(&out).is_ok_and(|m| m.len() > 0);
@@ -1294,7 +1294,7 @@ impl App {
             }
         }, |ui| {
             ui.horizontal(|ui| {
-                if plan.is_some() && primary(ui, "Try these again", true).clicked() {
+                if plan.is_some() && primary_enter(ui, "Try these again", true) {
                     again = true;
                 }
                 if ui.button("Copy the list").clicked() {
