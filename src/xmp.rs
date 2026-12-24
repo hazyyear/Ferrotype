@@ -70,6 +70,9 @@ impl<'a> Doc<'a> {
                 i = close + 1;
             };
             let empty = b.get(end) == Some(&b'/');
+            if empty && b.get(end + 1) != Some(&b'>') {
+                break;
+            }
             let Some(gt) = x.get(end..).and_then(|r| r.find('>')).map(|k| end + k + 1) else { break };
             let name = &x[lt + 1..name_end];
             if top.is_none() && name == "rdf:Description" {
@@ -440,14 +443,11 @@ fn unescape(s: &str) -> String {
     out
 }
 
+/// Text for XML and HTML. Control characters are left out: XML can't hold them, and one pasted into a caption
+/// would make the whole file unreadable to Lightroom.
 pub(crate) fn escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
-}
-
-/// `escape`, leaving out the control characters XML can't hold: one pasted into a caption would make the whole
-/// file unreadable to Lightroom.
-fn escape_xml(s: &str) -> String {
-    escape(s).chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t' | '\r')).collect()
+    let clean: String = s.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t' | '\r')).collect();
+    clean.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
 /// Cut `r` out of `x`, with the white space before it when nothing else is on its line.
@@ -528,7 +528,7 @@ fn set_elem(x: &mut String, name: &str, body: &str) -> bool {
 
 /// Text in several languages: only the default one is ours to change.
 fn set_alt(x: &mut String, name: &str, value: &str) -> bool {
-    let v = escape_xml(value);
+    let v = escape(value);
     let default = {
         let d = Doc::new(x);
         d.elem(name).and_then(|(_, inner)| {
@@ -590,7 +590,7 @@ pub fn update(existing: Option<&str>, p: &Params, before: Option<(&Meta, &Meta)>
         wrote = true;
     }
     if ours.keywords != there.keywords && !keywords {
-        let bag: String = ours.keywords.iter().map(|k| format!("<rdf:li>{}</rdf:li>", escape_xml(k))).collect();
+        let bag: String = ours.keywords.iter().map(|k| format!("<rdf:li>{}</rdf:li>", escape(k))).collect();
         ok &= set_elem(&mut x, "dc:subject", &if bag.is_empty() { String::new() } else { format!("<rdf:Bag>{bag}</rdf:Bag>") });
         drop_from_tree(&mut x, &there.keywords.iter().filter(|k| !ours.keywords.contains(k)).collect::<Vec<_>>());
         wrote = true;
@@ -861,6 +861,9 @@ mod tests {
 
     #[test]
     fn damaged_text_is_read_as_far_as_it_goes_and_left_alone() {
+        // An empty tag with a stray character before its end: writing into it used to panic.
+        let stray = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF><rdf:Description rdf:about=\"\"/\u{FFFD}></rdf:RDF></x:xmpmeta>";
+        assert!(update(Some(stray), &Params { rating: 3, title: "t".into(), ..Default::default() }, None).is_none());
         for x in ["", "<", "<rdf:Description", "<rdf:Description xmp:Rating", "<rdf:Description xmp:Rating=\"3", "<!--", "</", "<rdf:Description><dc:subject><rdf:li>a", "&#x110000;&#;&;&"] {
             let p = parse(x).1;
             assert_eq!(p.keywords.len(), 0, "{x}");

@@ -44,19 +44,138 @@ pub fn sort_photos(files: &mut [std::path::PathBuf]) {
 }
 
 /// Largest picture `load_other` decodes, as f32: 6 GB, room for a 500 MP scan or our biggest panorama (150 MP).
-const MAX_DECODE_BYTES: u64 = 6 << 30;
+pub const MAX_DECODE_BYTES: u64 = 6 << 30;
 
 /// Full-quality decode, linear light.
 pub fn load(path: &Path) -> Result<Rgb32FImage, String> {
     let real = copy_of(path);
     let path = real.as_deref().unwrap_or(path);
-    if is_raw(path) { load_raw(path) } else { load_other(path, true) }
+    if std::fs::metadata(path).map_err(unreadable)?.len() == 0 {
+        return Err("the file is empty".into());
+    }
+    // Some decoders give up on a damaged file by panicking.
+    let img = crate::app::caught(|| if is_raw(path) { load_raw(path) } else { load_other(path, true) })?;
+    if img.is_empty() { Err(damaged("the picture has no size")) } else { Ok(img) }
+}
+
+fn unreadable(e: std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::NotFound { "the file isn't there any more".into() } else { e.to_string() }
+}
+
+/// A decoder's complaint, after what it means.
+fn damaged(e: impl std::fmt::Display) -> String {
+    format!("the file is damaged, or isn't the kind of picture its name says ({e})")
+}
+
+fn raw_error(e: rawler::RawlerError) -> String {
+    match e {
+        rawler::RawlerError::Unsupported { what, make, model, .. } if !make.is_empty() || !model.is_empty() => format!("this kind of RAW file isn't supported yet: {make} {model} ({what})"),
+        rawler::RawlerError::Unsupported { .. } => damaged("no picture found in it"),
+        rawler::RawlerError::DecoderFailed(e) => damaged(e),
+    }
+}
+
+fn picture_error(e: image::ImageError) -> String {
+    use image::ImageError::*;
+    match e {
+        // The file ended early, or its contents made no sense.
+        IoError(e) if matches!(e.kind(), std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::InvalidData) => damaged(e),
+        Decoding(e) => damaged(e),
+        IoError(e) => unreadable(e),
+        Unsupported(e) if matches!(e.format_hint(), image::error::ImageFormatHint::Unknown | image::error::ImageFormatHint::PathExtension(_)) => damaged("no picture found in it"),
+        e => e.to_string(),
+    }
+}
+
+/// Whether a JPEG ends in the middle of its picture: a copy that was cut off. It opens all the same, with the rest
+/// of the picture grey.
+pub fn cut_short(path: &Path) -> bool {
+    let real = copy_of(path);
+    let Ok(b) = std::fs::read(real.as_deref().unwrap_or(path)) else { return false };
+    if !b.starts_with(&[0xff, 0xd8]) {
+        return false;
+    }
+    // Past the segments before the picture, where a thumbnail has an end of its own.
+    let mut at = 2;
+    while let Some(m) = b.get(at..at + 4).filter(|m| m[1] != 0xda) {
+        if m[0] != 0xff {
+            return false;
+        }
+        at += if m[1] == 0xff { 1 } else { 2 + u16::from_be_bytes([m[2], m[3]]) as usize };
+    }
+    !b.get(at..).unwrap_or(&[]).windows(2).rev().any(|w| w == [0xff, 0xd9])
+}
+
+/// A damaged RAW whose header claims a tag or a picture of many gigabytes ended the app: rawler reserves the
+/// memory before it looks for the data. So did one whose list of directories leads back to its start, which rawler
+/// follows until the memory is full. This walks the TIFF directories most RAW formats are made of, as rawler does,
+/// and refuses what can't be real. Other formats pass.
+fn plausible(b: &[u8]) -> Result<(), String> {
+    let le = match b.get(..2) { Some(b"II") => true, Some(b"MM") => false, _ => return Ok(()) };
+    let u16_ = |i: usize| b.get(i..i + 2).map(|v| if le { u16::from_le_bytes([v[0], v[1]]) } else { u16::from_be_bytes([v[0], v[1]]) } as u64);
+    let u32_ = |i: usize| b.get(i..i + 4).map(|v| if le { u32::from_le_bytes([v[0], v[1], v[2], v[3]]) } else { u32::from_be_bytes([v[0], v[1], v[2], v[3]]) } as u64);
+    // Checks one directory; returns the ones its tags point at and the one that follows it.
+    let directory = |at: usize| -> Result<(Vec<u64>, u64), String> {
+        let Some(n) = u16_(at) else { return Ok((vec![], 0)) };
+        let mut inner = vec![];
+        let (mut w, mut h) = (0, 0);
+        for i in 0..n as usize {
+            let e = at + 2 + i * 12;
+            let (Some(tag), Some(kind), Some(count), Some(long)) = (u16_(e), u16_(e + 2), u32_(e + 4), u32_(e + 8)) else { break };
+            let size = match kind { 3 | 8 => 2, 4 | 9 | 11 => 4, 5 | 10 | 12 => 8, _ => 1 };
+            if count * size > (4 << 30) {
+                return Err(damaged(format!("tag {tag} claims {} GB", (count * size) >> 30)));
+            }
+            // The first value, which is in the tag itself when they all fit there.
+            let first = if count * size <= 4 { e + 8 } else { long as usize };
+            let value = match kind { 3 => u16_(first), 4 => u32_(first), _ => None }.unwrap_or(0);
+            match tag {
+                256 => w = w.max(value),
+                257 => h = h.max(value),
+                // The other pictures in the file, and the EXIF and GPS directories.
+                330 | 34665 | 34853 if kind == 4 => inner.extend((0..count.min(256) as usize).filter_map(|k| u32_(first + k * 4))),
+                _ => {}
+            }
+        }
+        if w * h * 12 > MAX_DECODE_BYTES {
+            return Err(format!("{w} × {h} px is too big to open"));
+        }
+        Ok((inner, u32_(at + 2 + n as usize * 12).unwrap_or(0)))
+    };
+    let mut at = u32_(4).unwrap_or(0);
+    let mut seen = vec![];
+    while at != 0 {
+        if seen.contains(&at) {
+            return Err(damaged("its contents go round in a circle"));
+        }
+        seen.push(at);
+        let (inner, next) = directory(at as usize)?;
+        for i in inner {
+            directory(i as usize)?;
+        }
+        at = next;
+    }
+    Ok(())
+}
+
+/// A RAW file for its thumbnail or its details, which are a small part of it.
+pub(crate) fn raw_source(path: &Path) -> Result<RawSource, String> {
+    let src = RawSource::new(path).map_err(unreadable)?;
+    plausible(&src).map(|()| src)
+}
+
+/// A whole RAW file, read into memory: a file mapped into it, as `raw_source` does, ends the app when a card is
+/// pulled out or another program shortens the file halfway through a decode.
+fn whole_raw(path: &Path) -> Result<RawSource, String> {
+    let b = std::fs::read(path).map_err(unreadable)?;
+    plausible(&b)?;
+    Ok(RawSource::new_from_shared_vec(b.into()).with_path(path))
 }
 
 fn load_raw(path: &Path) -> Result<Rgb32FImage, String> {
-    let src = RawSource::new(path).map_err(|e| e.to_string())?;
-    let dec = rawler::get_decoder(&src).map_err(|e| e.to_string())?;
-    let raw = dec.raw_image(&src, &RawDecodeParams::default(), false).map_err(|e| e.to_string())?;
+    let src = whole_raw(path)?;
+    let dec = rawler::get_decoder(&src).map_err(raw_error)?;
+    let raw = dec.raw_image(&src, &RawDecodeParams::default(), false).map_err(raw_error)?;
     let orient = Orientation::from_exif(raw.orientation.to_u16() as u8).unwrap_or(Orientation::NoTransforms);
     // Our own demosaicing (RCD, X-Trans) and colour where we handle the sensor; rawler's develop otherwise.
     if let Some(img) = crate::demosaic::develop(&raw) {
@@ -73,15 +192,15 @@ fn load_raw(path: &Path) -> Result<Rgb32FImage, String> {
 }
 
 fn load_other(path: &Path, linearize: bool) -> Result<Rgb32FImage, String> {
-    if crate::heif::EXT.contains(&ext(path).as_str()) {
-        return crate::heif::load(path).map(|r| r.0);
+    if crate::heif::is(path) {
+        return crate::heif::load(path).map(|r| r.0).map_err(|e| if e.starts_with("Invalid input") { damaged(e) } else { e });
     }
     jxl_hook();
-    let mut r = ImageReader::open(path).map_err(|e| e.to_string())?.with_guessed_format().map_err(|e| e.to_string())?;
+    let mut r = ImageReader::open(path).map_err(unreadable)?.with_guessed_format().map_err(unreadable)?;
     // The default 512 MB cap refuses our own panoramas and HDR merges, so the size is checked here instead: with
     // no check, a damaged file whose header claims 60,000 × 60,000 px aborted the whole app reserving 21 GB.
     r.no_limits();
-    let mut dec = r.into_decoder().map_err(|e| e.to_string())?;
+    let mut dec = r.into_decoder().map_err(picture_error)?;
     let (w, h) = dec.dimensions();
     // What it takes once decoded and turned into f32 RGB (12 bytes a pixel), the larger of the two.
     if w as u64 * h as u64 * dec.color_type().bytes_per_pixel().max(12) as u64 > MAX_DECODE_BYTES {
@@ -89,7 +208,7 @@ fn load_other(path: &Path, linearize: bool) -> Result<Rgb32FImage, String> {
     }
     let orient = dec.orientation().unwrap_or(Orientation::NoTransforms);
     let icc = dec.icc_profile().ok().flatten();
-    let mut img = DynamicImage::from_decoder(dec).map_err(|e| e.to_string())?;
+    let mut img = DynamicImage::from_decoder(dec).map_err(picture_error)?;
     img.apply_orientation(orient);
     let hdr = matches!(img, DynamicImage::ImageRgb32F(_) | DynamicImage::ImageRgba32F(_));
     let eight_bit = matches!(img, DynamicImage::ImageRgb8(_) | DynamicImage::ImageRgba8(_) | DynamicImage::ImageLuma8(_) | DynamicImage::ImageLumaA8(_));
@@ -142,7 +261,7 @@ fn jxl_hook() {
 
 /// The EXIF block (TIFF structure) of a non-RAW file, for lens detection.
 pub fn exif_block(path: &Path) -> Option<Vec<u8>> {
-    if crate::heif::EXT.contains(&ext(path).as_str()) {
+    if crate::heif::is(path) {
         return crate::heif::exif(path);
     }
     jxl_hook();
@@ -162,7 +281,7 @@ pub fn orientation(path: &Path) -> u16 {
     }
     let read = || {
         if is_raw(path) {
-            let src = RawSource::new(path).ok()?;
+            let src = raw_source(path).ok()?;
             return rawler::get_decoder(&src).ok()?.raw_metadata(&src, &RawDecodeParams::default()).ok()?.exif.orientation;
         }
         Orientation::from_exif_chunk(&exif_block(path)?).map(|o| o.to_exif() as u16)
@@ -220,10 +339,13 @@ pub fn embedded_xmp(path: &Path) -> Option<String> {
 
 /// The JPEG a camera stores inside a RAW file (its own rendering), or a smaller thumbnail.
 fn embedded_preview(path: &Path) -> Option<DynamicImage> {
-    let src = RawSource::new(path).ok()?;
-    let dec = rawler::get_decoder(&src).ok()?;
-    let p = RawDecodeParams::default();
-    dec.preview_image(&src, &p).ok().flatten().or_else(|| dec.thumbnail_image(&src, &p).ok().flatten())
+    let read = || {
+        let src = raw_source(path).ok()?;
+        let dec = rawler::get_decoder(&src).ok()?;
+        let p = RawDecodeParams::default();
+        dec.preview_image(&src, &p).ok().flatten().or_else(|| dec.thumbnail_image(&src, &p).ok().flatten())
+    };
+    std::panic::catch_unwind(read).ok().flatten()
 }
 
 /// Fast small decode for thumbnails: the embedded JPEG preview for RAW files when there is one.
@@ -518,13 +640,17 @@ pub fn raw_stats(path: &Path) -> Option<RawStats> {
     if !is_raw(path) {
         return None;
     }
-    let src = RawSource::new(path).ok()?;
-    let raw = rawler::get_decoder(&src).ok()?.raw_image(&src, &RawDecodeParams::default(), false).ok()?;
+    let src = whole_raw(path).ok()?;
+    let decode = || rawler::get_decoder(&src).ok()?.raw_image(&src, &RawDecodeParams::default(), false).ok();
+    let raw = std::panic::catch_unwind(std::panic::AssertUnwindSafe(decode)).ok().flatten()?;
     let RawPhotometricInterpretation::Cfa(cfg) = &raw.photometric else { return None };
     let RawImageData::Integer(data) = &raw.data else { return None };
     let white = *raw.whitelevel.0.first()? as f32;
     let black = raw.blacklevel.levels.first().map(|r| r.as_f32()).unwrap_or(0.0);
     let (w, h) = (raw.width, raw.height);
+    if data.len() < w * h {
+        return None;
+    }
     let mut bins = [[0f32; 128]; 3];
     let (mut clip, mut count) = ([0u64; 3], [0u64; 3]);
     // Bin of each level (gamma 2.2, 128 bins), looked up instead of a powf per sample.
@@ -606,6 +732,61 @@ mod tests {
         assert!(load(&f).is_err_and(|e| e.contains("too big")));
         assert!(load_quick(&f, 320).is_err());
         std::fs::remove_file(&f).unwrap();
+    }
+
+    #[test]
+    fn damaged_files_say_so() {
+        let dir = std::env::temp_dir().join(format!("ferrotype-broken-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, b: &[u8]| {
+            let f = dir.join(name);
+            std::fs::write(&f, b).unwrap();
+            f
+        };
+        for name in ["a.jpg", "a.NEF", "a.tif", "a.heic", "a.jxl", "a.png"] {
+            assert_eq!(load(&file(name, b"")).unwrap_err(), "the file is empty", "{name}");
+            let text = file(name, b"this is a text file with a new name");
+            assert!(load(&text).unwrap_err().starts_with("the file is damaged, or isn't"), "{name}");
+            assert!(load_quick(&text, 64).is_err() && crate::lens::shot(&text).is_none(), "{name}");
+        }
+        assert!(load(&dir.join("gone.jpg")).unwrap_err().contains("isn't there"));
+
+        // A DNG whose first tag claims 4 billion numbers, and one that is 4 billion lines high: both used to end
+        // the app when rawler reserved the memory.
+        let dng = |tags: &[[u32; 4]]| {
+            let mut b = b"II*\0\x08\0\0\0".to_vec();
+            b.extend((tags.len() as u16).to_le_bytes());
+            for [tag, kind, count, value] in tags {
+                b.extend((*tag as u16).to_le_bytes());
+                b.extend((*kind as u16).to_le_bytes());
+                b.extend(count.to_le_bytes());
+                b.extend(value.to_le_bytes());
+            }
+            b.extend([0; 64]);
+            b
+        };
+        let f = file("tag.dng", &dng(&[[256, 4, 1, 128], [257, 4, 0xff00_0001, 96]]));
+        assert!(load(&f).unwrap_err().contains("claims 15 GB"));
+        let f = file("high.dng", &dng(&[[256, 4, 1, 128], [257, 4, 1, 0xff00_0001]]));
+        assert!(load(&f).unwrap_err().contains("too big") && load_quick(&f, 64).is_err() && raw_stats(&f).is_none());
+        // The height given as many numbers, and a list of directories that leads back to its start.
+        let mut long = dng(&[[256, 4, 1, 128], [257, 4, 2, 40]]);
+        long[40..44].copy_from_slice(&[0xff; 4]);
+        assert!(plausible(&long).unwrap_err().contains("too big"));
+        let mut round = dng(&[[256, 4, 1, 128], [257, 4, 1, 96]]);
+        assert!(plausible(&round).is_ok());
+        round[34] = 8;
+        assert!(load(&file("round.dng", &round)).unwrap_err().contains("circle"));
+
+        // Half a JPEG opens, and is known to be half.
+        let mut jpg = vec![];
+        image::RgbImage::from_fn(200, 200, |x, y| image::Rgb([x as u8, y as u8, (x * y) as u8])).write_to(&mut std::io::Cursor::new(&mut jpg), image::ImageFormat::Jpeg).unwrap();
+        let (whole, half) = (file("whole.jpg", &jpg), file("half.jpg", &jpg[..jpg.len() / 2]));
+        assert!(load(&whole).is_ok() && load(&half).is_ok());
+        assert!(!cut_short(&whole) && cut_short(&half) && !cut_short(&dir.join("a.png")));
+        // A JPEG that was named .heic on its way here.
+        assert!(load(&file("phone.heic", &jpg)).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

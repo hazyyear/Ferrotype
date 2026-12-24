@@ -6,7 +6,13 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::Path;
 use std::sync::OnceLock;
 
-pub const EXT: &[&str] = &["heic", "heif", "hif", "avif"];
+/// Whether libheif reads this file: by what is in it, since photos sent from phones often carry the wrong ending
+/// (a HEIC called .jpg, a JPEG called .heic).
+pub fn is(path: &Path) -> bool {
+    use std::io::Read;
+    let mut b = [0u8; 12];
+    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut b)).is_ok() && &b[4..8] == b"ftyp"
+}
 
 #[repr(C)]
 struct HeifError {

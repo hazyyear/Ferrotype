@@ -76,7 +76,7 @@ pub fn parse_time(s: &str) -> Option<i64> {
 fn attr(tag: &str, name: &str) -> Option<f64> {
     let i = tag.find(&format!("{name}="))? + name.len() + 1;
     let q = tag[i..].chars().next()?;
-    let rest = &tag[i + 1..];
+    let rest = &tag[i + q.len_utf8()..];
     rest[..rest.find(q)?].trim().parse().ok()
 }
 
@@ -108,10 +108,12 @@ pub fn parse_gpx(xml: &str) -> Vec<Point> {
 }
 
 pub fn read_gpx(path: &Path) -> Result<Vec<Point>, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let pts = parse_gpx(&text);
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    // Some loggers write place names in an older encoding: only the numbers matter here.
+    let text = std::fs::read(path).map_err(|e| format!("{name}: {e}"))?;
+    let pts = parse_gpx(&String::from_utf8_lossy(&text));
     if pts.is_empty() {
-        return Err("no timed track points in this file".into());
+        return Err(format!("{name} has no track points with a time"));
     }
     Ok(pts)
 }
@@ -198,6 +200,14 @@ mod tests {
         assert_eq!(parse_time("2000-01-01T02:00:00+02:00"), Some(0));
         assert_eq!(parse_time("1999-12-31T23:30:00.5-00:30"), Some(0));
         assert_eq!(civil_seconds(2026, 5, 4, 10, 0, 0) - civil_seconds(2026, 5, 3, 10, 0, 0), 86400);
+    }
+
+    #[test]
+    fn a_damaged_track_is_read_as_far_as_it_goes() {
+        // A byte that isn't UTF-8 where a quote should be (read_gpx puts U+FFFD there) used to end the app.
+        assert!(parse_gpx("<trkpt lat=\u{FFFD}38.7\" lon=\"-9.1\"><time>2024-05-06T08:00:00Z</time></trkpt>").is_empty());
+        assert!(parse_gpx("<trkpt lat=\"38.7\" lon=\"-9.1\"><time>2024-05-0\u{FFFD}T08:00:00Z</time></trkpt>").is_empty());
+        assert!(parse_gpx("<trkpt lat=").is_empty());
     }
 
     #[test]
