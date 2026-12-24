@@ -2,15 +2,17 @@
 use crate::develop::{self, HUE_CENTERS, Params, hue_rotate, luma, wb_gains};
 
 mod masks;
+mod print;
 mod scan_view;
 mod scanner_view;
+mod settings;
 use masks::{Draw, MaskUi};
 use scan_view::ScanUi;
 use crate::load::{self, linear_to_srgb};
 use crate::negative::{self, Kind, Look, STOCKS};
 use crate::widgets::*;
 use crate::keys::{self, Keymap};
-use crate::{ExportOpts, save_contact_sheets, denoise, import_xmp_preset, params_for, read_params, scan, write_export, write_params};
+use crate::{ExportOpts, denoise, import_xmp_preset, params_for, read_params, scan, write_export, write_params};
 use eframe::egui;
 use egui::{Align, Align2, Color32, ColorImage, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2};
 use image::Rgb32FImage;
@@ -28,8 +30,6 @@ const RIGHT_W: f32 = 360.0;
 const THUMB_KEEP: usize = 600;
 /// Undo steps kept per photo.
 const HISTORY_MAX: usize = 200;
-/// The thumbnail cache on disk is trimmed to this at start-up (about 50,000 thumbnails).
-const THUMB_CACHE_MAX: u64 = 1 << 30;
 
 #[derive(PartialEq, Clone, Copy)]
 enum Module {
@@ -680,9 +680,8 @@ pub struct App {
     export_sel: Vec<PathBuf>,
     /// Which one-click sets (Instagram, Story, Portfolio) to make.
     export_sets: [bool; 3],
-    /// Saved export presets, and the name being typed to save one.
+    /// Saved export presets.
     export_presets: Vec<crate::ExportPreset>,
-    export_preset_name: String,
     /// The photographer's details (Settings › Your details), written into exports.
     rights: crate::output::Rights,
     /// The Library's title and caption fields, and which photo they belong to.
@@ -701,6 +700,9 @@ pub struct App {
     ai_busy: bool,
     tx: mpsc::Sender<Msg>,
     rx: mpsc::Receiver<Msg>,
+    /// Print: the dialog, what it remembers, and the work running behind it. Settings that belong to this computer.
+    print: print::PrintUi,
+    prefs: settings::SettingsUi,
 }
 
 pub fn run(start: Option<PathBuf>) -> eframe::Result {
@@ -711,13 +713,15 @@ pub fn run(start: Option<PathBuf>) -> eframe::Result {
     crate::gpu::warm_up();
     std::thread::spawn(|| {
         if let Some(d) = crate::keys::dirs_cache() {
-            crate::keys::trim_cache(&d.join("thumbs"), THUMB_CACHE_MAX);
+            crate::keys::trim_cache(&d.join("thumbs"), settings::Prefs::load().thumbs_max());
         }
     });
     eframe::run_native("Ferrotype", opts, Box::new(move |cc| {
         install_style(&cc.egui_ctx);
         let mut app = App::new();
         crate::colour::set_screen(&app.colour.screen);
+        app.restore_print();
+        app.prefs.start(&cc.egui_ctx);
         if !app.colour.printer.is_empty() {
             app.load_printer();
         }
@@ -1115,11 +1119,12 @@ impl App {
             stock_tab: 0, mixer_tab: 0, open: [true, false, false, false, false, false, false, false, false, false, false, false, false, false, false], tool: Tool::None,
             zoom: None, curve_chan: 0, curve_grab: None, curve_big: false, samples: vec![], target_mode: 0, target_hit: None, rename_dlg: None, paste_groups: develop::paste_defaults(), paste_dlg: None, import_dlg: None, import_busy: false, geo_dlg: None, mask_ui: MaskUi::default(), chart: ChartUi::new(), profiles: crate::calib::saved(), dcps: (None, vec![]),
             crop_grab: None, crop_aspect: 0, crop_guide: 0, crop_custom: [5.0, 7.0], crop_portrait: false, straighten: false, straighten_line: None, guided: false, guides: vec![], spot_size: 2.0, heal_mode: 0, spot_sel: None, heal_drag: None, view_map: [1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0], photo_wh: [1.0, 1.0],
-            export: ExportOpts::load(), editors: crate::editors::all(), edit_watch: vec![], edit_watch_at: 0.0, export_dialog: None, export_sel: vec![], export_sets: [false; 3], export_presets: crate::ExportPreset::load_all(), export_preset_name: String::new(), rights: crate::output::Rights::load(), info_text: (None, String::new(), String::new()), keymap: Keymap::load(), roll_open: false, keys_open: false, keys_query: String::new(), settings_open: false, colour: crate::colour::Settings::load(), printer: None, binding: None, picking_wb: false,
+            export: ExportOpts::load(), editors: crate::editors::all(), edit_watch: vec![], edit_watch_at: 0.0, export_dialog: None, export_sel: vec![], export_sets: [false; 3], export_presets: crate::ExportPreset::load_all(), rights: crate::output::Rights::load(), info_text: (None, String::new(), String::new()), keymap: Keymap::load(), roll_open: false, keys_open: false, keys_query: String::new(), settings_open: false, colour: crate::colour::Settings::load(), printer: None, binding: None, picking_wb: false,
             thumb_due: false, lens_query: String::new(), lib_multi: vec![], pano_busy: false, pano_warp: false,
             watch: false, watch_open: true, watch_apply: false, watch_at: 0.0, watch_sizes: Default::default(), wipe: 0.5, wipe_tex: None,
             cull: Default::default(), scan: ScanUi::default(), ai_busy: false, tx, rx, roll: Default::default(), roll_dir: None,
             search: Default::default(), search_gen: 0, search_busy: false, collections: crate::library::load(), collection: None, new_coll: None, kw_text: String::new(),
+            print: Default::default(), prefs: Default::default(),
         }
     }
 
@@ -1571,6 +1576,7 @@ impl App {
                     Ok((out, name)) => {
                         self.status = format!("Opened {} in {name}. Save it there and it updates here", out.file_name().unwrap_or_default().to_string_lossy());
                         let t = std::fs::metadata(&out).and_then(|m| m.modified()).ok();
+                        self.edit_watch.retain(|(f, _)| *f != out);
                         self.edit_watch.push((out.clone(), t));
                         if let Some(d) = self.folder.clone()
                             && out.parent() == Some(d.as_path())
@@ -2131,109 +2137,6 @@ impl App {
         };
     }
 
-    fn export_current(&mut self) {
-        let (Some(photo), Some(cur)) = (&self.photo, &self.current) else { return };
-        let stem = crate::export_stem(cur);
-        let ext = self.export.ext;
-        // A JPEG/PNG/TIFF source would be offered its own name: suggest "-edit" so one click can't replace it.
-        let stem = if self.export.name.trim().is_empty() { stem } else {
-            let shot = crate::export_shot(cur);
-            let roll = if self.export.roll.trim().is_empty() { crate::roll::for_photo(cur).map(|r| r.0.roll).unwrap_or_default() } else { self.export.roll.clone() };
-            crate::output::file_name(&self.export.name, cur, 1, &roll, &self.params, &shot)
-        };
-        let name = if load::is_raw(load::copy_of(cur).as_deref().unwrap_or(cur)) || !self.export.name.trim().is_empty() { format!("{stem}.{ext}") } else { format!("{stem}-edit.{ext}") };
-        let Some(mut out) = rfd::FileDialog::new().set_file_name(name).add_filter(ext.to_uppercase(), &[ext]).save_file() else { return };
-        // Some save dialogs (GTK) don't add the extension; the format is chosen from it, so a TIFF would
-        // otherwise come out as a JPEG.
-        if out.extension().is_none() {
-            out.set_extension(ext);
-            if out.exists() {
-                // The dialog only asked about replacing the name without the extension.
-                self.status = format!("{} already exists: print again under another name", out.file_name().unwrap_or_default().to_string_lossy());
-                return;
-            }
-        }
-        // A virtual copy (`IMG.jpg.copy2`) is no file of its own: the frame it shows is the original.
-        let orig_file = load::copy_of(cur).unwrap_or_else(|| cur.clone());
-        if out.canonicalize().ok() == orig_file.canonicalize().ok() {
-            self.status = "Pick a different name, because that one belongs to the original frame".into();
-            return;
-        }
-        let (orig, delta, params, tx, o, cur) = (photo.orig.clone(), photo.delta.clone(), self.params.clone(), self.tx.clone(), self.export.clone(), cur.clone());
-        self.status = "Printing…".into();
-        std::thread::spawn(move || {
-            let r = caught(|| {
-                let base = scan::prepare_ir((*orig).clone(), &cur, &params);
-                let src = match (&delta, params.ai_nr > 0.0) {
-                    (Some(d), true) => Ok(denoise::apply_delta(&base, d, params.ai_nr / 100.0)),
-                    (None, true) => denoise::prepare(base, &cur, &params),
-                    _ => Ok(base),
-                };
-                src.and_then(|src| write_export(&src, &params, &o, &out, &cur))
-            });
-            let _ = tx.send(Msg::Status(match r { Ok(()) => format!("Printed {}", out.file_name().unwrap_or_default().to_string_lossy()), Err(e) => format!("Print failed: {e}") }));
-        });
-    }
-
-    fn export_all(&mut self) {
-        let Some(dir) = rfd::FileDialog::new().set_title("Print frames to…").pick_folder() else { return };
-        self.commit();
-        // Each photo with the folder it goes into: subfolders mirrored when asked for.
-        let jobs: Vec<(PathBuf, PathBuf)> = match (&self.folder, self.export_sel.is_empty() && self.export.tree) {
-            // Rejected frames stay out, as they do from every other export.
-            (Some(src), true) => crate::photos_under(src).into_iter().filter(|(_, f)| read_params(f).is_none_or(|p| p.flag >= 0)).map(|(rel, f)| (dir.join(rel), f)).collect(),
-            _ => self.print_frames().into_iter().map(|f| (dir.clone(), f)).collect(),
-        };
-        let files: Vec<PathBuf> = jobs.iter().map(|j| j.1.clone()).collect();
-        let (tx, o) = (self.tx.clone(), self.export.clone());
-        std::thread::spawn(move || {
-            let done = std::sync::atomic::AtomicUsize::new(0);
-            // One photo at a time: each render already uses every core, and parallel full-size renders
-            // of 45 MP RAWs need several GB each.
-            // (The next photo is read while this one is encoded, which leaves most cores idle: `export_sources`.)
-            let failed: Vec<String> = crate::export_sources(&files, |_, _| {}, |i, f, src| {
-                let out = &jobs[i].0;
-                let r = caught(|| std::fs::create_dir_all(out).map_err(|e| e.to_string()).and_then(|_| crate::export_prepared(f, &src?, out, &o, i + 1)));
-                let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                let _ = tx.send(Msg::Status(format!("Printed {n}/{}", files.len())));
-                r.err().map(|e| format!("{}: {e}", f.display()))
-            }).into_iter().flatten().collect();
-            let _ = tx.send(Msg::Status(if failed.is_empty() { format!("Printed {} frames", files.len()) } else { format!("{} failed, first: {}", failed.len(), failed[0]) }));
-        });
-    }
-
-    /// One click, several destinations: each chosen set (Instagram 4:5, Story 9:16, Portfolio 2048 px) into its own
-    /// subfolder, for this photo, the library selection or the whole folder.
-    fn export_set_files(&mut self, files: Vec<PathBuf>) {
-        let Some(dir) = rfd::FileDialog::new().set_title("Print sets to…").pick_folder() else { return };
-        self.commit();
-        let sets: Vec<_> = crate::output::SETS.iter().zip(self.export_sets).filter(|(_, on)| *on).map(|(s, _)| *s).collect();
-        let (tx, base) = (self.tx.clone(), self.export.clone());
-        std::thread::spawn(move || {
-            let total = files.len() * sets.len();
-            let mut failed = 0;
-            let mut done = 0;
-            let targets: Vec<Option<(PathBuf, ExportOpts)>> = sets.iter().map(|(name, canvas, long, q)| {
-                let sub = dir.join(name.to_lowercase());
-                std::fs::create_dir_all(&sub).ok()?;
-                Some((sub, ExportOpts { ext: "jpg", hdr: false, canvas: *canvas, long_edge: *long, quality: *q, print: [0.0, 0.0, 300.0], ..base.clone() }))
-            }).collect();
-            // Photo by photo, each decoded once for all its sets (it was decoded again for every set).
-            crate::export_sources(&files, |_, _| {}, |i, f, src| {
-                for t in &targets {
-                    let ok = match (t, &src) {
-                        (Some((sub, o)), Ok(src)) => caught(|| crate::export_prepared(f, src, sub, o, i + 1)).is_ok(),
-                        _ => false,
-                    };
-                    failed += !ok as usize;
-                    done += 1;
-                    let _ = tx.send(Msg::Status(format!("Printed {done}/{total}")));
-                }
-            });
-            let _ = tx.send(Msg::Status(if failed == 0 { format!("Printed {total} files into {} folders", sets.len()) } else { format!("{failed} of {total} prints failed") }));
-        });
-    }
-
     /// Apply `f` to every other photo's saved settings in the folder.
     /// On a thread: a cloud or network folder of a thousand frames is thousands of slow file operations.
     fn sync_folder(&mut self, f: impl Fn(&Params) -> Params + Send + Sync + 'static) {
@@ -2584,243 +2487,6 @@ impl App {
     }
 
     /// Export settings: format, size and quality, then the file or folder dialog.
-    fn export_window(&mut self, ctx: &egui::Context) {
-        let Some(all) = self.export_dialog else { return };
-        let mut go = false;
-        let n = if all { self.print_frames().len() } else { 1 };
-        // Print here means a file (JPEG, TIFF, PNG), not paper: the title says so, since the Proof menu talks about printers.
-        let title = if !all { "Print to file".to_string() } else { format!("Print {n} frame{} to files", if n == 1 { "" } else { "s" }) };
-        let open = dialog(ctx, "print", &title, 320.0, |ui| {
-                // The settings scroll; the note and the Print button below them stay in view.
-                let max_h = (ui.ctx().content_rect().height() - 300.0).max(160.0);
-                fit_scroll(ui, "print_body", max_h, |ui| {
-                ui.spacing_mut().item_spacing.y = 8.0;
-                // Saved presets: pick one to use its settings, or save these under a name.
-                ui.horizontal(|ui| {
-                    ui.label(caps("Preset"));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let cur = self.export_presets.iter().position(|x| x.opts() == self.export && x.ext == self.export.ext);
-                        if let Some(i) = cur
-                            && small_action(ui, "Delete", false).on_hover_text("Delete this preset").clicked()
-                        {
-                            self.export_presets.remove(i);
-                            if let Err(e) = crate::ExportPreset::save_all(&self.export_presets) {
-                                self.status = format!("Could not save presets: {e}");
-                            }
-                        }
-                        let shown = cur.map_or("Choose…".to_string(), |i| self.export_presets[i].name.clone());
-                        egui::ComboBox::from_id_salt("export_preset").width(ui.available_width() - 8.0).selected_text(shown).show_ui(ui, |ui| {
-                            if self.export_presets.is_empty() {
-                                ui.label(RichText::new("No presets yet. Save the settings below with a name.").size(11.5).color(TEXT3));
-                            }
-                            for x in &self.export_presets {
-                                if picked(ui, false, &x.name).clicked() {
-                                    self.export = x.opts();
-                                }
-                            }
-                        });
-                    });
-                });
-                let o = &mut self.export;
-                ui.label(caps("Format"));
-                let exts = ["jpg", "tif", "png"];
-                let mut i = exts.iter().position(|e| *e == o.ext).unwrap_or(0);
-                segmented(ui, &mut i, &["JPEG", "TIFF 16-bit", "PNG"]);
-                o.ext = exts[i];
-                ui.label(caps("Size"));
-                let sizes = [0, 4096, 2048, 1080];
-                let printing = o.print[0] > 0.0;
-                let custom = o.short_edge > 0 || o.megapixels > 0.0 || !sizes.contains(&o.long_edge);
-                let mut j = if printing { 5 } else if custom { 4 } else { sizes.iter().position(|v| *v == o.long_edge).unwrap_or(0) };
-                segmented(ui, &mut j, &["Full", "4096", "2048", "1080", "Custom", "Paper"]);
-                if j == 4 {
-                    o.print[0] = 0.0;
-                    // Custom: long edge, short edge or megapixels, typed in.
-                    let mut by = if o.short_edge > 0 { 1 } else if o.megapixels > 0.0 { 2 } else { 0 };
-                    let was = by;
-                    segmented(ui, &mut by, &["Long edge", "Short edge", "Megapixels"]);
-                    if by != was || !custom {
-                        let px = [o.long_edge, o.short_edge].into_iter().find(|v| *v > 0 && !sizes.contains(v)).unwrap_or(3000);
-                        (o.long_edge, o.short_edge, o.megapixels) = match by { 1 => (0, px.min(20000), 0.0), 2 => (0, 0, 12.0), _ => (px.max(1), 0, 0.0) };
-                    }
-                    ui.horizontal(|ui| {
-                        match by {
-                            1 => { ui.add(egui::DragValue::new(&mut o.short_edge).range(16..=60000).speed(10).suffix(" px")); }
-                            2 => { ui.add(egui::DragValue::new(&mut o.megapixels).range(0.1..=400.0).speed(0.1).max_decimals(1).suffix(" MP")); }
-                            _ => { ui.add(egui::DragValue::new(&mut o.long_edge).range(16..=60000).speed(10).suffix(" px")); }
-                        }
-                        ui.label(RichText::new(match by { 1 => "the shorter side", 2 => "in total, keeping the shape", _ => "the longer side" }).size(11.5).color(TEXT2));
-                    });
-                } else if j != 5 {
-                    (o.short_edge, o.megapixels) = (0, 0.0);
-                }
-                if j == 5 {
-                    (o.short_edge, o.megapixels) = (0, 0.0);
-                    if !printing {
-                        let (_, a, b) = crate::output::PAPERS[2];
-                        o.print = [a, b, o.print[2].max(72.0)];
-                    }
-                    o.long_edge = 0;
-                    let cur = crate::output::PAPERS.iter().position(|p| (p.1 - o.print[0]).abs() < 0.01 && (p.2 - o.print[1]).abs() < 0.01).unwrap_or(2);
-                    let mut pi = cur;
-                    egui::ComboBox::from_id_salt("paper").width(140.0).selected_text(crate::output::PAPERS[pi].0).show_ui(ui, |ui| {
-                        for (k, p) in crate::output::PAPERS.iter().enumerate() {
-                            pick(ui, &mut pi, k, p.0);
-                        }
-                    });
-                    if pi != cur {
-                        o.print = [crate::output::PAPERS[pi].1, crate::output::PAPERS[pi].2, o.print[2]];
-                    }
-                    let dpis = [240.0, 300.0, 360.0];
-                    let mut di = dpis.iter().position(|d| *d == o.print[2]).unwrap_or(1);
-                    segmented(ui, &mut di, &["240 dpi", "300 dpi", "360 dpi"]);
-                    o.print[2] = dpis[di];
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Fill the paper (crop)").size(12.0).color(LABEL));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| switch(ui, &mut o.print_fill));
-                    });
-                    ui.label(RichText::new(format!("{:.0} × {:.0} px at {:.0} dpi, turned to match the photo. {}", o.print[0] * o.print[2], o.print[1] * o.print[2], o.print[2],
-                        if o.print_fill { "The photo is cropped to the paper's shape." } else { "White margins fill the difference in shape." })).size(11.5).color(TEXT2));
-                } else if j < 4 {
-                    o.print[0] = 0.0;
-                    o.long_edge = sizes[j];
-                }
-                if o.ext == "jpg" {
-                    let mut q = o.quality as f32;
-                    slider(ui, "Quality", &mut q, 50.0, 100.0, 92.0, None);
-                    o.quality = q as u8;
-                    ui.horizontal(|ui| {
-                        let mut on = o.max_kb > 0;
-                        ui.label(RichText::new("Limit file size").size(12.0).color(LABEL)).on_hover_text("Lowers the quality until each file fits, for sites and forms with an upload limit");
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            switch(ui, &mut on);
-                            if on {
-                                if o.max_kb == 0 {
-                                    o.max_kb = 1000;
-                                }
-                                ui.add(egui::DragValue::new(&mut o.max_kb).range(20..=100_000).speed(10).suffix(" KB"));
-                            }
-                        });
-                        if !on {
-                            o.max_kb = 0;
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("HDR (gain map)").size(12.0).color(LABEL)).on_hover_text("Adds a gain map to the JPEG. HDR screens (recent phones, Macs, Chrome) show brighter highlights; every other viewer shows the normal picture");
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| switch(ui, &mut o.hdr));
-                    });
-                    if o.hdr {
-                        ui.label(RichText::new("Highlights glow up to 2 stops brighter on HDR screens, such as recent phones, Macs and Chrome. Everywhere else it shows as a normal JPEG.").size(11.5).color(TEXT2));
-                    }
-                }
-                ui.label(caps("Colour space"));
-                let mut si = crate::colour::Space::ALL.iter().position(|x| x.0 == o.space).unwrap_or(0);
-                segmented(ui, &mut si, &crate::colour::Space::ALL.map(|x| x.1));
-                o.space = crate::colour::Space::ALL[si].0;
-                let mut note = o.space.hint().to_string();
-                if o.space != crate::colour::Space::Srgb {
-                    if o.ext == "jpg" && o.hdr {
-                        note = "HDR JPEGs are always sRGB.".into();
-                    } else if o.space == crate::colour::Space::ProPhoto && o.ext != "tif" {
-                        note = "ProPhoto is too wide for 8 bits, so smooth skies may show bands. Use 16-bit TIFF instead.".into();
-                    } else {
-                        note += ". The profile is embedded in the file.";
-                    }
-                }
-                ui.label(RichText::new(note).size(11.5).color(TEXT2));
-                ui.label(caps("Output sharpening"));
-                let mut k = o.out_sharp as usize;
-                segmented(ui, &mut k, &["None", "Screen", "Matte", "Glossy"]);
-                o.out_sharp = k as u8;
-                if k > 0 {
-                    let mut a = o.out_sharp_amt as usize;
-                    segmented(ui, &mut a, &["Low", "Standard", "High"]);
-                    o.out_sharp_amt = a as u8;
-                    ui.label(RichText::new(if k == 1 { "A light touch for the final pixel size, for screens and the web." } else { "Made for the paper and its resolution, so it looks a little crisp on screen and right on paper." }).size(11.5).color(TEXT2));
-                }
-                disclose(ui, "Watermark", "wm", |ui| {
-                    ui.add(egui::TextEdit::singleline(&mut o.wm_text).hint_text("© Your name").desired_width(f32::INFINITY));
-                    ui.horizontal(|ui| {
-                        let logo = if o.wm_logo.is_empty() { "Logo image…".to_string() } else { Path::new(&o.wm_logo).file_name().unwrap_or_default().to_string_lossy().to_string() };
-                        if ui.button(logo).on_hover_text("A PNG with transparency works best. It replaces the text").clicked()
-                            && let Some(f) = rfd::FileDialog::new().add_filter("Image", &["png", "jpg", "jpeg", "webp"]).pick_file()
-                        {
-                            o.wm_logo = f.display().to_string();
-                        }
-                        if !o.wm_logo.is_empty() && ui.small_button("Remove").clicked() {
-                            o.wm_logo.clear();
-                        }
-                    });
-                    let mut pos = o.wm_pos as usize;
-                    segmented(ui, &mut pos, &["↘", "↙", "↗", "↖", "Centre"]);
-                    o.wm_pos = pos as u8;
-                    slider(ui, "Size", &mut o.wm_size, 1.0, 20.0, 4.0, None);
-                    slider(ui, "Opacity", &mut o.wm_opacity, 10.0, 100.0, 70.0, None);
-                });
-                disclose(ui, "File names & details", "names", |ui| {
-                    ui.add(egui::TextEdit::singleline(&mut o.name).hint_text("{name}  ·  try Roll {roll}-{n} {stock}").desired_width(f32::INFINITY));
-                    token_chips(ui, &mut o.name);
-                    ui.add(egui::TextEdit::singleline(&mut o.roll).hint_text("Roll number").desired_width(f32::INFINITY));
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Camera, lens, roll & stock in JPEG").size(12.0).color(LABEL));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| switch(ui, &mut o.meta));
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Your name, copyright and contact").size(12.0).color(LABEL))
-                            .on_hover_text("From Settings › Your details, plus each photo's title and caption");
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| switch(ui, &mut o.copyright));
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Location (GPS), if the photo has one").size(12.0).color(LABEL))
-                            .on_hover_text("Off by default, so shared photos don't show where they were taken");
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| switch(ui, &mut o.gps));
-                    });
-                });
-                if all && self.export_sel.is_empty() {
-                    switch_row(ui, "Include subfolders, keep the folder tree", &mut o.tree);
-                }
-                disclose(ui, "Print sets", "sets", |ui| {
-                    for (k, (name, canvas, long, _)) in crate::output::SETS.iter().enumerate() {
-                        let what = if canvas[0] > 0 { format!("{name}  {}×{}", canvas[0], canvas[1]) } else { format!("{name}  {long} px") };
-                        ui.checkbox(&mut self.export_sets[k], what);
-                    }
-                    ui.label(RichText::new("One click makes each set in its own subfolder, padded to shape with the border colour.").size(11.5).color(TEXT2));
-                });
-                });
-                ui.label(RichText::new("Prints hold only the picture and your copyright unless you add the details above. GPS is left out unless you switch it on, and serial numbers are never included.").size(11.5).color(TEXT2));
-                ui.add_space(4.0);
-                // Save as a preset at the end, once the settings are chosen.
-                ui.horizontal(|ui| {
-                    let r = ui.add(egui::TextEdit::singleline(&mut self.export_preset_name).hint_text("Save as preset, for example Lab prints").desired_width(ui.available_width() - 64.0));
-                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    let name = self.export_preset_name.trim().to_string();
-                    if (ui.add_enabled(!name.is_empty(), egui::Button::new("Save")).clicked() || enter) && !name.is_empty() {
-                        let pr = crate::ExportPreset::of(&name, &self.export);
-                        match self.export_presets.iter_mut().find(|x| x.name.eq_ignore_ascii_case(&name)) {
-                            Some(x) => *x = pr,
-                            None => self.export_presets.push(pr),
-                        }
-                        self.export_presets.sort_by_key(|x| x.name.to_lowercase());
-                        self.status = match crate::ExportPreset::save_all(&self.export_presets) { Ok(()) => format!("Saved the export preset {name}"), Err(e) => format!("Could not save presets: {e}") };
-                        self.export_preset_name.clear();
-                    }
-                });
-                ui.add_space(4.0);
-                let sets = self.export_sets.iter().any(|b| *b);
-                go = primary(ui, if sets { "Print sets to folder…" } else if all { "Print to folder…" } else { "Print to file…" }, true).clicked();
-            });
-        if go || !open {
-            self.export_dialog = None;
-        }
-        if go {
-            self.export.save();
-            if self.export_sets.iter().any(|b| *b) {
-                let files = if !all { self.current.iter().cloned().collect() } else { self.print_frames() };
-                self.export_set_files(files);
-            } else if all { self.export_all() } else { self.export_current() }
-        }
-    }
-
     // ---------- tools on the photo ----------
 
     fn to_frame(&self, uv: egui::Vec2) -> [f32; 2] {
@@ -3597,53 +3263,6 @@ impl App {
     }
 
     /// Web gallery of the selected photos (or all shown), in a new folder inside one the user picks.
-    fn make_gallery(&mut self, ctx: &egui::Context) {
-        let files = if self.lib_multi.len() >= 2 { let mut f = self.lib_multi.clone(); load::sort_photos(&mut f); f } else { self.lib_visible() };
-        let Some(parent) = rfd::FileDialog::new().set_title("Where to put the gallery folder").pick_folder() else { return };
-        let title = match (&self.collection, &self.folder) {
-            (Some(c), _) => c.clone(),
-            (None, Some(d)) => d.file_name().unwrap_or_default().to_string_lossy().to_string(),
-            _ => "Photos".into(),
-        };
-        self.commit();
-        self.status = format!("Making a web gallery of {} photos…", files.len());
-        let (tx, ctx) = (self.tx.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            let o = crate::gallery::Options { title: title.clone(), ..Default::default() };
-            let r = crate::gallery::new_folder(&parent, &title).and_then(|dir| {
-                let tx2 = tx.clone();
-                let c2 = ctx.clone();
-                crate::gallery::make(&files, &dir, &o, &move |n, t| {
-                    let _ = tx2.send(Msg::Status(format!("Web gallery: {n} of {t}…")));
-                    c2.request_repaint();
-                })
-            });
-            let _ = tx.send(Msg::Status(match r {
-                Ok(page) => format!("Web gallery saved: {}", page.parent().unwrap_or(&page).display()),
-                Err(e) => format!("Web gallery failed: {e}"),
-            }));
-            ctx.request_repaint();
-        });
-    }
-
-    fn make_contact_sheet(&mut self) {
-        let files = self.lib_visible();
-        let Some(mut out) = rfd::FileDialog::new().set_file_name("contact-sheet.jpg").add_filter("JPEG", &["jpg"]).save_file() else { return };
-        if out.extension().is_none() {
-            out.set_extension("jpg"); // some save dialogs (GTK) drop it
-        }
-        self.status = format!("Making a contact sheet of {} photos…", files.len());
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let r = save_contact_sheets(&files, 6, &out);
-            let _ = tx.send(Msg::Status(match r {
-                Ok(w) if w.len() == 1 => format!("Saved {}", out.file_name().unwrap_or_default().to_string_lossy()),
-                Ok(w) => format!("Saved {} contact sheet pages", w.len()),
-                Err(e) => format!("Contact sheet failed: {e}"),
-            }));
-        });
-    }
-
     // ---------- culling ----------
 
     /// Ask for a photo's culling image (fast embedded preview, focus map and raw statistics), off the UI thread.
@@ -4778,10 +4397,17 @@ impl App {
 
     /// What Print prints in Library and Cull: the selection, else what Library shows. Rejects are never printed.
     fn print_frames(&self) -> Vec<PathBuf> {
-        if !self.export_sel.is_empty() {
-            return self.export_sel.clone();
-        }
-        self.lib_visible().into_iter().filter(|f| self.meta.get(f).is_none_or(|m| m.flag >= 0)).collect()
+        let mut frames = if !self.export_sel.is_empty() {
+            self.export_sel.clone()
+        } else if self.lib_multi.len() >= 2 {
+            let mut f = self.lib_multi.clone();
+            load::sort_photos(&mut f);
+            f
+        } else {
+            self.lib_visible()
+        };
+        frames.retain(|f| self.meta.get(f).is_none_or(|m| m.flag >= 0));
+        frames
     }
 
     fn lib_visible(&self) -> Vec<PathBuf> {
@@ -6819,11 +6445,24 @@ impl App {
         if self.current.as_ref() == Some(&photo) {
             self.commit(); // the copy shows the edits as they are now
         }
-        self.status = format!("Preparing a copy for {}…", editor.name);
-        let (tx, ctx2, space) = (self.tx.clone(), ctx.clone(), self.export.space);
+        // Said before a copy is made: an editor that was updated or removed would leave one nobody asked for.
+        if !editor.path.exists() {
+            self.status = format!("{} can't be found at {}. Choose it again in Settings", editor.name, editor.path.display());
+            return;
+        }
+        // An edit copy goes back to its program as it is, layers and all, instead of being copied once more. With
+        // edits made here it is copied like any photo, because the program wouldn't show them.
+        let again = crate::editors::is_edit_copy(&photo) && read_params(&photo).is_none_or(|p| !Meta::of(&p).edited);
+        self.status = if again { format!("Opening in {}…", editor.name) } else { format!("Preparing a copy for {}…", editor.name) };
+        let (tx, ctx2, space) = (self.tx.clone(), ctx.clone(), self.prefs.edit_space().unwrap_or(self.export.space));
         std::thread::spawn(move || {
-            let r = crate::editors::render_for_editing(&photo, space).and_then(|out| {
-                crate::editors::launch(&editor.path, &out)?;
+            let r = caught(|| {
+                let out = if again { photo } else { crate::editors::render_for_editing(&photo, space)? };
+                crate::editors::launch(&editor.path, &out).inspect_err(|_| {
+                    if !again {
+                        let _ = std::fs::remove_file(&out); // the copy just made for a program that didn't start
+                    }
+                })?;
                 Ok((out, editor.name.clone()))
             });
             let _ = tx.send(Msg::EditOut(r));
@@ -6857,20 +6496,6 @@ impl App {
                 self.select(ctx, f);
             }
         }
-    }
-
-    fn install_ai(&mut self, ctx: &egui::Context) {
-        self.ai_busy = true;
-        let (tx, ctx2) = (self.tx.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            let tx2 = tx.clone();
-            let r = denoise::install(&|f, what| {
-                let _ = tx2.send(Msg::Status(format!("Downloading {what}… {:.0}%", f * 100.0)));
-                ctx2.request_repaint();
-            });
-            let _ = tx.send(Msg::AiInstalled(r));
-            ctx2.request_repaint();
-        });
     }
 
     fn develop_footer(&mut self, ui: &mut Ui) {
@@ -7571,65 +7196,6 @@ impl App {
         self.drop_looks();
     }
 
-    /// Settings that belong to this computer rather than a photo. Screen colour is the only one so far.
-    fn settings_window(&mut self, ctx: &egui::Context) {
-        if !self.settings_open {
-            return;
-        }
-        let (mut screen_changed, mut rights_changed) = (false, false);
-        let open = dialog(ctx, "settings", "Settings", 380.0, |ui| {
-            ui.label(caps("Screen colour"));
-            let cur = self.colour.screen.profile.clone();
-            let shown = match cur.as_str() {
-                "" | "srgb" => "sRGB (as is)".to_string(),
-                "p3" => "Display P3".into(),
-                "adobe" => "Adobe RGB".into(),
-                "auto" => "System profile".into(),
-                p => Path::new(p).file_name().map_or(p.to_string(), |n| n.to_string_lossy().to_string()),
-            };
-            egui::ComboBox::from_id_salt("screen").width(ui.available_width()).selected_text(shown).show_ui(ui, |ui| {
-                for (v, n) in [("", "sRGB (as is)"), ("p3", "Display P3"), ("adobe", "Adobe RGB"), ("auto", "System profile")] {
-                    if picked(ui, cur == v, n).clicked() {
-                        self.colour.screen.profile = v.into();
-                        screen_changed = true;
-                    }
-                }
-                if ui.button("Profile file…").clicked()
-                    && let Some(f) = rfd::FileDialog::new().add_filter("ICC profile", &["icc", "icm"]).pick_file()
-                {
-                    self.colour.screen.profile = f.to_string_lossy().to_string();
-                    screen_changed = true;
-                }
-            });
-            ui.label(RichText::new("If colours look too strong on a wide-gamut monitor, choose its profile here. macOS usually manages colour itself, so keep sRGB there unless photos look oversaturated.").size(11.5).color(TEXT2));
-            ui.add_space(10.0);
-            ui.label(caps("Your details"));
-            let r = &mut self.rights;
-            let before = r.clone();
-            egui::Grid::new("rights").num_columns(2).spacing(vec2(10.0, 6.0)).show(ui, |ui| {
-                for (label, v, hint) in [("Name", &mut r.creator, "Your name"), ("Copyright", &mut r.copyright, "© {year} Your name"), ("Email", &mut r.email, "you@example.com"), ("Website", &mut r.url, "https://…"), ("Usage terms", &mut r.usage, "All rights reserved")] {
-                    ui.label(RichText::new(label).size(12.0).color(LABEL));
-                    ui.add(egui::TextEdit::singleline(v).hint_text(hint).desired_width(f32::INFINITY));
-                    ui.end_row();
-                }
-            });
-            ui.label(RichText::new("Written into every export as the creator, copyright and contact, the way Lightroom and Bridge read them. {year} becomes the current year. Switch it off for one export under File names & details.").size(11.5).color(TEXT2));
-            if *r != before {
-                rights_changed = true;
-            }
-            ui.add_space(4.0);
-        });
-        if rights_changed && let Err(e) = self.rights.save() {
-            self.status = format!("Could not save your details: {e}");
-        }
-        if screen_changed {
-            self.apply_screen();
-        }
-        if !open {
-            self.settings_open = false;
-        }
-    }
-
     fn keys_window(&mut self, ctx: &egui::Context) {
         if !self.keys_open {
             return;
@@ -7791,8 +7357,14 @@ fn list_row(ui: &mut Ui, text: &str, count: &str, on: bool) -> egui::Response {
     if on || resp.hovered() {
         ui.painter().rect_filled(r, 3.0, if on { BONE } else { CARD });
     }
-    ui.painter().text(pos2(r.left() + 8.0, r.center().y), Align2::LEFT_CENTER, text, FontId::proportional(13.0), if on { INK } else { TEXT });
-    ui.painter().text(pos2(r.right() - 8.0, r.center().y), Align2::RIGHT_CENTER, count, FontId::monospace(11.5), if on { ON_BONE } else { TEXT3 });
+    let c = ui.painter().text(pos2(r.right() - 8.0, r.center().y), Align2::RIGHT_CENTER, count, FontId::monospace(11.5), if on { ON_BONE } else if resp.hovered() { TEXT2 } else { TEXT3 });
+    // A long folder name ends in … before the count, instead of running under it.
+    let mut job = egui::text::LayoutJob::simple_singleline(text.into(), FontId::proportional(13.0), if on { INK } else { TEXT });
+    job.wrap = egui::text::TextWrapping::truncate_at_width(c.left() - 8.0 - (r.left() + 8.0));
+    let g = ui.fonts_mut(|f| f.layout_job(job));
+    ui.painter().galley(pos2(r.left() + 8.0, r.center().y - g.size().y / 2.0), g, TEXT);
+    let (enabled, name) = (ui.is_enabled(), if count.is_empty() { text.trim().to_string() } else { format!("{}, {count}", text.trim()) });
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, on, &name));
     resp
 }
 
@@ -7902,6 +7474,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.prefs.fit_scale(&ctx);
         self.poll(&ctx);
         self.scan_poll(&ctx);
         self.watch_folder(&ctx);
@@ -7984,6 +7557,7 @@ impl eframe::App for App {
         self.geotag_window(&ctx);
         self.keys_window(&ctx);
         self.settings_window(&ctx);
+        focus_ring(&ctx);
         // One history step (and one sidecar write) per caption, not per keystroke.
         if !ctx.input(|i| i.pointer.any_down()) && !ctx.memory(|m| m.has_focus(egui::Id::NULL.with("caption"))) {
             self.commit();

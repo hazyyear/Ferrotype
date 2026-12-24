@@ -68,8 +68,22 @@ pub fn installed() -> bool {
     runtime_path().is_some_and(|p| p.exists()) && dir().is_some_and(|d| [MODEL, MODEL_DATA, RAWNIND].iter().all(|m| d.join(m).exists()))
 }
 
+/// Set to end a download that is running (Stop in the app).
+pub static STOP_DOWNLOAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Download to `dest` (via a temporary file, so a broken download never looks finished).
 fn download(url: &str, dest: &Path, sha256: Option<&str>, progress: &dyn Fn(u64, u64)) -> Result<(), String> {
+    let r = download_part(url, dest, sha256, progress);
+    if r.is_err() {
+        // A connection lost half way used to leave up to 100 MB behind.
+        let mut tmp = dest.as_os_str().to_owned();
+        tmp.push(".part");
+        let _ = std::fs::remove_file(tmp);
+    }
+    r
+}
+
+fn download_part(url: &str, dest: &Path, sha256: Option<&str>, progress: &dyn Fn(u64, u64)) -> Result<(), String> {
     // The system's certificates, so downloads also work behind company proxies.
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .tls_config(ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build())
@@ -104,6 +118,9 @@ fn download(url: &str, dest: &Path, sha256: Option<&str>, progress: &dyn Fn(u64,
     let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
     let (mut buf, mut got, mut hash) = (vec![0u8; 1 << 16], 0u64, Sha256::new());
     loop {
+        if STOP_DOWNLOAD.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("stopped".into());
+        }
         let n = body.read(&mut buf).map_err(|e| format!("download failed: {e}"))?;
         if n == 0 {
             break;
@@ -115,13 +132,11 @@ fn download(url: &str, dest: &Path, sha256: Option<&str>, progress: &dyn Fn(u64,
     }
     drop(f);
     if total > 0 && got != total {
-        let _ = std::fs::remove_file(&tmp);
         return Err(format!("download was cut off ({got} of {total} bytes)"));
     }
     if let Some(want) = sha256 {
         let have: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
         if have != want.to_ascii_lowercase() {
-            let _ = std::fs::remove_file(&tmp);
             return Err("download was corrupted (checksum mismatch)".into());
         }
     }
@@ -153,6 +168,23 @@ pub fn install(progress: &dyn Fn(f32, &str)) -> Result<(), String> {
     if !d.join(RAWNIND).exists() {
         download(RAWNIND_URL, &d.join(RAWNIND), Some(RAWNIND_SHA), &|g, t| progress(0.8 + 0.2 * g as f32 / t.max(1) as f32, "RawNIND model"))?;
     }
+    Ok(())
+}
+
+/// Delete the downloaded runtime and models. They can be downloaded again.
+pub fn uninstall() -> Result<(), String> {
+    let d = dir().ok_or("no data folder")?;
+    if let Ok(mut s) = SESSIONS.lock() {
+        s.clear();
+    }
+    // Only the files it put there: FERROTYPE_AI_DIR can be any folder.
+    for f in [MODEL, MODEL_DATA, RAWNIND].iter().map(|m| d.join(m)).chain(runtime_path()) {
+        match std::fs::remove_file(&f) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
+            _ => {}
+        }
+    }
+    let _ = std::fs::remove_dir(&d); // when nothing else is in it
     Ok(())
 }
 

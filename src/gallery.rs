@@ -65,6 +65,21 @@ fn caption(path: &Path, p: &crate::develop::Params, o: &Options) -> String {
 /// Render `files` with their edits into `dir` (which should be new and empty) and write the page.
 /// `progress(done, total)` is called after each photo. Returns the page's path.
 pub fn make(files: &[PathBuf], dir: &Path, o: &Options, progress: &dyn Fn(usize, usize)) -> Result<PathBuf, String> {
+    let done = std::cell::Cell::new(0);
+    let (page, failed) = make_until(files, dir, o, &Default::default(), &|_| {
+        done.set(done.get() + 1);
+        progress(done.get(), files.len());
+    })?;
+    match failed.first() {
+        Some((f, e)) => Err(format!("{} of {} photos are missing from {}, first {}: {e}", failed.len(), files.len(), page.display(), f.file_name().unwrap_or_default().to_string_lossy())),
+        None => Ok(page),
+    }
+}
+
+/// `make` that leaves out photos it can't read (they used to end it half way, with no page written) and ends early,
+/// with a page of what is done, once `stop` is set. `each` hears how every photo went. Returns the page and what
+/// was left out.
+pub fn make_until(files: &[PathBuf], dir: &Path, o: &Options, stop: &std::sync::atomic::AtomicBool, each: &dyn Fn(Option<&str>)) -> Result<(PathBuf, Vec<(PathBuf, String)>), String> {
     if files.is_empty() {
         return Err("no photos to put in the gallery".into());
     }
@@ -72,21 +87,32 @@ pub fn make(files: &[PathBuf], dir: &Path, o: &Options, progress: &dyn Fn(usize,
     std::fs::create_dir_all(&big_dir).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&small_dir).map_err(|e| e.to_string())?;
     let mut items = vec![];
-    for (i, f) in files.iter().enumerate() {
+    let mut failed = vec![];
+    crate::export_sources_until(files, stop, |_, _| {}, |i, f, src| {
         let n = i + 1;
-        let src = crate::export_source(f, |_| {}).map_err(|e| format!("{}: {e}", f.file_name().unwrap_or_default().to_string_lossy()))?;
-        let big = crate::ExportOpts { ext: "jpg", long_edge: o.size, quality: o.quality, name: "{n}".into(), meta: o.details, ..Default::default() };
-        let small = crate::ExportOpts { ext: "jpg", long_edge: 640, quality: 80, name: "{n}".into(), ..Default::default() };
-        let b = crate::export_prepared(f, &src, &big_dir, &big, n)?;
-        let s = crate::export_prepared(f, &src, &small_dir, &small, n)?;
-        let (w, h) = image::image_dimensions(&s).unwrap_or((3, 2));
-        let rel = |p: &Path, sub: &str| format!("{sub}/{}", p.file_name().unwrap_or_default().to_string_lossy());
-        items.push((rel(&b, "photos"), rel(&s, "thumbs"), w, h, caption(f, &src.0, o)));
-        progress(n, files.len());
-    }
+        let made = src.and_then(|src| {
+            let big = crate::ExportOpts { ext: "jpg", long_edge: o.size, quality: o.quality, name: "{n}".into(), meta: o.details, ..Default::default() };
+            let small = crate::ExportOpts { ext: "jpg", long_edge: 640, quality: 80, name: "{n}".into(), ..Default::default() };
+            let b = crate::export_prepared(f, &src, &big_dir, &big, n)?;
+            let s = crate::export_prepared(f, &src, &small_dir, &small, n)?;
+            let (w, h) = image::image_dimensions(&s).unwrap_or((3, 2));
+            let rel = |p: &Path, sub: &str| format!("{sub}/{}", p.file_name().unwrap_or_default().to_string_lossy());
+            Ok((rel(&b, "photos"), rel(&s, "thumbs"), w, h, caption(f, &src.0, o)))
+        });
+        match made {
+            Ok(item) => {
+                items.push(item);
+                each(None);
+            }
+            Err(e) => {
+                each(Some(&e));
+                failed.push((f.to_path_buf(), e));
+            }
+        }
+    });
     let page = dir.join("index.html");
     std::fs::write(&page, html(&o.title, &items)).map_err(|e| e.to_string())?;
-    Ok(page)
+    Ok((page, failed))
 }
 
 /// The page: a justified grid of thumbnails, and a full-screen viewer (click, arrows, Escape).
@@ -181,6 +207,27 @@ mod tests {
         assert_eq!(html.matches("class=\"t\"").count(), 3);
         assert!(out.join("photos/001.jpg").exists() && out.join("thumbs/003.jpg").exists());
         assert!(html.contains("href=\"photos/002.jpg\""));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_photo_that_cannot_be_read_is_left_out_not_the_end() {
+        let dir = std::env::temp_dir().join(format!("ferrotype-gallery-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("a.png");
+        image::RgbImage::from_pixel(30, 20, image::Rgb([90, 90, 90])).save(&good).unwrap();
+        let bad = dir.join("b.jpg");
+        std::fs::write(&bad, b"not a photo").unwrap();
+        let out = new_folder(&dir, "x").unwrap();
+        let (page, failed) = make_until(&[bad.clone(), good.clone()], &out, &Options::default(), &Default::default(), &|_| {}).unwrap();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].0, bad);
+        assert!(std::fs::read_to_string(&page).unwrap().contains("1 photo<"));
+        // Stopped before it began: a page with nothing in it, not an error.
+        let stop = std::sync::atomic::AtomicBool::new(true);
+        let (_, failed) = make_until(&[bad, good], &new_folder(&dir, "x").unwrap(), &Options::default(), &stop, &|_| {}).unwrap();
+        assert!(failed.is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
