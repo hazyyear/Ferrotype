@@ -367,11 +367,11 @@ fn bright_body(px: &[[f32; 3]], out: &mut [f32]) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Aux, Params, Place, blur, blur_full, blur_is_wide, fpow_slice};
+    use super::super::{Aux, BoxWidth, Params, Place, TEXTURE, blur_exact, blur_full, blur_is_wide, fpow_slice};
     use super::*;
     use image::Rgb32FImage;
 
-    /// `blur` as it was: the small copy and the blow-up one value at a time.
+    /// `blur_exact` as it was: the small copy and the blow-up one value at a time.
     pub(in super::super) fn blur_plain(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
         // Wide blurs (clarity, dehaze, halation) are smooth: blur a smaller copy and scale it back up.
         let f = (sigma / 4.0) as usize;
@@ -389,7 +389,7 @@ mod tests {
                     *v = acc / ((xb - xa) * (yb - ya)) as f32;
                 }
             });
-            let b = blur_full(&small, sw, sh, ((sigma / f as f32).powi(2) - 1.0 / 12.0).sqrt()); // the averaging already blurred a little
+            let b = blur_full(&small, sw, sh, BoxWidth::new(((sigma / f as f32).powi(2) - 1.0 / 12.0).sqrt())); // the averaging already blurred a little
             // Where each column falls between two columns of the small copy: the same down the whole picture.
             let cols: Vec<(u32, u32, f32)> = (0..w).map(|x| {
                 let fx = ((x as f32 + 0.5) / f as f32 - 0.5).clamp(0.0, (sw - 1) as f32);
@@ -411,7 +411,7 @@ mod tests {
             });
             return out;
         }
-        blur_full(src, w, h, sigma)
+        blur_full(src, w, h, BoxWidth::new(sigma))
     }
 
     struct Rng(u32);
@@ -545,7 +545,7 @@ mod tests {
             for sigma in [0.5, 3.0, 8.0, 9.7, 12.0, 21.3, 53.0, 71.0] {
                 for odd in [false, true] {
                     let src = values(w * h, (w + h) as u32 + sigma as u32, odd);
-                    assert_eq!(differ(&blur(&src, w, h, sigma), &blur_plain(&src, w, h, sigma)), None, "{w}x{h}, sigma {sigma}, odd {odd}");
+                    assert_eq!(differ(&blur_exact(&src, w, h, sigma), &blur_plain(&src, w, h, sigma)), None, "{w}x{h}, sigma {sigma}, odd {odd}");
                     if blur_is_wide(sigma, w, h) { wide += 1 } else { narrow += 1 }
                 }
             }
@@ -602,7 +602,7 @@ mod tests {
                 let what = format!("{w}x{h} of {:?}, odd {odd}", at.full);
                 assert_eq!(differ(aux.lp.as_deref().unwrap(), &lp), None, "brightness, {what}");
                 assert_eq!(differ(aux.big.as_deref().unwrap(), &blur_plain(&lp, w, h, big_w.max(big_h) / 60.0)), None, "clarity, {what}");
-                assert_eq!(differ(aux.small.as_deref().unwrap(), &blur_plain(&lp, w, h, 4.0 * at.scale.max(0.25))), None, "texture, {what}");
+                assert_eq!(differ(aux.small.as_deref().unwrap(), &blur_plain(&lp, w, h, TEXTURE * at.scale.max(0.25))), None, "texture, {what}");
                 assert_eq!(differ(aux.haze.as_deref().unwrap(), &blur_plain(&dark, w, h, big_w.max(big_h) / 80.0)), None, "dehaze, {what}");
                 wide_haze += blur_is_wide(big_w.max(big_h) / 80.0, w, h) as usize;
             }
@@ -621,18 +621,18 @@ mod tests {
         let lp = old_lp();
         println!("brightness plane: old {:.1} ms, new {:.1} ms", best(&mut || { old_lp(); }), best(&mut || { bright_plane(&img, Build::best()); }));
         for sigma in [w as f32 / 60.0, w as f32 / 80.0, 17.0, 4.0] {
-            println!("blur of a plane, sigma {sigma:.0}: old {:.1} ms, new {:.1} ms", best(&mut || { blur_plain(&lp, w, h, sigma); }), best(&mut || { blur(&lp, w, h, sigma); }));
+            println!("blur of a plane, sigma {sigma:.0}: old {:.1} ms, new {:.1} ms", best(&mut || { blur_plain(&lp, w, h, sigma); }), best(&mut || { blur_exact(&lp, w, h, sigma); }));
         }
         let f = (w as f32 / 60.0 / 4.0) as usize;
         let (sw, sh) = (w.div_ceil(f), h.div_ceil(f));
         let small = shrink(&lp, w, h, f);
-        println!("  of which, at f {f}: small copy {:.1} ms, its blur {:.1} ms, blow-up {:.1} ms", best(&mut || { shrink(&lp, w, h, f); }), best(&mut || { blur_full(&small, sw, sh, 4.0); }), best(&mut || { grow(&small, sw, sh, f, w, h, Build::best()); }));
+        println!("  of which, at f {f}: small copy {:.1} ms, its blur {:.1} ms, blow-up {:.1} ms", best(&mut || { shrink(&lp, w, h, f); }), best(&mut || { blur_full(&small, sw, sh, BoxWidth::new(4.0)); }), best(&mut || { grow(&small, sw, sh, f, w, h, Build::best()); }));
         let old_haze = || { let dark: Vec<f32> = px3(&img).par_iter().map(|c| c[0].min(c[1]).min(c[2])).collect(); blur_plain(&dark, w, h, w as f32 / 80.0) };
         let p = Params { dehaze: 15.0, ..Params::default() };
         let at = Place { scale: 1.0, full: (w as u32, h as u32), off: (0, 0) };
         println!("dehaze plane: old {:.1} ms, new {:.1} ms", best(&mut || { old_haze(); }), best(&mut || { Aux::default().fill(&img, &p, at); }));
         let p = Params { clarity: 30.0, texture: 20.0, dehaze: 15.0, ..Params::default() };
-        let old_all = || { let lp = old_lp(); (blur_plain(&lp, w, h, w as f32 / 60.0), blur_plain(&lp, w, h, 4.0), old_haze()) };
+        let old_all = || { let lp = old_lp(); (blur_plain(&lp, w, h, w as f32 / 60.0), blur_plain(&lp, w, h, TEXTURE), old_haze()) };
         println!("all four planes: old {:.1} ms, new {:.1} ms", best(&mut || { old_all(); }), best(&mut || { Aux::default().fill(&img, &p, at); }));
     }
 }

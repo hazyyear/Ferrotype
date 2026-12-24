@@ -694,8 +694,8 @@ fn halation_with(img: &mut [f32], w: usize, h: usize, long: f32, p: &Params, bui
         // reflected), so little comes back right under the source: the first bounce is a ring. Taking away a
         // narrower blur (`core`) hollows its middle; the energy taken is given back to the ring.
         let (b1, (tail, core)) = rayon::join(
-            || crate::develop::blur(src, sw, sh, sig),
-            || rayon::join(|| crate::develop::blur(src, sw, sh, sig * (7.0f32 / 3.0).sqrt()), || crate::develop::blur(src, sw, sh, sig * 0.45)),
+            || crate::develop::blur_exact(src, sw, sh, sig),
+            || rayon::join(|| crate::develop::blur_exact(src, sw, sh, sig * (7.0f32 / 3.0).sqrt()), || crate::develop::blur_exact(src, sw, sh, sig * 0.45)),
         );
         *glow = b1.par_iter().zip(&tail).zip(&core).map(|((x, z), k)| {
             let ring = ((x - RING_CUT * k) / (1.0 - RING_CUT)).max(0.0);
@@ -896,12 +896,12 @@ fn halation_plain(img: &mut [f32], w: usize, h: usize, long: f32, p: &Params) {
         let src: Vec<f32> = small.iter().map(|v| v[c]).collect();
         // Three bounces, each half the last, spreading sigma*sqrt(k). The second and third are blurred as one
         // gaussian with the same spread (sigma*sqrt(7/3)): the tail is smooth, and that saves two blurs.
-        let b1 = crate::develop::blur(&src, sw, sh, sig);
-        let tail = crate::develop::blur(&src, sw, sh, sig * (7.0f32 / 3.0).sqrt());
+        let b1 = crate::develop::blur_exact(&src, sw, sh, sig);
+        let tail = crate::develop::blur_exact(&src, sw, sh, sig * (7.0f32 / 3.0).sqrt());
         // Light meeting the back of the base at less than the critical angle mostly leaves (about 4% is
         // reflected), so little comes back right under the source: the first bounce is a ring. Taking away a
         // narrower blur hollows its middle; the energy taken is given back to the ring.
-        let core = crate::develop::blur(&src, sw, sh, sig * 0.45);
+        let core = crate::develop::blur_exact(&src, sw, sh, sig * 0.45);
         glow[c] = b1.par_iter().zip(&tail).zip(&core).map(|((x, z), k)| {
             let ring = ((x - RING_CUT * k) / (1.0 - RING_CUT)).max(0.0);
             a * (4.0 / 7.0 * ring + 3.0 / 7.0 * z)

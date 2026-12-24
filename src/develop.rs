@@ -1335,6 +1335,11 @@ impl BoxWidth {
         BoxWidth { r: r as usize, edge: edge.clamp(0.0, 1.0) as f32 }
     }
 
+    /// `new`, to the nearest whole pixel.
+    fn nearest(sigma: f32) -> BoxWidth {
+        BoxWidth { r: (((4.0 * sigma * sigma + 1.0).sqrt() - 1.0) / 2.0).round() as usize, edge: 0.0 }
+    }
+
     /// True when it changes nothing.
     fn is_none(self) -> bool {
         self.r == 0 && self.edge == 0.0
@@ -1419,13 +1424,24 @@ fn blur_is_wide(sigma: f32, w: usize, h: usize) -> bool {
     f >= 2 && w > 2 * f && h > 2 * f
 }
 
+/// A blur exactly as wide as asked: for whatever goes into the picture, which has to look the same at any size.
+pub fn blur_exact(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
+    blur_as(src, w, h, sigma, BoxWidth::new)
+}
+
+/// A blur to the nearest whole pixel, for finding things (dust, what is in focus, how photos of a panorama
+/// overlap): their limits were set with it.
 pub fn blur(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
+    blur_as(src, w, h, sigma, BoxWidth::nearest)
+}
+
+fn blur_as(src: &[f32], w: usize, h: usize, sigma: f32, width: fn(f32) -> BoxWidth) -> Vec<f32> {
     // Wide blurs (clarity, dehaze, halation) are smooth: blur a smaller copy and scale it back up.
     let f = (sigma / 4.0) as usize;
     if blur_is_wide(sigma, w, h) {
-        return blur_from_small(&wide::shrink(src, w, h, f), w, h, sigma);
+        return blur_from_small(&wide::shrink(src, w, h, f), w, h, sigma, width);
     }
-    blur_full(src, w, h, sigma)
+    blur_full(src, w, h, width(sigma))
 }
 
 /// The copy of a plane `f` times smaller a side: each value the average of `f` by `f` (fewer at the right and
@@ -1436,15 +1452,14 @@ pub fn shrink(src: &[f32], w: usize, h: usize, f: usize) -> Vec<f32> {
 
 /// The rest of a wide `blur` once the small copy (every `f` by `f` values averaged) is made: the blur there,
 /// and back to full size.
-fn blur_from_small(small: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
+fn blur_from_small(small: &[f32], w: usize, h: usize, sigma: f32, width: fn(f32) -> BoxWidth) -> Vec<f32> {
     let f = (sigma / 4.0) as usize;
     let (sw, sh) = (w.div_ceil(f), h.div_ceil(f));
-    let b = blur_full(small, sw, sh, ((sigma / f as f32).powi(2) - 1.0 / 12.0).sqrt()); // the averaging already blurred a little
+    let b = blur_full(small, sw, sh, width(((sigma / f as f32).powi(2) - 1.0 / 12.0).sqrt())); // the averaging already blurred a little
     wide::grow(&b, sw, sh, f, w, h, tone_block::Build::best())
 }
 
-fn blur_full(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
-    let b = BoxWidth::new(sigma);
+fn blur_full(src: &[f32], w: usize, h: usize, b: BoxWidth) -> Vec<f32> {
     if b.is_none() || w == 0 || h == 0 {
         return src.to_vec();
     }
@@ -2026,7 +2041,7 @@ fn reach(p: &Params, scale: f32, full: (u32, u32)) -> u32 {
     let of = |p: &Params| {
         let halation = if p.hal_film { 1.53 * crate::film::HAL_SIGMA_UM * (p.hal_size / 40.0).max(0.05) * um } else { long * (0.002 + p.hal_size / 100.0 * 0.02) };
         let light = far(p.hal_amt > 0.0, halation) + far(!p.fs_stock.is_empty(), 100.0 * um);
-        let tone = far(p.clarity != 0.0, long / 60.0).max(far(p.texture != 0.0, 4.0 * scale.max(0.25))).max(far(p.dehaze != 0.0, long / 80.0));
+        let tone = far(p.clarity != 0.0, long / 60.0).max(far(p.texture != 0.0, TEXTURE * scale.max(0.25))).max(far(p.dehaze != 0.0, long / 80.0));
         let sig = DetailSigmas::new(p, scale);
         let on = |on: bool, sigma: f32| if on { 3 * BoxWidth::new(sigma).reach() } else { 0 };
         let detail = on(true, sig.edge).max(on(p.nr_col > 0.0 || p.o_fringe > 0.0, sig.colour)).max(on(p.nr_lum > 0.0, sig.noise)).max(on(p.sh_amt > 0.0, sig.sharpen));
@@ -2508,7 +2523,7 @@ pub fn mask_weights(m: &Mask, p: &Params, shown: &Rgb32FImage, full: (u32, u32),
         }
     }
     if m.feather > 0.0 {
-        acc = blur(&acc, w, h, m.feather / 100.0 * long * 0.04);
+        acc = blur_exact(&acc, w, h, m.feather / 100.0 * long * 0.04);
     }
     let k = (m.opacity / 100.0).clamp(0.0, 1.0);
     acc.par_iter_mut().for_each(|a| *a = if m.invert { 1.0 - *a } else { *a }.clamp(0.0, 1.0) * k);
@@ -2597,7 +2612,7 @@ fn linear_stage(img: &mut Rgb32FImage, p: &Params, at: Place) {
         let t = 0.15 + p.hal_thr / 100.0 * 0.85;
         let hi = wide::over_plane(img, t, build);
         let sigma = big_w.max(big_h) * (0.002 + p.hal_size / 100.0 * 0.02);
-        let (near, far) = (blur(&hi, w, h, sigma * 0.4), blur(&hi, w, h, sigma));
+        let (near, far) = (blur_exact(&hi, w, h, sigma * 0.4), blur_exact(&hi, w, h, sigma));
         let k = p.hal_amt / 100.0 * 3.0;
         wide::add_glow(img, &near, &far, k, build);
     }
@@ -2617,6 +2632,9 @@ struct Aux {
     haze: Option<Vec<f32>>,
 }
 
+/// How wide Texture reaches in the full picture, in pixels: what a box of four pixels either side is.
+const TEXTURE: f32 = 4.472136;
+
 impl Aux {
     /// Make what `p` needs and isn't here yet (only computed when used). What is here already was made from
     /// the same `img`: the planes depend on which of the three settings are on, not on their amounts.
@@ -2629,19 +2647,19 @@ impl Aux {
             self.lp = Some(wide::bright_plane(img, build));
         }
         if p.clarity != 0.0 && self.big.is_none() {
-            self.big = Some(blur(self.lp.as_deref().unwrap_or(&[]), w, h, big_w.max(big_h) / 60.0));
+            self.big = Some(blur_exact(self.lp.as_deref().unwrap_or(&[]), w, h, big_w.max(big_h) / 60.0));
         }
         if p.texture != 0.0 && self.small.is_none() {
-            self.small = Some(blur(self.lp.as_deref().unwrap_or(&[]), w, h, 4.0 * scale.max(0.25)));
+            self.small = Some(blur_exact(self.lp.as_deref().unwrap_or(&[]), w, h, TEXTURE * scale.max(0.25)));
         }
         if p.dehaze != 0.0 && self.haze.is_none() {
             // The blur of the dark channel (the least of red, green and blue). A wide one is made from a small
             // copy, and that is averaged straight from the picture.
             let sigma = big_w.max(big_h) / 80.0;
             self.haze = Some(if blur_is_wide(sigma, w, h) {
-                blur_from_small(&wide::shrink_dark(img, w, h, (sigma / 4.0) as usize, build), w, h, sigma)
+                blur_from_small(&wide::shrink_dark(img, w, h, (sigma / 4.0) as usize, build), w, h, sigma, BoxWidth::new)
             } else {
-                blur_full(&wide::dark_plane(img, build), w, h, sigma)
+                blur_full(&wide::dark_plane(img, build), w, h, BoxWidth::new(sigma))
             });
         }
     }
@@ -2971,11 +2989,11 @@ fn detail(img: &mut Rgb32FImage, p: &Params, scale: f32) {
         }
     });
     let sig = DetailSigmas::new(p, scale);
-    let edge_src = blur(&y, w, h, sig.edge);
-    let blurred = (p.nr_col > 0.0 || p.o_fringe > 0.0).then(|| (blur(&cb, w, h, sig.colour), blur(&cr, w, h, sig.colour)));
+    let edge_src = blur_exact(&y, w, h, sig.edge);
+    let blurred = (p.nr_col > 0.0 || p.o_fringe > 0.0).then(|| (blur_exact(&cb, w, h, sig.colour), blur_exact(&cr, w, h, sig.colour)));
     let (cb_b, cr_b) = blurred.as_ref().map_or((&cb, &cr), |(b, r)| (b, r));
-    let y_nr = (p.nr_lum > 0.0).then(|| blur(&y, w, h, sig.noise));
-    let y_sh = sharpen.then(|| blur(&y, w, h, sig.sharpen));
+    let y_nr = (p.nr_lum > 0.0).then(|| blur_exact(&y, w, h, sig.noise));
+    let y_sh = sharpen.then(|| blur_exact(&y, w, h, sig.sharpen));
     img.par_chunks_mut(w * 3).enumerate().for_each(|(row_i, row)| {
         for (x, px) in px3_mut(row).iter_mut().enumerate() {
             let i = row_i * w + x;
@@ -3576,7 +3594,7 @@ mod tests {
         src[30 * w + 30] = 1.0;
         for i in 3..40 {
             let sigma = i as f32 * 0.1;
-            let out = blur(&src, w, h, sigma);
+            let out = blur_exact(&src, w, h, sigma);
             let (mut sum, mut spread) = (0f32, 0f32);
             for (k, v) in out.iter().enumerate() {
                 sum += v;

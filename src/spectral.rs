@@ -940,7 +940,7 @@ impl Small {
         for &(share, sigma) in &s.wide {
             // The averaging and the blowing back up blur too (a variance of about a quarter of a small pixel).
             let sigma = ((sigma / f as f32).powi(2) - 0.25).sqrt();
-            let b = if sigma < 2.0 * WIDE_PX { gauss_plane(&small, sw, sh, sigma) } else { crate::develop::blur(&small, sw, sh, sigma) };
+            let b = if sigma < 2.0 * WIDE_PX { gauss_plane(&small, sw, sh, sigma) } else { crate::develop::blur_exact(&small, sw, sh, sigma) };
             v.par_iter_mut().zip(b.par_iter()).for_each(|(v, b)| *v += share * b);
         }
         Some(Small { v, sw, sh, f, cols: crate::develop::wide::columns(w, sw, f) })
@@ -1809,7 +1809,7 @@ mod timing {
             let plane: Vec<f32> = img[..w * h].to_vec();
             let t = Instant::now();
             for _ in 0..4 {
-                std::hint::black_box(crate::develop::blur(&plane, w, h, 2.4));
+                std::hint::black_box(crate::develop::blur_exact(&plane, w, h, 2.4));
             }
             eprintln!("one blur     {:7.1} ms", t.elapsed().as_secs_f64() * 1e3 / 4.0);
         }
