@@ -659,7 +659,7 @@ impl Params {
     }
 
     /// The settings that move pixels around (what spots, filters and brush strokes are positioned against).
-    fn geometry_key(&self) -> (f32, f32, f32, f32, bool, f32, &str, f32, f32, f32) {
+    pub fn geometry_key(&self) -> (f32, f32, f32, f32, bool, f32, &str, f32, f32, f32) {
         (self.t_vert, self.t_hor, self.t_rot, self.t_scale, self.flip_h, self.o_dist, self.lens.as_str(), self.lens_focal, self.lens_crop, self.lens_dist)
     }
 

@@ -21,6 +21,18 @@ fn groups_set(p: &Params) -> Vec<bool> {
     develop::PASTE_GROUPS.iter().map(|g| g.1.iter().any(|k| raw.any(&[k]) && jpeg.any(&[k]))).collect()
 }
 
+/// `now`, the settings copied onto the photo `f`, with `f`'s own heal spots and masks still on the same part of its
+/// picture: a transform or a lens profile that came along moves the photo under them. (The open photo's follow when
+/// the change is recorded.)
+pub(super) fn with_own_marks(f: &Path, was: &Params, mut now: Params) -> Params {
+    let marks = !(now.spots.is_empty() && now.masks.is_empty() && now.grads.is_empty() && now.brushes.is_empty());
+    if marks && was.geometry_key() != now.geometry_key() && let Some((w, h)) = load::full_size(f) {
+        let (w, h) = if load::orientation(f) >= 5 { (h, w) } else { (w, h) };
+        move_marks(was, &mut now, w, h);
+    }
+    now
+}
+
 impl App {
     /// The photos Sync goes to: the ones chosen with this one in the filmstrip or the Library, or the rest of the
     /// folder.
@@ -73,7 +85,7 @@ impl App {
     /// Apply `f` to the saved settings of `files` on the jobs thread, as one undo step.
     pub(super) fn sync_files(&mut self, files: Vec<PathBuf>, f: impl Fn(&Params) -> Params + Send + Sync + 'static) {
         let say = format!("Synced {}", photos(files.len()));
-        self.batch(Some(menus::SYNC), say, files, Arc::new(move |_, p| f(p)));
+        self.batch(Some(menus::SYNC), say, files, Arc::new(move |path, p| with_own_marks(path, p, f(p))));
     }
 
     /// Choose what Paste or Sync copies, then do it.
@@ -223,6 +235,27 @@ mod tests {
         let name = |p: &Params| groups_set(p).iter().zip(develop::PASTE_GROUPS).filter(|(on, _)| **on).map(|(_, g)| g.0).collect::<Vec<_>>();
         assert!(name(&Params::default()).is_empty() && name(&Params::rendered_default()).is_empty());
         assert_eq!(name(&Params { exposure: 0.5, crop: [0.1, 0.0, 0.0, 0.0], ..Params::rendered_default() }), ["Tone", "Crop"]);
+    }
+
+    #[test]
+    fn a_pasted_transform_carries_the_photos_own_marks() {
+        let dir = std::env::temp_dir().join(format!("ferrotype-marks-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("a.png");
+        image::RgbImage::new(300, 200).save(&f).unwrap();
+        let spot = develop::Spot { x: 0.8, y: 0.2, r: 0.02, sx: 0.7, sy: 0.2, ..Default::default() };
+        let own = Params { spots: vec![spot.clone()], ..Default::default() };
+        let from = Params { t_rot: 8.0, exposure: 1.0, ..Default::default() };
+        let on: Vec<bool> = develop::PASTE_GROUPS.iter().map(|g| g.1.contains(&"t_rot") || g.1.contains(&"exposure")).collect();
+        let got = with_own_marks(&f, &own, own.with_parts_of(&from, &on));
+        let mut want = Params { t_rot: 8.0, exposure: 1.0, ..own.clone() };
+        develop::remap_marks(&own, &mut want, 300, 200);
+        assert!(got.t_rot == 8.0 && got.spots == want.spots && got.spots[0] != spot);
+        // Spots that are pasted along come placed for that transform already.
+        let healed = Params { spots: vec![develop::Spot { x: 0.5, ..spot }], ..from };
+        let all = vec![true; develop::PASTE_GROUPS.len()];
+        assert!(with_own_marks(&f, &own, own.with_parts_of(&healed, &all)).spots == healed.spots);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
