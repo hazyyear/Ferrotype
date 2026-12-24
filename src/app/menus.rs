@@ -1052,6 +1052,11 @@ impl App {
                 .on_hover_text("Words match the name, keywords, camera, lens, date, roll and film notes. Put a minus in front to leave a word out (-word). You can also use iso>1600, focal<35, f<2.8, stars>=3, date:2026-05 and \"two words\".");
             if std::mem::take(&mut self.menu.find) {
                 q.request_focus();
+                // What was searched for before is selected, so a new search replaces it.
+                if let Some(mut st) = egui::text_edit::TextEditState::load(ui.ctx(), q.id) {
+                    st.cursor.set_char_range(Some(egui::text_selection::CCursorRange::select_all_str(&self.lib_query)));
+                    st.store(ui.ctx(), q.id);
+                }
             }
             if q.changed() && !browse {
                 self.go(ui.ctx(), Module::Library);
