@@ -928,7 +928,7 @@ impl App {
                 1 => ("Nothing left to rate", "Every frame has stars or a flag.".into()),
                 2 => ("No picks yet", format!("Press {} on a frame to pick it.", keys::display(self.keymap.key("pick")))),
                 3 => ("No rejects", format!("Press {} on a frame to reject it.", keys::display(self.keymap.key("reject")))),
-                _ => ("No frames to cull", "The Library's filters hide every frame. Change them there.".into()),
+                _ => ("No frames to cull", if self.filters_on() { "The Library's filters hide every frame. Change them there.".into() } else { "The Library's search hides every frame. Change it there.".into() }),
             }
         };
         let mut all = false;
@@ -1112,7 +1112,9 @@ impl App {
             self.cull.show_only(self.cull.only);
         }
         if self.cull.hidden > 0 {
-            ui.label(RichText::new(format!("The Library's filters hide {} more", self.cull.hidden)).size(11.0).color(TEXT3));
+            let n = self.cull.hidden;
+            let why = if self.filters_on() { format!("The Library's filters hide {n} more") } else if !self.lib_query.trim().is_empty() { format!("The Library's search hides {n} more") } else { format!("{n} more in closed stacks") };
+            ui.label(RichText::new(why).size(11.0).color(TEXT3));
         }
         ui.add_space(14.0);
     }
