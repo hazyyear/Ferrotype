@@ -652,7 +652,9 @@ impl App {
             return None;
         }
         let (n, below) = (scored.len(), scored.iter().filter(|s| **s < v).count());
-        Some(if below + 1 == n { format!("Sharpest of the {n} shown") } else if below == 0 { format!("{} of the {n} shown", if scored.iter().any(|s| *s > v) { "Softest" } else { "As sharp as the rest" }) } else { format!("Sharper than {}% of the {n} shown", below * 100 / (n - 1)) })
+        // Frames are measured as they are reached.
+        let of = if n == self.cull.frames.len() { format!("of the {n} shown") } else { format!("of {n} measured") };
+        Some(if below + 1 == n { format!("Sharpest {of}") } else if below == 0 { format!("{} {of}", if scored.iter().any(|s| *s > v) { "Softest" } else { "As sharp as the rest" }) } else { format!("Sharper than {}% {of}", below * 100 / (n - 1)) })
     }
 
     // ---------- the view ----------
