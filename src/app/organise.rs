@@ -1376,6 +1376,75 @@ mod tests {
         names.iter().map(PathBuf::from).collect()
     }
 
+    /// An app showing a folder of `n` empty photos of this test's own.
+    fn roll(name: &str, n: usize) -> (App, Vec<PathBuf>, PathBuf) {
+        let d = std::env::temp_dir().join(format!("ferrotype-organise-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let files: Vec<PathBuf> = (0..n).map(|i| d.join(format!("a{i}.jpg"))).collect();
+        files.iter().for_each(|f| std::fs::write(f, b"").unwrap());
+        let mut app = App::new();
+        app.files = files.clone();
+        app.lib_sel = files.first().cloned();
+        (app, files, d)
+    }
+
+    #[test]
+    fn words_go_to_the_photo_they_were_typed_for() {
+        let (mut app, files, d) = roll("words", 3);
+        app.load_info();
+        app.info_text.2 = "harbour at dusk".into();
+        app.kw_text = "Lisbon, tram".into(); // no Enter
+        app.lib_sel = Some(files[1].clone());
+        app.load_info();
+        let p = params_for(&files[0]);
+        assert_eq!((p.caption.as_str(), p.keywords), ("harbour at dusk", vec!["Lisbon".to_string(), "tram".into()]));
+        assert_eq!((app.info_text.2.as_str(), app.kw_text.as_str()), ("", ""));
+        assert!(read_params(&files[1]).is_none(), "the next photo is untouched");
+        // Leaving the Library, or closing the app, saves them too.
+        app.info_text.1 = "Tram 28".into();
+        app.flush_info();
+        assert_eq!(params_for(&files[1]).title, "Tram 28");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn marks_go_to_every_selected_photo_and_back() {
+        let (mut app, files, d) = roll("marks", 12);
+        app.lib_multi = files[..10].to_vec();
+        app.rate(&files[0], Some(4), None, None);
+        app.load_info();
+        app.add_keywords(vec!["trip".into()]);
+        let state = |f: &PathBuf| (params_for(f).rating, params_for(f).keywords.len());
+        assert!(files[..10].iter().all(|f| state(f) == (4, 1)));
+        assert!(files[10..].iter().all(|f| read_params(f).is_none()));
+        app.undo_marks(true);
+        assert!(files[..10].iter().all(|f| state(f) == (4, 0)));
+        app.undo_marks(true);
+        assert!(files[..10].iter().all(|f| state(f) == (0, 0)));
+        app.undo_marks(false);
+        app.undo_marks(false);
+        assert!(files[..10].iter().all(|f| state(f) == (4, 1)));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn words_that_could_not_be_saved_stay_in_the_field() {
+        let (mut app, files, d) = roll("full", 1);
+        // Something in the way of the photo's edits file.
+        std::fs::create_dir(crate::sidecar(&files[0])).unwrap();
+        app.load_info();
+        app.info_text.2 = "precious".into();
+        app.commit_words();
+        app.load_info();
+        assert_eq!(app.info_text.2, "precious");
+        assert!(app.lib.say.take().is_some_and(|s| s.starts_with("Could not save 1 photo")));
+        std::fs::remove_dir(crate::sidecar(&files[0])).unwrap();
+        app.flush_info();
+        assert_eq!(params_for(&files[0]).caption, "precious");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn thumbnails_on_screen_come_first_and_each_once() {
         let mut q = ThumbQueue::new(paths(&["a", "b", "c", "d", "e"]));

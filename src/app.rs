@@ -4713,7 +4713,7 @@ impl App {
         ui.horizontal_centered(|ui| {
             // Filters live in the left column; the toolbar holds how the grid looks and what to make from it.
             self.sort_menu(ui);
-            if filter_chip(ui, "Stack bursts", self.stack_bursts).on_hover_text("Show bursts and duplicate shots as one thumbnail with a count. Right-click one to open its stack").clicked() {
+            if filter_chip(ui, "Stack bursts", self.stack_bursts).on_hover_text("Show bursts and duplicate shots as one thumbnail with a count. Click the count to open the stack").clicked() {
                 self.stack_bursts = !self.stack_bursts;
             }
             let wide = ui.available_width() > 330.0;
