@@ -843,7 +843,10 @@ impl App {
         }
         let wait = 0.08 - (ui.input(|i| i.time) - z.moved);
         if wait > 0.0 {
-            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(wait + 0.01));
+            // (For ever, when this part could not be drawn: more than a Duration can hold.)
+            if wait < 1.0 {
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(wait + 0.01));
+            }
             return;
         }
         let (full, tx, ctx) = (ph.full.clone(), self.tx.clone(), ui.ctx().clone());
