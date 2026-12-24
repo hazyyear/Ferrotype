@@ -1331,7 +1331,7 @@ impl App {
                 self.scan.busy = Some(format!("Splitting into {} files…", info.pages));
                 let (tx, ctx) = (self.scan.tx.clone(), ui.ctx().clone());
                 std::thread::spawn(move || {
-                    let _ = tx.send(ScanMsg::Split(scanfile::split_pages(&real)));
+                    let _ = tx.send(ScanMsg::Split(caught(|| scanfile::split_pages(&real))));
                     ctx.request_repaint();
                 });
             }
@@ -2136,6 +2136,11 @@ impl App {
                 let p = match &cur { Some((c, p)) if c == f => p.clone(), _ => params_for(f) };
                 Some((f.clone(), load::load_quick(f, 360).ok()?, p))
             }).collect();
+            if small.is_empty() {
+                // Their drive is gone, say.
+                let _ = tx.send(ScanMsg::Edits(vec![], "The frames can't be read".into()));
+                return;
+            }
             // Median brightness of the centre of the rendered frame.
             let level = |img: &Rgb32FImage, p: &Params, d: f32| -> f32 {
                 let q = Params { neg: negative::NegParams { density: d, ..p.neg.clone() }, spots: vec![], ..p.clone() };
@@ -2194,6 +2199,18 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn evening_out_frames_that_cannot_be_read_ends() {
+        let mut app = App::new();
+        app.files = ["a.jpg", "b.jpg"].map(|n| std::env::temp_dir().join("ferrotype-not-there").join(n)).to_vec();
+        for f in &app.files {
+            app.meta.insert(f.clone(), Meta { neg: true, ..Default::default() });
+        }
+        app.roll_even_exposure();
+        // Without an answer Scan's buttons stay off.
+        assert!(matches!(app.scan.rx.recv_timeout(std::time::Duration::from_secs(20)), Ok(ScanMsg::Edits(e, _)) if e.is_empty()));
+    }
 
     #[test]
     fn flip_twice_is_no_change() {
