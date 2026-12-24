@@ -249,16 +249,29 @@ fn key_of(p: &Params, extra: impl std::hash::Hash) -> u64 {
     h.finish()
 }
 
-/// Mirror a frame left to right as you see it, carrying the crop and heal spots along.
+/// Mirror a frame left to right as you see it, carrying its crop, straightening, heal spots and masks along.
 pub(super) fn flip_frame(p: &mut Params) {
+    use develop::Shape;
     p.flip_h = !p.flip_h;
-    let [l, t, r, b] = p.crop;
-    p.crop = [r, t, l, b];
+    p.crop.swap(0, 2);
+    // (`0.0 - v`, so that none stays 0 and not -0.)
+    (p.t_rot, p.t_hor) = (0.0 - p.t_rot, 0.0 - p.t_hor);
+    let over = |x: &mut f32| *x = 1.0 - *x;
     for s in &mut p.spots {
-        s.x = 1.0 - s.x;
-        s.sx = 1.0 - s.sx;
-        for q in &mut s.path {
-            q[0] = 1.0 - q[0];
+        s.angle = 0.0 - s.angle;
+        [&mut s.x, &mut s.sx].into_iter().chain(s.path.iter_mut().map(|q| &mut q[0])).for_each(over);
+    }
+    p.grads.iter_mut().flat_map(|g| [&mut g.a[0], &mut g.b[0]]).for_each(over);
+    p.brushes.iter_mut().flat_map(|b| &mut b.dabs).for_each(|d| over(&mut d[0]));
+    for part in p.masks.iter_mut().flat_map(|m| &mut m.parts) {
+        match &mut part.shape {
+            Shape::Linear { a, b } => [a, b].into_iter().for_each(|q| over(&mut q[0])),
+            Shape::Radial { c, angle, .. } => {
+                over(&mut c[0]);
+                *angle = 0.0 - *angle;
+            }
+            Shape::Brush { dabs } => dabs.iter_mut().for_each(|d| over(&mut d[0])),
+            _ => {}
         }
     }
 }
@@ -2191,6 +2204,28 @@ mod tests {
         flip_frame(&mut p);
         assert_eq!(p.crop, orig.crop);
         assert!(!p.flip_h && (p.spots[0].x - 0.3).abs() < 1e-6 && (p.spots[0].sx - 0.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mirroring_takes_masks_and_straightening_along() {
+        use develop::{Mask, MaskOp, MaskPart, Shape};
+        let part = |shape| MaskPart { shape, op: MaskOp::Add, invert: false };
+        let parts = vec![part(Shape::Linear { a: [0.2, 0.5], b: [0.4, 0.6] }), part(Shape::Radial { c: [0.3, 0.4], rx: 0.2, ry: 0.05, angle: 25.0, feather: 50.0 })];
+        let was = Params { t_rot: 3.0, masks: vec![Mask { parts, ..Default::default() }], ..Default::default() };
+        let mut p = was.clone();
+        flip_frame(&mut p);
+        // As the same change to the open photo comes out.
+        let mut want = Params { flip_h: true, ..was.clone() };
+        develop::remap_marks(&was, &mut want, 3000, 2000);
+        assert_eq!((p.t_rot, want.t_rot), (-3.0, -3.0));
+        let numbers = |p: &Params| p.masks[0].parts.iter().flat_map(|q| match &q.shape {
+            Shape::Linear { a, b } => vec![a[0], a[1], b[0], b[1]],
+            Shape::Radial { c, rx, ry, angle, .. } => vec![c[0], c[1], *rx, *ry, angle / 100.0],
+            _ => vec![],
+        }).collect::<Vec<f32>>();
+        assert!(numbers(&p).iter().zip(numbers(&want)).all(|(a, b)| (a - b).abs() < 1e-3), "{:?} {:?}", numbers(&p), numbers(&want));
+        flip_frame(&mut p);
+        assert!(numbers(&p).iter().zip(numbers(&was)).all(|(a, b)| (a - b).abs() < 1e-6) && p.t_rot == 3.0);
     }
 
     #[test]
