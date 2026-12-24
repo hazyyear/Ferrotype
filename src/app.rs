@@ -5467,8 +5467,11 @@ impl eframe::App for App {
             Module::Scan => self.scan_module(ui),
             Module::Library => {
                 if panels { egui::Panel::left("lib_left").exact_size(260.0).resizable(false).frame(pad(PANEL, 12, 16)).show(ui, |ui| self.library_left(ui)); }
-                if panels { egui::Panel::right("lib_right").exact_size(320.0).resizable(false).frame(pad(PANEL, 16, 16)).show(ui, |ui| {
+                // The scroll bar has the panel's margin to itself: over the text it hid the ends of the values.
+                let margin = egui::Margin { left: 16, right: 2, top: 16, bottom: 16 };
+                if panels { egui::Panel::right("lib_right").exact_size(320.0).resizable(false).frame(egui::Frame::new().fill(PANEL).inner_margin(margin)).show(ui, |ui| {
                     egui::ScrollArea::vertical().id_salt("lib_info").auto_shrink([false, false]).show(ui, |ui| {
+                        ui.set_max_width(ui.available_width() - 14.0);
                         self.library_info(ui);
                         self.roll_panel(ui);
                     });
