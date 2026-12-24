@@ -2011,8 +2011,10 @@ impl App {
         }
         self.last_rgb = Some(r.srgb);
         let darkroom = r.key.6;
+        // A render begun before the last change would put the old picture on the thumbnail and leave it there.
+        let now = r.key.0 == self.params;
         self.rendered = Some(r.key);
-        if self.thumb_due && !draft && self.trying().is_none() && darkroom == 0 && !matches!(self.tool, Tool::Crop | Tool::Chart) && overlay.is_none() {
+        if self.thumb_due && now && !draft && self.trying().is_none() && darkroom == 0 && !matches!(self.tool, Tool::Crop | Tool::Chart) && overlay.is_none() {
             self.refresh_thumb();
         }
     }
@@ -4192,16 +4194,19 @@ impl App {
                         self.darkroom = 0;
                     }
                 });
-                // Also in the panel's Balance step; here it sits with the other click-on-the-photo tools.
+                // Also in the panel's Balance step; here it sits with the other click-on-the-photo tools, unless
+                // the window is so small that it would run into the zoom level.
                 let greys_ok = can && darkroom == 0;
-                ui.add_enabled_ui(greys_ok, |ui| {
-                    let label = if self.picking_greys { "Cancel greys" } else { "Pick greys" };
-                    if ghost(ui, label, self.picking_greys).on_hover_text("Click a dark grey and a light grey on the photo to take out colour casts").on_disabled_hover_text(why).clicked() {
-                        self.picking_greys = !self.picking_greys;
-                        self.picking_base = false;
-                        self.view = View::After;
-                    }
-                });
+                if ui.available_width() > 145.0 {
+                    ui.add_enabled_ui(greys_ok, |ui| {
+                        let label = if self.picking_greys { "Cancel greys" } else { "Pick greys" };
+                        if ghost(ui, label, self.picking_greys).on_hover_text("Click a dark grey and a light grey on the photo to take out colour casts").on_disabled_hover_text(why).clicked() {
+                            self.picking_greys = !self.picking_greys;
+                            self.picking_base = false;
+                            self.view = View::After;
+                        }
+                    });
+                }
             }
             if !neg {
                 divider(ui);
@@ -7062,7 +7067,7 @@ impl App {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| switch(ui, &mut locked)).inner
                         .on_hover_text("Print every frame from this frame's film base and levels, instead of measuring each one. For a roll shot in the same light");
                 });
-                ui.label(RichText::new(if np.levels.is_some() { "Film base and levels are fixed. Apply to the roll so every frame matches." } else { "Each frame is balanced on its own." }).size(12.0).color(TEXT2));
+                ui.label(RichText::new(if np.levels.is_some() { "Film base and levels are fixed. Apply to the other frames, below, so every frame matches." } else { "Each frame is balanced on its own." }).size(12.0).color(TEXT2));
                 if locked != np.levels.is_some() {
                     if locked {
                         if let Some(ph) = &self.photo {
@@ -7074,7 +7079,6 @@ impl App {
                         np.levels = None;
                     }
                 }
-                self.apply_to_roll(ui);
                 ui.add_space(6.0);
 
                 self.crop_and_scan(ui);
@@ -7128,9 +7132,10 @@ impl App {
             }
         }
         let label = if others == 0 { "Apply to roll".to_string() } else { format!("Apply to {others} other frame{}", if others == 1 { "" } else { "s" }) };
-        if ui.add_enabled(others > 0, egui::Button::new(label).min_size(vec2(ui.available_width(), 28.0)))
+        let on = self.params.neg.enabled;
+        if ui.add_enabled(others > 0 && on, egui::Button::new(label).min_size(vec2(ui.available_width(), 28.0)))
             .on_hover_text("Copy this conversion and colour profile to every frame in the folder, except rejected ones. Each keeps its crop, dust and Develop settings")
-            .on_disabled_hover_text("This is the only frame in the folder").clicked()
+            .on_disabled_hover_text(if on { "This is the only frame in the folder" } else { "This frame isn't converted" }).clicked()
         {
             let (neg, profile, name) = (self.params.neg.clone(), self.params.profile.clone(), negative::stock(&self.params.neg.stock).name);
             let files = self.roll_frames().into_iter().filter(|f| Some(f) != cur.as_ref()).collect();
@@ -7139,7 +7144,7 @@ impl App {
                 n => format!("Applied {name} to {}", roll_apply::frames(n)),
             });
         }
-        if converted > 0 && !self.can_undo_roll() {
+        if on && converted > 0 && !self.can_undo_roll() {
             ui.label(RichText::new(format!("{} converted already. This replaces their conversion.", if converted == others { "All of them are".to_string() } else if converted == 1 { "1 of them is".into() } else { format!("{converted} of them are") })).size(11.5).color(TEXT2));
         }
         self.roll_undo_row(ui);
@@ -7169,6 +7174,11 @@ impl App {
     }
 
     fn negative_footer(&mut self, ui: &mut Ui) {
+        // Always in sight: with one frame right, doing the same to the rest of the roll is the next step.
+        if !(self.params.neg.enabled && negative::stock(&self.params.neg.stock).kind == Kind::Slide) {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            self.apply_to_roll(ui);
+        }
         ui.columns(2, |c| {
             if c[0].add_enabled(self.params.neg.enabled, egui::Button::new("Reset conversion").min_size(vec2(c[0].available_width(), 32.0))).on_hover_text("Back to this stock's defaults, with an automatic film base").on_disabled_hover_text("This frame isn't converted").clicked() {
                 self.params.neg = negative::NegParams { enabled: true, stock: self.params.neg.stock.clone(), ..Default::default() };

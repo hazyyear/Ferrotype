@@ -315,6 +315,11 @@ fn gap_bases(img: &Rgb32FImage, frames: &[[f32; 4]], clear: Option<[f32; 3]>) ->
     out
 }
 
+/// "1 speck", "12 specks".
+fn specks(n: usize) -> String {
+    format!("{n} speck{}", if n == 1 { "" } else { "s" })
+}
+
 /// Film base from a photo of blank film: the middle of the frame, read through `profile` like the scans.
 fn base_from_file(f: &Path, profile: Option<&crate::calib::ColorProfile>) -> Result<[f32; 3], String> {
     let img = load::load_quick(f, 800)?;
@@ -427,7 +432,7 @@ impl App {
                         && s.generation == generation
                     {
                         let n: usize = d.iter().map(|v| v.len()).sum();
-                        self.status = format!("Found {n} specks of dust on {} frames", d.len());
+                        self.status = format!("Found {} of dust on {}", specks(n), roll_apply::frames(d.len()));
                         s.dust = Some(d);
                     }
                 }
@@ -1594,7 +1599,7 @@ impl App {
                 self.rate(&f, None, Some(0), None);
             }
         }
-        let healed = if dust > 0 { format!(". {dust} specks of dust are healed") } else { String::new() };
+        let healed = if dust > 0 { format!(". {} of dust healed", specks(dust)) } else { String::new() };
         self.status = match (new, changed, out) {
             (0, 0, n) => format!("{} marked rejected", roll_apply::frames(n)),
             (0, n, _) => format!("Updated {}{healed}", roll_apply::frames(n)),
@@ -1717,7 +1722,7 @@ impl App {
                 });
             }
             Some(c) => {
-                let dust = match c.dust { Some(0) => (true, "None found".to_string()), Some(d) => (d < 40, format!("{d} specks: heal them in Roll sheet or Develop")), None => (true, "—".into()) };
+                let dust = match c.dust { Some(0) => (true, "None found".to_string()), Some(d) => (d < 40, format!("{}: heal {} in Roll sheet or Develop", specks(d), if d == 1 { "it" } else { "them" })), None => (true, "—".into()) };
                 for (name, (ok, text)) in [("Exposure", c.exposure), ("Sharpness", c.sharp), ("Framing", c.framing), ("Dust", dust)] {
                     ui.horizontal(|ui| {
                         let (r, _) = ui.allocate_exact_size(vec2(12.0, 16.0), Sense::hover());
