@@ -1943,8 +1943,51 @@ pub fn render(src: &Rgb32FImage, p: &Params, scale: f32) -> Rgb32FImage {
     render_window(src, p, scale, None)
 }
 
+/// How far around itself a pixel of a finished render reads the photo, in pixels of the output (`full` is its
+/// whole size): what a window needs around it for its edges to come out as they do in a full render. The widest
+/// blurs count for as far as they still matter (at a fifth of a level or so).
+fn reach(p: &Params, scale: f32, full: (u32, u32)) -> u32 {
+    let long = full.0.max(full.1) as f32;
+    let um = long / p.format.long_um();
+    let far = |on: bool, sigma: f32| if on { sigma * 2.4 } else { 0.0 };
+    let of = |p: &Params| {
+        let halation = if p.hal_film { 1.53 * crate::film::HAL_SIGMA_UM * (p.hal_size / 40.0).max(0.05) * um } else { long * (0.002 + p.hal_size / 100.0 * 0.02) };
+        let light = far(p.hal_amt > 0.0, halation) + far(!p.fs_stock.is_empty(), 100.0 * um);
+        let tone = far(p.clarity != 0.0, long / 60.0).max(far(p.texture != 0.0, 4.0 * scale.max(0.25))).max(far(p.dehaze != 0.0, long / 80.0));
+        let sig = DetailSigmas::new(p, scale);
+        let on = |on: bool, sigma: f32| if on { 3 * BoxWidth::new(sigma).reach() } else { 0 };
+        let detail = on(true, sig.edge).max(on(p.nr_col > 0.0 || p.o_fringe > 0.0, sig.colour)).max(on(p.nr_lum > 0.0, sig.noise)).max(on(p.sh_amt > 0.0, sig.sharpen));
+        light + tone + detail as f32
+    };
+    let (mut widest, mut around) = (of(p), 0f32);
+    let (fw, fh, ..) = frame_of(p, full.0 as usize, full.1 as usize);
+    for m in p.masks.iter().filter(|m| !m.hidden && !m.parts.is_empty() && m.opacity > 0.0) {
+        widest = widest.max(of(&p.with_mask(&m.adj)));
+        // The mask's own soft edge, and the place an Auto mask dab took its colour from.
+        let dabs = m.parts.iter().filter_map(|part| if let Shape::Brush { dabs } = &part.shape { Some(dabs) } else { None }).flatten();
+        let auto = dabs.filter(|d| d[3].abs() > 1.5).map(|d| d[2] * fw.max(fh)).fold(0f32, f32::max);
+        around = around.max(auto + far(m.feather > 0.0, m.feather / 100.0 * fw.max(fh) * 0.04));
+    }
+    // In steps, so that a cached window isn't started afresh with every small change of a slider; and no more
+    // than makes sense for a view of a screen's size.
+    ((widest + around).ceil() as u32).next_multiple_of(32).min(640)
+}
+
+/// `win` with `m` pixels more on every side, as far as the output goes.
+fn widen([x, y, w, h]: Window, m: u32, full: (u32, u32)) -> Window {
+    let (x0, y0) = (x.saturating_sub(m), y.saturating_sub(m));
+    [x0, y0, (x + w + m).min(full.0).max(x0 + 1) - x0, (y + h + m).min(full.1).max(y0 + 1) - y0]
+}
+
+/// `win` out of a render of the wider window `wide`.
+fn cut(img: &Rgb32FImage, win: Window, wide: Window) -> Rgb32FImage {
+    let (x, y) = (win[0] - wide[0], win[1] - wide[1]);
+    crop_copy(img, x.min(img.width() - 1), y.min(img.height() - 1), win[2].max(1), win[3].max(1))
+}
+
 /// Render only `win` of the output (1:1 zoom). Everything that depends on position (vignettes, filters,
-/// grain, blur sizes) uses the whole output's coordinates, so the window matches the same part of a full render.
+/// grain, blur sizes) uses the whole output's coordinates, and what the effects read around the window is
+/// rendered with it, so the window matches the same part of a full render.
 /// A negative needs `p.neg.base` and `levels` set, since a window alone can't be analysed.
 pub fn render_window(src: &Rgb32FImage, p: &Params, scale: f32, win: Option<Window>) -> Rgb32FImage {
     // Old-style filters and brushes (settings from an older version) render as the masks they become.
@@ -1958,6 +2001,8 @@ pub fn render_window(src: &Rgb32FImage, p: &Params, scale: f32, win: Option<Wind
         &migrated
     };
     let (full_w, full_h) = output_size(src.width(), src.height(), p);
+    let asked = win;
+    let win = win.map(|v| widen(v, reach(p, scale, (full_w, full_h)), (full_w, full_h)));
     let (x0, y0) = win.map_or((0, 0), |v| (v[0] as usize, v[1] as usize));
     // before inversion: dust on a scan is healed on the negative
     let mut base = heal_window(src, p, win, (full_w, full_h));
@@ -1982,7 +2027,10 @@ pub fn render_window(src: &Rgb32FImage, p: &Params, scale: f32, win: Option<Wind
             });
         }
     }
-    if win.is_some() { img } else { add_border(img, &p.border) }
+    match (asked, win) {
+        (Some(asked), Some(win)) => cut(&img, asked, win),
+        _ => add_border(img, &p.border),
+    }
 }
 
 // ---------- stage cache (interactive renders) ----------
@@ -2094,7 +2142,8 @@ pub struct Cache {
     /// The photo's own settings, then one per mask that shows.
     slots: Vec<Slot>,
     weights: Vec<Option<(WeightsKey, Vec<f32>)>>,
-    /// The photo with its masks blended in, and with its border: only when there are any.
+    /// The photo with its masks blended in, and with its border (or cut back to the window asked for): only when
+    /// there are any.
     blend: Option<Rgb32FImage>,
     bordered: Option<Rgb32FImage>,
     /// Counts the finished global renders, for mask shapes that read the picture.
@@ -2195,12 +2244,14 @@ pub fn render_cached<'c>(src: &std::sync::Arc<Rgb32FImage>, p: &Params, scale: f
         migrated = q;
         &migrated
     };
+    let (full_w, full_h) = output_size(src.width(), src.height(), p);
+    let asked = win;
+    let win = win.map(|v| widen(v, reach(p, scale, (full_w, full_h)), (full_w, full_h)));
     if !cache.src.as_ref().is_some_and(|(s, sc, w)| std::sync::Arc::ptr_eq(s, src) && *sc == scale.to_bits() && *w == win) {
         cache.recycle();
         cache.src = Some((src.clone(), scale.to_bits(), win));
     }
     let mut ran = Ran::default();
-    let (full_w, full_h) = output_size(src.width(), src.height(), p);
     let at = Place { scale, full: (full_w, full_h), off: win.map_or((0, 0), |v| (v[0] as usize, v[1] as usize)) };
     let keep_gamut = KEEP_GAMUT.with(|k| k.get());
     let keys = p.stage_keys();
@@ -2276,7 +2327,10 @@ pub fn render_cached<'c>(src: &std::sync::Arc<Rgb32FImage>, p: &Params, scale: f
         }
     }
     let b = &p.border;
-    if win.is_none() && !(b.width <= 0.0 && b.aspect <= 0.0 && b.caption.trim().is_empty()) {
+    if let (Some(asked), Some(win)) = (asked, win) {
+        *bordered = (asked != win).then(|| cut(result, asked, win));
+        result = bordered.as_ref().unwrap_or(result);
+    } else if !(b.width <= 0.0 && b.aspect <= 0.0 && b.caption.trim().is_empty()) {
         *bordered = Some(add_border(result.clone(), b));
         result = bordered.as_ref().expect("set above");
     } else {
@@ -3231,6 +3285,35 @@ mod tests {
         for (x, y) in [(5, 5), (15, 12), (25, 25)] {
             let (a, b) = (full.get_pixel(40 + x, 20 + y).0, part.get_pixel(x, y).0);
             assert!((0..3).all(|k| (a[k] - b[k]).abs() < 0.03), "{a:?} vs {b:?}");
+        }
+    }
+
+    #[test]
+    fn window_has_the_full_renders_pixels_to_its_edges() {
+        let img = scene(1500, 1000);
+        let off = Params { sh_amt: 0.0, nr_col: 0.0, ..Default::default() };
+        let mask = |shape: Shape, feather: f32, adj: Params| Mask { feather, adj, parts: vec![MaskPart { shape, op: MaskOp::Add, invert: false }], ..Default::default() };
+        let oval = mask(Shape::Radial { c: [0.4, 0.5], rx: 0.1, ry: 0.06, angle: 20.0, feather: 50.0 }, 60.0, Params { exposure: 1.0, clarity: 50.0, ..Default::default() });
+        // An Auto mask dab whose middle is off screen, on the darker squares.
+        let dab = mask(Shape::Brush { dabs: vec![[0.34, 0.5, 0.05, 2.0]] }, 0.0, Params { exposure: 1.0, ..Default::default() });
+        for (what, p) in [
+            ("sharpening", Params { sh_amt: 100.0, sh_rad: 3.0, ..off.clone() }),
+            ("noise reduction", Params { nr_lum: 80.0, nr_col: 100.0, ..off.clone() }),
+            ("clarity", Params { clarity: 80.0, ..off.clone() }),
+            ("texture", Params { texture: 80.0, ..off.clone() }),
+            ("dehaze", Params { dehaze: 60.0, ..off.clone() }),
+            ("halation", Params { hal_amt: 60.0, hal_thr: 20.0, ..off.clone() }),
+            ("film halation", Params { hal_amt: 60.0, hal_thr: 20.0, hal_film: true, ..off.clone() }),
+            ("a film stock", Params { fs_stock: "kodak_portra_400".into(), ..off.clone() }),
+            ("a soft mask", Params { masks: vec![oval], ..off.clone() }),
+            ("an Auto mask dab", Params { masks: vec![dab], ..off.clone() }),
+        ] {
+            let win = [560, 420, 300, 200];
+            let full = crop_copy(&render(&img, &p, 1.0), win[0], win[1], win[2], win[3]);
+            let part = render_window(&img, &p, 1.0, Some(win));
+            assert_eq!(part.dimensions(), (300, 200));
+            let worst = full.iter().zip(part.iter()).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max) * 255.0;
+            assert!(worst < 1.5, "{what}: off by {worst} levels");
         }
     }
 
