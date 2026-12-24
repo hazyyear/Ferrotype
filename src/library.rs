@@ -184,7 +184,7 @@ pub fn members(c: &Collection) -> Vec<PathBuf> {
     }
     let rolls = Rolls::default();
     let mut out: Vec<PathBuf> = crate::photos_under(&c.folder).into_iter().map(|(_, p)| p).filter(|p| {
-        let params = crate::read_params(p).unwrap_or_default();
+        let params = crate::params_for(p);
         matches(&rolls.entry(p, &params), &c.query)
     }).collect();
     out.sort();

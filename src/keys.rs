@@ -44,6 +44,23 @@ pub const ACTIONS: &[(&str, &str, &str)] = &[
 ];
 
 /// Headings for the shortcuts list: each starts a group at the action with this id.
+/// Shortcuts that can't be changed, for the shortcuts dialog: (keys, what they do).
+pub const FIXED: &[(&str, &str)] = &[
+    ("Ctrl/Cmd+Z", "Undo"),
+    ("Ctrl/Cmd+Shift+Z", "Redo"),
+    ("Ctrl/Cmd+C", "Copy settings"),
+    ("Ctrl/Cmd+V", "Paste settings (onto the selection in Library and Cull)"),
+    ("Ctrl/Cmd+Shift+V", "Choose what to paste"),
+    ("Ctrl/Cmd+← →", "Previous / next frame, anywhere"),
+    ("Esc", "Leave a picker, a tool, then 1:1 zoom"),
+    ("Enter", "Finish a crop"),
+    ("?", "This list"),
+    ("Double-click a slider", "Back to its default"),
+    ("Shift+drag a slider", "Fine steps"),
+    ("Click a slider's value", "Type a value"),
+    ("Hold on the photo", "Show before"),
+];
+
 pub const GROUPS: &[(&str, &str)] = &[("rate0", "Rate and flag"), ("next", "Move around"), ("zoom", "Develop")];
 
 pub struct Keymap {
@@ -122,13 +139,18 @@ impl Keymap {
     }
 
     /// Bind `combo` to `id`; any other action on the same key loses it.
-    pub fn set(&mut self, id: &str, combo: String) {
-        for v in self.map.values_mut() {
-            if *v == combo {
+    /// Bind `combo` to `id`. A key does one thing, so another action that had it loses it: that action's name is
+    /// returned, so the user can be told.
+    pub fn set(&mut self, id: &str, combo: String) -> Option<&'static str> {
+        let mut lost = None;
+        for (k, v) in self.map.iter_mut() {
+            if *v == combo && k != id {
                 v.clear();
+                lost = ACTIONS.iter().find(|a| a.0 == k).map(|a| a.1);
             }
         }
         self.map.insert(id.into(), combo);
+        lost
     }
 
     pub fn reset(&mut self) {

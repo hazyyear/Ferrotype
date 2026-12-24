@@ -91,6 +91,11 @@ fn read_params_raw(path: &Path) -> Option<Params> {
     }
 }
 
+/// The photo's saved edits, or where an unedited one starts (`Params::for_file`).
+pub fn params_for(path: &Path) -> Params {
+    read_params(path).unwrap_or_else(|| Params::for_file(path))
+}
+
 /// Whether a photo should get the camera's tone curve now: it has none yet, and its settings weren't made on the
 /// flat look of older versions (`Params::process`; those would change under it). Lightroom settings imported from
 /// an XMP assume Lightroom's own base curve, so they get it.
@@ -156,7 +161,7 @@ fn contact_sheet(files: &[PathBuf], cols: u32, first: usize) -> Rgb32FImage {
     let (w, h) = (cols * (fw + gap) + gap, rows * (fh + label + gap) + gap);
     let frames: Vec<Option<Rgb32FImage>> = files.par_iter().map(|f| {
         let (img, toned) = load::load_quick_toned(f, cell).ok()?;
-        let mut p = Params { border: Default::default(), ..read_params(f).unwrap_or_default() };
+        let mut p = Params { border: Default::default(), ..params_for(f) };
         if toned {
             p.cam_curve.clear(); // the camera's JPEG already has it
         }
@@ -667,7 +672,7 @@ pub fn export_source(path: &Path, overrides: impl Fn(&mut Params)) -> Result<(Pa
     if sidecar_damaged(path) {
         return Err("its edits file is damaged, so it was not printed unedited (open it in the app to start fresh)".into());
     }
-    let mut p = read_params(path).unwrap_or_default();
+    let mut p = params_for(path);
     overrides(&mut p);
     let raw = load::load(path)?;
     // A RAW never opened in the app has no camera curve yet: measure it, as opening it would.
@@ -778,7 +783,7 @@ fn cli_import(args: &[String]) -> Result<(), String> {
             "--backup" => o.backup = it.next().ok_or("--backup needs a folder")?.clone(),
             "--all" => o.skip_known = false,
             "--dry-run" => dry = true,
-            f => src = Some(PathBuf::from(f)),
+            f => src = Some(operand(f, "import")?),
         }
     }
     let src = match src {
@@ -838,9 +843,40 @@ ferrotype lens FILES...         show which lens profile each photo gets
 ferrotype stocks                list film stock ids
 ferrotype ai-setup              download the optional AI denoise (ONNX Runtime, RawNIND and SCUNet, about 140 MB)";
 
+/// A file or folder given on the command line. Anything else that looks like an option is a typo, caught before any
+/// work is done: `--qualty 80` used to export at the default quality and report two failed "files".
+fn operand(a: &str, cmd: &str) -> Result<PathBuf, String> {
+    if a.starts_with("--") || (a.starts_with('-') && a.len() == 2 && a.as_bytes()[1].is_ascii_alphabetic()) {
+        return Err(format!("unknown option {a} (see ferrotype {cmd} --help)"));
+    }
+    Ok(PathBuf::from(a))
+}
+
+/// The lines of USAGE about one command.
+fn usage_of(cmd: &str) -> String {
+    let mut out = vec![];
+    let mut on = false;
+    for l in USAGE.lines() {
+        if l.starts_with("ferrotype") {
+            on = l.split_whitespace().nth(1) == Some(cmd);
+        }
+        if on {
+            out.push(l);
+        }
+    }
+    if out.is_empty() { USAGE.to_string() } else { out.join("\n") }
+}
+
 fn cli_export(args: &[String]) -> Result<(), String> {
     let (mut out, mut o, mut neg, mut files) = (PathBuf::from("."), ExportOpts::default(), None::<String>, vec![]);
     let mut lens_auto = false;
+    // A saved preset is the starting point, wherever it is given: options next to it change it, before or after.
+    if let Some(i) = args.iter().position(|a| a == "--preset") {
+        let v = args.get(i + 1).ok_or("--preset needs the name of a saved export preset")?;
+        let all = ExportPreset::load_all();
+        let pr = all.iter().find(|x| x.name.eq_ignore_ascii_case(v)).ok_or_else(|| format!("no export preset called {v}. Saved: {}", all.iter().map(|x| x.name.as_str()).collect::<Vec<_>>().join(", ")))?;
+        o = pr.opts();
+    }
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -860,10 +896,7 @@ fn cli_export(args: &[String]) -> Result<(), String> {
                 o.out_sharp_amt = match amt { "low" => 0, "high" => 2, _ => 1 };
             }
             "--preset" => {
-                let v = it.next().ok_or("--preset needs the name of a saved export preset")?;
-                let all = ExportPreset::load_all();
-                let pr = all.iter().find(|x| x.name.eq_ignore_ascii_case(v)).ok_or_else(|| format!("no export preset called {v}. Saved: {}", all.iter().map(|x| x.name.as_str()).collect::<Vec<_>>().join(", ")))?;
-                o = ExportOpts { upright: o.upright, ..pr.opts() };
+                it.next(); // applied first, above
             }
             "--no-copyright" => o.copyright = false,
             "--neg" => neg = Some(it.next().ok_or("--neg needs a stock id")?.clone()),
@@ -896,7 +929,7 @@ fn cli_export(args: &[String]) -> Result<(), String> {
                 let (_, canvas, long, q) = output::SETS.iter().find(|s| s.0.eq_ignore_ascii_case(v)).ok_or("--set is instagram, story or portfolio")?;
                 (o.canvas, o.long_edge, o.quality, o.ext) = (*canvas, *long, *q, "jpg");
             }
-            f => files.push(PathBuf::from(f)),
+            f => files.push(operand(f, "export")?),
         }
     }
     if files.is_empty() {
@@ -1050,6 +1083,70 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_sidecars_and_xmps_are_never_written_over() {
+        let dir = std::env::temp_dir().join(format!("ferrotype-utf8-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let photo = dir.join("c.NEF");
+        // One stray byte: damaged, kept, not taken for "no edits".
+        std::fs::write(sidecar(&photo), b"{\"exposure\": 1.5, \"title\": \"\xff\"}").unwrap();
+        assert!(sidecar_damaged(&photo) && read_params(&photo).is_none());
+        // Lightroom's XMP with a Latin-1 keyword: its develop settings must survive a rating.
+        let lr = b"<x:xmpmeta><rdf:RDF><rdf:Description crs:Exposure2012=\"+0.50\" xmp:Rating=\"2\"><dc:subject><rdf:Bag><rdf:li>caf\xe9</rdf:li></rdf:Bag></dc:subject></rdf:Description></rdf:RDF></x:xmpmeta>";
+        std::fs::write(photo.with_extension("xmp"), lr).unwrap();
+        write_params(&photo, &Params { rating: 4, ..Default::default() }).unwrap();
+        assert_eq!(std::fs::read(photo.with_extension("xmp")).unwrap(), lr.to_vec());
+        assert!(dir.join("c.NEF.ferrotype.json.damaged").is_file());
+        // A second damaged file doesn't replace the first copy.
+        std::fs::write(sidecar(&photo), "oops").unwrap();
+        write_params(&photo, &Params::default()).unwrap();
+        assert!(dir.join("c.NEF.ferrotype.json.damaged-2").is_file());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn settings_from_files_are_kept_in_range() {
+        let x = r#"<x:xmpmeta><rdf:Description crs:SharpenRadius="1e9" crs:ColorNoiseReduction="1000000000" crs:Exposure2012="NaN" crs:Sharpness="40"/></x:xmpmeta>"#;
+        let (_, p) = xmp::parse(x);
+        assert!(p.sh_rad <= 3.0 && p.nr_col <= 100.0 && p.exposure.is_finite());
+        // And they render (a tiny frame; this asked for a 24 GB blur and aborted).
+        let img = Rgb32FImage::from_pixel(64, 48, image::Rgb([0.3, 0.3, 0.3]));
+        let mut q = Params { sh_rad: -1e9, nr_lum: 1e30, nr_col: f32::INFINITY, border: develop::Border { aspect: 1e-9, width: 1e9, ..Default::default() }, ..Default::default() };
+        q.sanitize();
+        let out = develop::add_border(develop::render(&img, &q, 1.0), &q.border);
+        assert!(out.width() < 1000 && out.height() < 1000);
+    }
+
+    #[test]
+    fn rendered_files_start_without_capture_sharpening() {
+        assert_eq!(Params::for_file(Path::new("a.jpg")).sh_amt, 0.0);
+        assert_eq!(Params::for_file(Path::new("a.tif")).nr_col, 0.0);
+        assert_eq!(Params::for_file(Path::new("a.NEF")).sh_amt, Params::default().sh_amt);
+        // Neither start counts as an edit.
+        assert!(!Params::for_file(Path::new("a.jpg")).is_edited() && !Params::default().is_edited());
+    }
+
+    #[test]
+    fn contact_pages_never_replace_a_file() {
+        let dir = std::env::temp_dir().join(format!("ferrotype-pages-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("roll-p2.jpg"), "keep").unwrap();
+        // One column, 10 rows a page: 11 frames make two pages.
+        let files: Vec<PathBuf> = (0..11).map(|i| dir.join(format!("missing{i}.jpg"))).collect();
+        let written = save_contact_sheets(&files, 1, &dir.join("roll.jpg")).unwrap();
+        assert_eq!(written, vec![dir.join("roll-p1.jpg"), dir.join("roll-p2-2.jpg")]);
+        assert_eq!(std::fs::read_to_string(dir.join("roll-p2.jpg")).unwrap(), "keep");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn command_line_typos_are_caught() {
+        assert!(operand("--qualty", "export").unwrap_err().contains("unknown option --qualty"));
+        assert!(operand("-q", "export").is_err());
+        assert_eq!(operand("IMG_1.NEF", "export").unwrap(), PathBuf::from("IMG_1.NEF"));
+        assert!(usage_of("contact").starts_with("ferrotype contact") && !usage_of("contact").contains("ferrotype export"));
+    }
+
+    #[test]
     fn rejecting_the_jpeg_of_a_pair_leaves_the_raw_alone() {
         let dir = std::env::temp_dir().join(format!("ferrotype-pair-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1143,8 +1240,8 @@ mod tests {
 
 fn cli_hdr(args: &[String]) -> Result<(), String> {
     let (auto, files): (bool, Vec<PathBuf>) = match args.first().map(String::as_str) {
-        Some("--auto") => (true, args[1..].iter().map(PathBuf::from).collect()),
-        _ => (false, args.iter().map(PathBuf::from).collect()),
+        Some("--auto") => (true, args[1..].iter().map(|a| operand(a, "hdr")).collect::<Result<_, _>>()?),
+        _ => (false, args.iter().map(|a| operand(a, "hdr")).collect::<Result<_, _>>()?),
     };
     if files.is_empty() {
         return Err(USAGE.into());
@@ -1172,7 +1269,7 @@ fn cli_geotag(args: &[String]) -> Result<(), String> {
             "--gpx" => gpx = Some(it.next().ok_or("--gpx needs a track file")?.into()),
             "--offset" => offset = Some((it.next().and_then(|v| v.parse::<f32>().ok()).ok_or("--offset needs hours, like +2 or -5.5")? * 60.0).round() as i32),
             "--dry-run" => dry = true,
-            f => files.push(PathBuf::from(f)),
+            f => files.push(operand(f, "geotag")?),
         }
     }
     let gpx = gpx.ok_or(USAGE)?;
@@ -1188,7 +1285,7 @@ fn cli_geotag(args: &[String]) -> Result<(), String> {
                 n += 1;
                 println!("{}  {}", f.display(), geotag::describe(&g));
                 if !dry {
-                    let mut p = read_params(&f).unwrap_or_default();
+                    let mut p = params_for(&f);
                     p.gps = Some(g.into());
                     write_params(&f, &p).map_err(|e| e.to_string())?;
                 }
@@ -1209,7 +1306,7 @@ fn cli_gallery(args: &[String]) -> Result<(), String> {
             "--title" => o.title = it.next().ok_or("--title needs a title")?.clone(),
             "--size" => o.size = it.next().and_then(|v| v.parse().ok()).ok_or("--size needs the long edge in pixels")?,
             "--no-details" => o.details = false,
-            f => files.push(PathBuf::from(f)),
+            f => files.push(operand(f, "gallery")?),
         }
     }
     let mut files: Vec<PathBuf> = files.iter().flat_map(|f| if f.is_dir() { photos_under(f).into_iter().map(|p| p.1).collect() } else { vec![f.clone()] }).collect();
@@ -1233,7 +1330,7 @@ fn cli_gallery(args: &[String]) -> Result<(), String> {
 }
 
 fn cli_stack(args: &[String]) -> Result<(), String> {
-    let mut files: Vec<PathBuf> = args.iter().map(PathBuf::from).collect();
+    let mut files: Vec<PathBuf> = args.iter().map(|a| operand(a, "stack")).collect::<Result<_, _>>()?;
     if files.len() < 2 {
         return Err(USAGE.into());
     }
@@ -1257,7 +1354,7 @@ fn cli_rename(args: &[String]) -> Result<(), String> {
                 println!("Put back {n} names");
                 return Ok(());
             }
-            f => files.push(PathBuf::from(f)),
+            f => files.push(operand(f, "rename")?),
         }
     }
     if pattern.is_empty() || files.is_empty() {
@@ -1281,7 +1378,7 @@ fn cli_pano(args: &[String]) -> Result<(), String> {
         match a.as_str() {
             "--warp" => warp = true,
             "--projection" => proj = it.next().and_then(|v| pano::Projection::parse(v)).ok_or("--projection is auto, cylindrical, spherical or perspective")?,
-            f => files.push(PathBuf::from(f)),
+            f => files.push(operand(f, "pano")?),
         }
     }
     if files.len() < 2 {
@@ -1299,7 +1396,7 @@ fn cli_contact(args: &[String]) -> Result<(), String> {
         match a.as_str() {
             "--out" => out = Some(it.next().ok_or("--out needs a file name")?.into()),
             "--cols" => cols = it.next().and_then(|v| v.parse().ok()).ok_or("--cols needs a number")?,
-            f => files.push(PathBuf::from(f)),
+            f => files.push(operand(f, "contact")?),
         }
     }
     if files.is_empty() {
@@ -1319,6 +1416,15 @@ fn cli_contact(args: &[String]) -> Result<(), String> {
 fn main() {
     cpu::start_workers();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    const COMMANDS: [&str; 12] = ["export", "contact", "pano", "import", "rename", "hdr", "stack", "geotag", "gallery", "lens", "stocks", "ai-setup"];
+    // `ferrotype export --help`: that command's part of the help, and nothing done (contact used to write a sheet
+    // captioned "--help", gallery to make an empty folder).
+    if let Some(cmd) = args.first().filter(|c| COMMANDS.contains(&c.as_str()))
+        && args[1..].iter().any(|a| a == "-h" || a == "--help")
+    {
+        println!("{}", usage_of(cmd));
+        return;
+    }
     let result = match args.first().map(String::as_str) {
         Some("export") => cli_export(&args[1..]),
         Some("contact") => cli_contact(&args[1..]),
@@ -1338,7 +1444,8 @@ fn main() {
             Ok(())
         }
         Some("stocks") => {
-            negative::STOCKS.iter().for_each(|s| println!("{:<16} {} {}", s.id, s.brand, s.name));
+            // "Generic C-41", not "Generic Generic C-41".
+            negative::STOCKS.iter().for_each(|s| if s.name.starts_with(s.brand) { println!("{:<16} {}", s.id, s.name) } else { println!("{:<16} {} {}", s.id, s.brand, s.name) });
             Ok(())
         }
         Some("ai-setup") => denoise::install(&|f, what| eprint!("\rDownloading {what}… {:.0}%   ", f * 100.0)).map(|()| eprintln!("\nAI denoise installed in {}", denoise::dir().unwrap_or_default().display())),
@@ -1346,10 +1453,23 @@ fn main() {
             println!("{USAGE}");
             Ok(())
         }
+        Some("-V" | "--version") => {
+            println!("ferrotype {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        // A typo (`ferrotype exprot`) or a missing file says so instead of opening an empty window.
+        // (Old macOS launches pass a process serial number, -psn_…: that opens the editor as usual.)
+        Some(other) if other.starts_with("-psn_") => app::run(None).map_err(|e| e.to_string()),
+        Some(other) if !Path::new(other).exists() => Err(if other.starts_with('-') {
+            format!("unknown option {other} (see ferrotype --help)")
+        } else {
+            format!("{other}: no such file, folder or command (see ferrotype --help)")
+        }),
         other => app::run(other.map(PathBuf::from)).map_err(|e| e.to_string()),
     };
     if let Err(e) = result {
         eprintln!("{e}");
-        std::process::exit(1);
+        // 2 for a command line that can't be used, as most tools do; 1 when the work itself failed.
+        std::process::exit(if e.starts_with("unknown option") || e.contains("see ferrotype --help") || e == USAGE { 2 } else { 1 });
     }
 }

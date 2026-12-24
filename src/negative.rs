@@ -471,6 +471,9 @@ fn densities(c: &[f32], base: [f32; 3], mono: bool) -> [f32; 3] {
     if mono { [(d[0] + d[1] + d[2]) / 3.0; 3] } else { d }
 }
 
+/// Density above the film base (in every channel) below which a sample is taken for clear, unexposed film.
+const CLEAR_FILM_D: f32 = 0.04;
+
 /// Analyse a frame: base and per-channel density range. Used for auto mode and for "lock roll".
 pub fn analyse(img: &Rgb32FImage, np: &NegParams) -> ([f32; 3], [[f32; 2]; 3]) {
     let px = samples(img);
@@ -485,9 +488,15 @@ pub fn analyse(img: &Rgb32FImage, np: &NegParams) -> ([f32; 3], [[f32; 2]; 3]) {
             *d = [(d[0] + d[1] + d[2]) / 3.0; 3];
         }
     }
+    // Clear film (the rebate, the gaps between frames) is the base itself: it says nothing about the picture's
+    // darkest tone. Counted in, any rebate in the scan set the black point, so shadows came out grey. Left out,
+    // unless that would leave almost nothing (a blank frame).
+    let clear = |d: &[f32; 3]| d.iter().all(|v| *v < CLEAR_FILM_D);
+    let scene = ds.iter().filter(|d| !clear(d)).count();
+    let keep = |d: &[f32; 3]| scene * 20 < ds.len() || !clear(d);
     let mut levels = [[0f32; 2]; 3];
     levels.par_iter_mut().enumerate().for_each(|(c, l)| {
-        let mut v: Vec<f32> = ds.iter().map(|d| d[c]).collect();
+        let mut v: Vec<f32> = ds.iter().filter(|d| keep(d)).map(|d| d[c]).collect();
         let lo = percentile(&mut v, 0.001);
         let hi = percentile(&mut v, 0.998);
         *l = [lo, hi.max(lo + 0.05)];

@@ -433,6 +433,24 @@ impl Params {
         p
     }
 
+    /// A built-in preset applied as Lightroom applies one: only the groups of settings it changes from the defaults,
+    /// so a contrast-and-grain look keeps the photo's exposure, white balance, sharpening and noise reduction
+    /// (picking one used to put them all back to the defaults). A preset that changes nothing ("Ferro Natural")
+    /// is a full reset of the look.
+    pub fn with_preset(&self, preset: &Params) -> Params {
+        let groups = preset.changed_groups();
+        if !groups.iter().any(|g| *g) {
+            return self.with_look_of(preset);
+        }
+        self.with_parts_of(preset, &groups)
+    }
+
+    /// For each of PASTE_GROUPS, whether these settings differ from the defaults there.
+    pub fn changed_groups(&self) -> Vec<bool> {
+        let (Ok(serde_json::Value::Object(me)), Ok(serde_json::Value::Object(d))) = (serde_json::to_value(self), serde_json::to_value(Params::default())) else { return vec![true; PASTE_GROUPS.len()] };
+        PASTE_GROUPS.iter().map(|(_, keys, _)| keys.iter().any(|k| me.get(*k) != d.get(*k))).collect()
+    }
+
     /// These settings with the chosen groups of `other`'s (see PASTE_GROUPS; `on[i]` for group i). Everything
     /// else, including the rating, keywords and lens profile, stays as it is. Used by Paste and Sync.
     pub fn with_parts_of(&self, other: &Params, on: &[bool]) -> Params {
@@ -639,7 +657,20 @@ impl Params {
 
     /// True when the photo has edits, ignoring its rating, flag, label and snapshots.
     pub fn is_edited(&self) -> bool {
-        Params { rating: 0, flag: 0, label: 0, snapshots: vec![], cam_curve: vec![], process: 2, keywords: vec![], title: String::new(), caption: String::new(), gps: None, strip_frame: false, ..self.clone() } != Params::default()
+        let bare = Params { rating: 0, flag: 0, label: 0, snapshots: vec![], cam_curve: vec![], process: 2, keywords: vec![], title: String::new(), caption: String::new(), gps: None, strip_frame: false, ..self.clone() };
+        bare != Params::default() && bare != Params::rendered_default()
+    }
+
+    /// Where a photo starts. A RAW gets capture sharpening and colour noise reduction, as in Lightroom; a file that
+    /// is already a finished picture (JPEG, TIFF, PNG, a lab scan) gets neither, as Lightroom does too: an untouched
+    /// JPEG used to come out crunchier, with its noise sharpened and its fine colour smoothed away.
+    pub fn for_file(path: &std::path::Path) -> Params {
+        if crate::load::is_raw_photo(path) { Params::default() } else { Params::rendered_default() }
+    }
+
+    /// `for_file` for a file that isn't a RAW.
+    pub fn rendered_default() -> Params {
+        Params { sh_amt: 0.0, nr_col: 0.0, ..Params::default() }
     }
 
     /// Turn a quarter clockwise (or back), carrying the crop, spots, filters and brush strokes along.

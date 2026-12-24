@@ -279,6 +279,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn keywords_rewrite_survives_a_stray_closing_tag() {
+        let mut x = "<!-- </dc:subject> --><rdf:Description xmlns:dc=\"x\"><dc:subject><rdf:Bag><rdf:li>old</rdf:li></rdf:Bag></dc:subject></rdf:Description>".to_string();
+        set_keywords(&mut x, &["new".into()]);
+        assert!(x.contains("new") && !x.contains(">old<"));
+    }
+
+    #[test]
     fn reads_lightroom_settings() {
         let x = r#"<x:xmpmeta><rdf:RDF><rdf:Description crs:Exposure2012="+0.50" crs:Contrast2012="+12" crs:HueAdjustmentBlue="-20"
             crs:ColorGradeShadowHue="210" crs:ColorGradeShadowSat="15" crs:HasCrop="True" crs:CropLeft="0.1" crs:CropRight="0.9"

@@ -10,7 +10,7 @@ use crate::load::{self, linear_to_srgb};
 use crate::negative::{self, Kind, Look, STOCKS};
 use crate::widgets::*;
 use crate::keys::{self, Keymap};
-use crate::{ExportOpts, save_contact_sheets, denoise, import_xmp_preset, read_params, scan, write_export, write_params};
+use crate::{ExportOpts, save_contact_sheets, denoise, import_xmp_preset, params_for, read_params, scan, write_export, write_params};
 use eframe::egui;
 use egui::{Align, Align2, Color32, ColorImage, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2};
 use image::Rgb32FImage;
@@ -337,7 +337,7 @@ impl Opened {
 
     /// The settings `path` opens with: its saved edits, and for a RAW opened the first time its camera's curve.
     fn first_settings(&self, path: &Path) -> Params {
-        self.with_cam_curve(read_params(path).unwrap_or_default())
+        self.with_cam_curve(params_for(path))
     }
 
     /// `p` as the photo opens with it: a RAW that has no camera curve yet gets the one measured from it.
@@ -579,6 +579,10 @@ pub struct App {
     picking_greys: bool,
     status: String,
     presets: Vec<(String, Params)>,
+    /// The Library panel's camera details: the photo they are for, read once when it is selected.
+    info_shot: Option<(PathBuf, Option<crate::lens::Shot>)>,
+    /// The first this many presets are built in (they change only what they set); the rest are the user's.
+    builtin_presets: usize,
     preset_tex: Vec<TextureHandle>,
     last_preset: Option<usize>,
     /// Preset Amount: the settings before the preset, what the preset gave at 100%, and the amount (0–200).
@@ -744,6 +748,12 @@ pub(crate) fn panic_text(e: &(dyn std::any::Any + Send)) -> String {
     e.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| e.downcast_ref::<String>().cloned()).unwrap_or_else(|| "internal error".into())
 }
 
+/// A status message that reports something going wrong.
+fn status_is_error(s: &str) -> bool {
+    let l = s.to_lowercase();
+    ["fail", "could not", "couldn't", "can't", "cannot", "error", "not saved", "stopped unexpectedly"].iter().any(|w| l.contains(w))
+}
+
 fn user_preset_dir() -> Option<PathBuf> {
     Some(crate::keys::dirs_config()?.join("presets"))
 }
@@ -878,9 +888,18 @@ fn srgb_color_image(img: &Rgb32FImage) -> ColorImage {
 }
 
 /// Every preset on a small copy of the photo, for the looks panel.
-pub(crate) fn look_thumbs(preview: &Rgb32FImage, presets: &[(String, Params)], params: &Params) -> Vec<ColorImage> {
+pub(crate) fn look_thumbs(preview: &Rgb32FImage, presets: &[(String, Params)], builtin: usize, params: &Params) -> Vec<ColorImage> {
     let small = load::fit(preview, 96);
-    presets.par_iter().map(|(_, p)| to_color_image(&develop::render(&small, &params.with_look_of(&Params { border: params.border.clone(), ..p.clone() }), 0.05))).collect()
+    presets.par_iter().enumerate().map(|(i, (_, p))| to_color_image(&develop::render(&small, &preset_on(params, i < builtin, p), 0.05))).collect()
+}
+
+/// `base` with a preset applied, keeping its border: a built-in look changes only what it sets (`with_preset`); the
+/// user's own presets, saved from a photo, bring all their settings.
+fn preset_on(base: &Params, builtin: bool, preset: &Params) -> Params {
+    let p = Params { border: base.border.clone(), ..preset.clone() };
+    let mut out = if builtin { base.with_preset(&p) } else { base.with_look_of(&p) };
+    out.border = base.border.clone();
+    out
 }
 
 /// An sRGB-encoded picture as a texture, through the screen's colour profile when one is set.
@@ -903,6 +922,13 @@ fn encode(img: &Rgb32FImage) -> Rgb32FImage {
     let mut o = img.clone();
     o.par_iter_mut().for_each(|v| *v = linear_to_srgb(*v));
     o
+}
+
+/// Where a texture goes to fit inside `cell`, whole and centred.
+fn fit_rect(tex: &TextureHandle, cell: Rect) -> Rect {
+    let s = tex.size_vec2();
+    let k = (cell.width() / s.x).min(cell.height() / s.y);
+    Rect::from_center_size(cell.center(), s * k)
 }
 
 /// UV rect that crops a texture to fill `aspect` (w/h), centred.
@@ -1066,6 +1092,7 @@ impl App {
     fn new() -> Self {
         let (tx, rx) = mpsc::channel();
         let mut presets = crate::presets::builtin();
+        let builtin_presets = presets.len();
         if let Some(dir) = user_preset_dir() {
             let mut user: Vec<(String, Params)> = std::fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|e| {
                 let p = e.path();
@@ -1084,7 +1111,7 @@ impl App {
             lib_filter: [true; 4], lib_status: 0, stack_bursts: false, bursts: vec![], burst_of: Default::default(), burst_open: Default::default(), bursts_key: None, current: None, photo: None, loading: false, params: Params::default(), prev_params: None,
             rendered: None, caches: Default::default(), render_busy: false, photo_gen: 0, tex: None, before_tex: None, last_rgb: None, hover_rgb: None, shown_w: 0.0, bins: [[0.0; 128]; 3], scope: 0, scopes: Default::default(), scope_tex: None, scope_dirty: false, scope_tall: false, darkroom: 0, clip_view: false,
             history: vec![Params::default()], hist_pos: 0, copied: None, view: View::After, holding_before: false, picking_base: false, picking_greys: false,
-            status: String::new(), presets, preset_tex: vec![], last_preset: None, preset_mix: None, preset_amt: 100.0, preset_name: String::new(), stock_query: String::new(), my_stocks: negative::custom_stocks(), my_stock_name: String::new(), proof: 0,
+            status: String::new(), presets, info_shot: None, builtin_presets, preset_tex: vec![], last_preset: None, preset_mix: None, preset_amt: 100.0, preset_name: String::new(), stock_query: String::new(), my_stocks: negative::custom_stocks(), my_stock_name: String::new(), proof: 0,
             stock_tab: 0, mixer_tab: 0, open: [true, false, false, false, false, false, false, false, false, false, false, false, false, false, false], tool: Tool::None,
             zoom: None, curve_chan: 0, curve_grab: None, curve_big: false, samples: vec![], target_mode: 0, target_hit: None, rename_dlg: None, paste_groups: develop::paste_defaults(), paste_dlg: None, import_dlg: None, import_busy: false, geo_dlg: None, mask_ui: MaskUi::default(), chart: ChartUi::new(), profiles: crate::calib::saved(), dcps: (None, vec![]),
             crop_grab: None, crop_aspect: 0, crop_guide: 0, crop_custom: [5.0, 7.0], crop_portrait: false, straighten: false, straighten_line: None, guided: false, guides: vec![], spot_size: 2.0, heal_mode: 0, spot_sel: None, heal_drag: None, view_map: [1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0], photo_wh: [1.0, 1.0],
@@ -1150,7 +1177,7 @@ impl App {
         std::thread::spawn(move || {
             let rolls = crate::library::Rolls::default();
             let entries: Vec<(PathBuf, crate::library::Entry)> = files.par_iter().map(|f| {
-                let p = read_params(f).unwrap_or_default();
+                let p = params_for(f);
                 (f.clone(), rolls.entry(f, &p))
             }).collect();
             let _ = tx.send(Msg::Indexed(generation, entries));
@@ -1160,7 +1187,7 @@ impl App {
     /// Refresh one photo's search details after its keywords or rating changed.
     fn reindex(&mut self, f: &Path) {
         if self.search.contains_key(f) {
-            let p = read_params(f).unwrap_or_default();
+            let p = params_for(f);
             self.search.insert(f.to_path_buf(), crate::library::entry(f, &p));
         }
     }
@@ -1292,7 +1319,7 @@ impl App {
         if self.current.is_some() {
             self.prev_params = Some(self.params.clone());
         }
-        self.params = read_params(&path).unwrap_or_default();
+        self.params = params_for(&path);
         if crate::sidecar_damaged(&path) {
             self.status = "This photo's edits file was damaged, so it starts fresh. The old file is kept as .damaged".into();
         }
@@ -1883,10 +1910,10 @@ impl App {
         // picture is up, so neither the window nor that first picture waits for them.
         if self.preset_tex.is_empty() && !self.looks_busy && self.rendered.is_some() && !self.presets.is_empty() {
             self.looks_busy = true;
-            let (preview, presets, params) = (photo.preview.clone(), self.presets.clone(), self.params.clone());
+            let (preview, presets, params, builtin) = (photo.preview.clone(), self.presets.clone(), self.params.clone(), self.builtin_presets);
             let (generation, tx, ctx2) = (self.looks_gen, self.tx.clone(), ctx.clone());
             std::thread::spawn(move || {
-                let _ = tx.send(Msg::Looks(generation, look_thumbs(&preview, &presets, &params)));
+                let _ = tx.send(Msg::Looks(generation, look_thumbs(&preview, &presets, builtin, &params)));
                 ctx2.request_repaint();
             });
         }
@@ -2210,15 +2237,21 @@ impl App {
     /// Apply `f` to every other photo's saved settings in the folder.
     /// On a thread: a cloud or network folder of a thousand frames is thousands of slow file operations.
     fn sync_folder(&mut self, f: impl Fn(&Params) -> Params + Send + Sync + 'static) {
-        self.commit();
         let cur = self.current.clone();
         let files: Vec<PathBuf> = self.files.iter().filter(|p| Some(*p) != cur.as_ref()).cloned().collect();
+        self.sync_files(files, f);
+    }
+
+    /// Apply `f` to the saved settings of `files`, on a thread (the open photo among them is changed on screen too,
+    /// when the result arrives).
+    fn sync_files(&mut self, files: Vec<PathBuf>, f: impl Fn(&Params) -> Params + Send + Sync + 'static) {
+        self.commit();
         let tx = self.tx.clone();
         self.status = format!("Syncing {} frames…", files.len());
         let f = Arc::new(f);
         std::thread::spawn(move || {
             let done: Vec<(PathBuf, Meta)> = files.into_iter().filter_map(|p| {
-                let q = f(&read_params(&p).unwrap_or_default());
+                let q = f(&params_for(&p));
                 write_params(&p, &q).ok().map(|()| (p, Meta::of(&q)))
             }).collect();
             let _ = tx.send(Msg::Synced(done, f));
@@ -2422,8 +2455,8 @@ impl App {
             if sync {
                 let me = self.params.clone();
                 self.sync_folder(move |other| other.with_parts_of(&me, &on));
-            } else if let Some(c) = &self.copied {
-                self.params = self.params.with_parts_of(c, &on);
+            } else {
+                self.paste_settings(matches!(self.module, Module::Library | Module::Cull));
             }
         }
         if go || !open {
@@ -2530,7 +2563,7 @@ impl App {
             self.commit();
             let mut n = 0;
             for (f, g) in &placed {
-                let mut p = if self.current.as_ref() == Some(f) { self.params.clone() } else { read_params(f).unwrap_or_default() };
+                let mut p = if self.current.as_ref() == Some(f) { self.params.clone() } else { params_for(f) };
                 p.gps = Some((*g).into());
                 if write_params(f, &p).is_ok() {
                     n += 1;
@@ -3553,7 +3586,7 @@ impl App {
             apply(&mut self.params);
             return;
         }
-        let mut p = read_params(f).unwrap_or_default();
+        let mut p = params_for(f);
         apply(&mut p);
         match write_params(f, &p) {
             Ok(()) => {
@@ -3627,7 +3660,7 @@ impl App {
             }
             let data = (|| {
                 let (img, toned) = load::load_quick_toned(&f, 2560).ok()?;
-                let mut p = Params { border: Default::default(), ..read_params(&f).unwrap_or_default() };
+                let mut p = Params { border: Default::default(), ..params_for(&f) };
                 if toned {
                     p.cam_curve.clear(); // the camera's JPEG already has it
                 }
@@ -4074,11 +4107,13 @@ impl App {
                     self.tool = Tool::None;
                 }
                 self.ensure_search();
-                if !browse {
-                    let name = self.current.as_ref().and_then(|c| c.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                    let line = [name, self.status.clone()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
-                    ui.add(egui::Label::new(RichText::new(line).monospace().color(TEXT3).size(11.0)).truncate());
-                }
+                // The status shows in every tab: batch prints, contact sheets, merges and renames start in Library
+                // and Cull, and their progress and errors went unseen there. Errors stand out.
+                let name = if browse { String::new() } else { self.current.as_ref().and_then(|c| c.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default() };
+                let line = [name, self.status.clone()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+                let err = status_is_error(&self.status);
+                let text = RichText::new(&line).monospace().size(11.5).color(if err { WARN } else { TEXT3 });
+                ui.add(egui::Label::new(text).truncate()).on_hover_text(line);
             });
         });
     }
@@ -4087,7 +4122,7 @@ impl App {
         ui.horizontal_centered(|ui| {
             let neg = self.module == Module::Negative;
             // Mockup order: Negative | Split | Positive in the Negative module.
-            let (labels, order): (&[&str], &[View]) = if neg { (&["Positive", "Negative", "Split"], &[View::After, View::Before, View::Split]) } else { (&["After", "Before", "Split", "2-up"], &[View::After, View::Before, View::Wipe, View::Split]) };
+            let (labels, order): (&[&str], &[View]) = if neg { (&["Positive", "Negative", "2-up"], &[View::After, View::Before, View::Split]) } else { (&["After", "Before", "Split", "2-up"], &[View::After, View::Before, View::Wipe, View::Split]) };
             let mut i = order.iter().position(|v| *v == self.view).unwrap_or(0);
             // A darkroom view replaces the canvas, so the view buttons do nothing while one is open.
             let darkroom = self.darkroom_view();
@@ -4979,14 +5014,12 @@ impl App {
                         ui.allocate_ui_with_layout(vec2(cell, cell / 1.5 + 26.0), Layout::top_down(Align::LEFT), |ui| {
                             ui.spacing_mut().item_spacing.y = 6.0;
                             let size = vec2(cell, cell / 1.5);
-                            let resp = match self.thumb(f) {
-                                Some(t) => ui.add(egui::Image::new(t).uv(cover_uv(t, 1.5)).fit_to_exact_size(size).maintain_aspect_ratio(false).corner_radius(6).sense(Sense::click())),
-                                None => {
-                                    let (r, resp) = ui.allocate_exact_size(size, Sense::click());
-                                    ui.painter().rect_filled(r, 6.0, CARD);
-                                    resp
-                                }
-                            };
+                            // The whole frame, fitted in the cell: cropped to fill it, a portrait showed only its middle.
+                            let (r, resp) = ui.allocate_exact_size(size, Sense::click());
+                            ui.painter().rect_filled(r, 6.0, CARD);
+                            if let Some(t) = self.thumb(f) {
+                                egui::Image::new(t).corner_radius(4).paint_at(ui, fit_rect(t, r));
+                            }
                             let r = resp.rect;
                             // Type badge and edited mark, as in the mockup.
                             let g = ui.painter().layout_no_wrap(ext_of(load::copy_of(f).as_deref().unwrap_or(f)), FontId::monospace(10.0), TEXT);
@@ -5244,7 +5277,7 @@ impl App {
             self.select(ui.ctx(), f);
         }
         if let Some(f) = copy {
-            let p = read_params(&f).unwrap_or_default();
+            let p = params_for(&f);
             if let Some(c) = self.virtual_copy(&f, &p) {
                 self.lib_sel = Some(c);
             }
@@ -5335,7 +5368,7 @@ impl App {
     /// Title and caption of the selected photo, saved with its edits when a field loses focus.
     fn caption_panel(&mut self, ui: &mut Ui, f: &Path) {
         if self.info_text.0.as_deref() != Some(f) {
-            let q = if self.current.as_deref() == Some(f) { self.params.clone() } else { read_params(f).unwrap_or_default() };
+            let q = if self.current.as_deref() == Some(f) { self.params.clone() } else { params_for(f) };
             self.info_text = (Some(f.to_path_buf()), q.title, q.caption);
         }
         ui.add_space(12.0);
@@ -5344,7 +5377,7 @@ impl App {
         let c = ui.add(egui::TextEdit::multiline(&mut self.info_text.2).hint_text("Caption").desired_rows(2).desired_width(f32::INFINITY));
         if t.lost_focus() || c.lost_focus() {
             let (title, caption) = (self.info_text.1.trim().to_string(), self.info_text.2.trim().to_string());
-            let mut q = read_params(f).unwrap_or_default();
+            let mut q = params_for(f);
             if q.title != title || q.caption != caption {
                 (q.title, q.caption) = (title.clone(), caption.clone());
                 if write_params(f, &q).is_ok() && self.current.as_deref() == Some(f) {
@@ -5360,7 +5393,7 @@ impl App {
 
     fn keywords_panel(&mut self, ui: &mut Ui, f: &Path) {
         let targets: Vec<PathBuf> = if self.lib_multi.len() >= 2 && self.lib_multi.iter().any(|m| m == f) { self.lib_multi.clone() } else { vec![f.to_path_buf()] };
-        let kws = read_params(f).unwrap_or_default().keywords;
+        let kws = params_for(f).keywords;
         ui.add_space(12.0);
         ui.horizontal(|ui| {
             ui.label(caps("Keywords"));
@@ -5393,7 +5426,7 @@ impl App {
         }
         if let Some((add, rm)) = change {
             for t in &targets {
-                let mut q = read_params(t).unwrap_or_default();
+                let mut q = params_for(t);
                 for k in &add {
                     if !q.keywords.iter().any(|o| o.eq_ignore_ascii_case(k)) {
                         q.keywords.push(k.clone());
@@ -5425,7 +5458,9 @@ impl App {
         let w = ui.available_width();
         match self.thumb(&f) {
             Some(t) => {
-                ui.add(egui::Image::new(t).uv(cover_uv(t, 1.5)).fit_to_exact_size(vec2(w, w / 1.5)).maintain_aspect_ratio(false).corner_radius(6));
+                let (r, _) = ui.allocate_exact_size(vec2(w, w / 1.5), Sense::hover());
+                ui.painter().rect_filled(r, 6.0, CARD);
+                egui::Image::new(t).corner_radius(4).paint_at(ui, fit_rect(t, r));
             }
             None => {
                 let (r, _) = ui.allocate_exact_size(vec2(w, w / 1.5), Sense::hover());
@@ -5438,11 +5473,32 @@ impl App {
         let real = load::copy_of(&f).unwrap_or(f.clone());
         let meta = std::fs::metadata(&real).ok();
         let mm = self.meta.get(&f).copied();
+        // The camera's details, read once for the selected photo (search already finds by them: iso>1600, f<2.8).
+        if self.info_shot.as_ref().is_none_or(|(p, _)| *p != real) {
+            self.info_shot = Some((real.clone(), crate::lens::shot(&real)));
+        }
+        let shot = self.info_shot.as_ref().and_then(|(_, s)| s.clone()).unwrap_or_default();
+        let camera = [shot.make.trim(), shot.model.trim()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" ");
+        // "NIKON CORPORATION NIKON D3S" reads as "NIKON D3S".
+        let camera = match shot.make.split_whitespace().next() { Some(m) if shot.model.to_lowercase().starts_with(&m.to_lowercase()) => shot.model.trim().to_string(), _ => camera };
+        let shutter = if shot.shutter <= 0.0 { String::new() } else if shot.shutter < 0.5 { format!("1/{} s", (1.0 / shot.shutter).round()) } else { format!("{} s", (shot.shutter * 10.0).round() / 10.0) };
+        let exposure = [
+            if shot.focal > 0.0 { format!("{:.0} mm", shot.focal) } else { String::new() },
+            if shot.fnum > 0.0 { format!("f/{}", (shot.fnum * 10.0).round() / 10.0) } else { String::new() },
+            shutter,
+            if shot.iso > 0.0 { format!("ISO {:.0}", shot.iso) } else { String::new() },
+        ].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("  ");
+        let taken = shot.taken.get(..16).map(|t| t.replacen(':', "-", 2)).unwrap_or_default();
         let rows = [
             ("Type", if load::is_raw(&real) { format!("{} raw", ext_of(&real)) } else { ext_of(&real) }),
             ("File size", meta.as_ref().map(|m| if m.len() < 1_000_000 { format!("{:.0} KB", (m.len() as f64 / 1e3).ceil()) } else { format!("{:.1} MB", m.len() as f64 / 1e6) }).unwrap_or_default()),
             ("Status", match mm { Some(m) if m.neg => "Film scan".into(), Some(m) if m.edited => "Edited".into(), _ => if real != f { "Virtual copy".into() } else { "Unedited".into() } }),
+            ("Camera", camera),
+            ("Lens", shot.lens.trim().to_string()),
+            ("Exposure", exposure),
+            ("Taken", taken),
         ];
+        let rows: Vec<_> = rows.into_iter().filter(|(_, v)| !v.is_empty()).collect();
         for (k, v) in rows {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(k).size(12.0).color(TEXT3));
@@ -5510,7 +5566,7 @@ impl App {
         ui.add_space(12.0);
         ui.columns(2, |c| {
             if c[0].add(egui::Button::new("Open as negative").min_size(vec2(c[0].available_width(), 32.0))).clicked() {
-                let mut q = read_params(&f).unwrap_or_default();
+                let mut q = params_for(&f);
                 q.neg.enabled = true;
                 if write_params(&f, &q).is_ok() {
                     self.meta.insert(f.clone(), Meta::of(&q));
@@ -5689,7 +5745,7 @@ impl App {
             {
                 let mut n = 0;
                 for f in self.files.clone() {
-                    let mut q = read_params(&f).unwrap_or_default();
+                    let mut q = params_for(&f);
                     let before = q.neg.clone();
                     // Re-applying shouldn't stack the push contrast: start from the stock's own contrast.
                     if q.neg.enabled && q.neg.stock == self.roll.stock {
@@ -5772,7 +5828,7 @@ impl App {
                 (Some((b, full)), Some(_)) if Params::blend(b, full, self.preset_amt / 100.0) == self.params => b.clone(),
                 _ => self.params.clone(),
             };
-            let full = base.with_look_of(&Params { border: base.border.clone(), ..self.presets[i].1.clone() });
+            let full = preset_on(&base, i < self.builtin_presets, &self.presets[i].1);
             self.preset_amt = 100.0;
             self.params = full.clone();
             self.preset_mix = Some((base, full));
@@ -5927,7 +5983,8 @@ impl App {
         }
         let dcps = &self.dcps.1;
         let mut dcp_err = None;
-        let d = Params::default();
+        // Where this kind of file starts (a JPEG has no capture sharpening): reset targets and changed marks.
+        let d = self.current.as_deref().map_or_else(Params::default, Params::for_file);
         let photo = &self.photo;
         let mixer_tab = &mut self.mixer_tab;
         let [o_basic, o_curve, o_mixer, o_grade, o_detail, o_lens, o_geo, o_fx, o_cal, o_border, o_spot, o_masks, _o_brush, o_lut, o_stock] = &mut self.open;
@@ -6836,7 +6893,8 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.add(btn("Reset")).on_hover_text("Clear this photo's Develop settings (undo brings them back)").clicked() {
                     // The conversion and the profile it was measured with stay together.
-                    self.params = Params { neg: self.params.neg.clone(), profile: self.params.profile.clone(), ..Params::default() };
+                    let start = self.current.as_deref().map_or_else(Params::default, Params::for_file);
+                    self.params = Params { neg: self.params.neg.clone(), profile: self.params.profile.clone(), ..start };
                 }
             });
         });
@@ -7049,6 +7107,14 @@ impl App {
                             }
                         });
                     });
+                    // Auto takes the brightest part of the scan for clear film. On a frame cropped tight there is
+                    // none, and a highlight of the picture is taken instead: the colours come out cast, with no
+                    // other sign of why.
+                    let colour_neg = matches!(negative::stock(&np.stock).kind, negative::Kind::Color | negative::Kind::Cine);
+                    if np.enabled && np.base.is_none() && colour_neg && auto_base.is_some_and(|b| !negative::orange_mask(b)) {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("No clear film edge found, so the colours may be off. Resample on the rebate, or use a blank-frame shot.").size(11.5).color(WARN));
+                    }
                 });
                 ui.add_space(6.0);
 
@@ -7073,8 +7139,7 @@ impl App {
 
                 ui.label(caps("3 · Paper"));
                 // Darkroom controls: a paper grade and the enlarger time. ("Print" stays the export button's word.)
-                slider(ui, "Paper grade", &mut np.grade, 0.0, 5.0, negative::NEUTRAL_GRADE, None);
-                np.grade = (np.grade * 2.0).round() / 2.0;
+                slider_step(ui, "Paper grade", None, &mut np.grade, 0.0, 5.0, negative::NEUTRAL_GRADE, None, Some(0.5));
                 // "Print time", not "Exposure": more time is a darker print, the other way from Develop's Exposure.
                 slider(ui, "Print time", &mut np.print_exp, -3.0, 3.0, 0.0, None);
                 ui.label(RichText::new(format!("Grade {} {}. Print time is in stops: more time, darker print. Try a test strip or ring-around above the photo.", fmt_grade(np.grade), grade_words(np.grade))).size(11.5).color(TEXT2))
@@ -7137,7 +7202,7 @@ impl App {
                     let cur = self.current.clone();
                     let mut n = 0;
                     for f in self.files.iter().filter(|f| Some(*f) != cur.as_ref()) {
-                        let q = Params { neg: neg.clone(), profile: profile.clone(), ..read_params(f).unwrap_or_default() };
+                        let q = Params { neg: neg.clone(), profile: profile.clone(), ..params_for(f) };
                         if write_params(f, &q).is_ok() {
                             self.meta.insert(f.clone(), Meta::of(&q));
                             n += 1;
@@ -7213,7 +7278,11 @@ impl App {
             }));
             if let Some((key, shift)) = pressed {
                 if key != egui::Key::Escape {
-                    self.keymap.set(id, keys::combo(key, shift));
+                    let combo = keys::combo(key, shift);
+                    if let Some(lost) = self.keymap.set(id, combo.clone()) {
+                        let name = keys::ACTIONS.iter().find(|a| a.0 == id).map_or("", |a| a.1);
+                        self.status = format!("{} was {lost}; it is now {name}, and {lost} has no key", keys::display(&combo));
+                    }
                     if let Err(e) = self.keymap.save() {
                         self.status = format!("Could not save shortcuts: {e}");
                     }
@@ -7261,6 +7330,9 @@ impl App {
                     let d = if id == "next" { 1 } else { -1 };
                     if browsing {
                         self.step_selection(d);
+                    } else if self.pointer_over_canvas(ctx) && self.tool == Tool::None && self.zoom.is_none() {
+                        // Over the photo, as in Lightroom; over the panels the arrows nudge the slider under the mouse.
+                        self.step(ctx, d);
                     }
                 }
                 "cull" => {
@@ -7331,24 +7403,89 @@ impl App {
                 _ => {}
             }
         }
+        let (esc, enter, help) = ctx.input(|i| (i.key_pressed(egui::Key::Escape), i.key_pressed(egui::Key::Enter),
+            i.events.iter().any(|e| matches!(e, egui::Event::Text(t) if t == "?"))));
+        if help {
+            self.keys_open = true;
+        }
+        // Esc steps back out of whatever is on: a picker, then a tool, then 1:1 zoom. Dialogs and the darkroom
+        // views handle their own.
+        let dialog = self.export_dialog.is_some() || self.keys_open || self.settings_open || self.paste_dlg.is_some() || self.rename_dlg.is_some();
+        if esc && !dialog && self.darkroom == 0 {
+            if self.picking_wb || self.picking_base || self.picking_greys {
+                (self.picking_wb, self.picking_base, self.picking_greys) = (false, false, false);
+            } else if self.tool != Tool::None {
+                self.tool = Tool::None;
+            } else if self.zoom.is_some() {
+                self.zoom = None;
+            }
+        }
+        // Enter finishes a crop.
+        if enter && !dialog && self.tool == Tool::Crop {
+            self.tool = Tool::None;
+        }
         let (undo, redo, prev, next, copy, paste) = ctx.input(|i| {
             let cmd = i.modifiers.command;
+            // The windowing layer turns Ctrl/Cmd+C and V into Copy and Paste events, not key presses (and sends
+            // Paste only when the clipboard holds text), so both are looked for.
+            let copy = i.events.iter().any(|e| matches!(e, egui::Event::Copy)) || (cmd && !i.modifiers.shift && i.key_pressed(egui::Key::C));
+            let paste = i.events.iter().find_map(|e| match e { egui::Event::Paste(t) => Some(Some(t.clone())), _ => None })
+                .or_else(|| (cmd && !i.modifiers.shift && i.key_pressed(egui::Key::V)).then_some(None));
             (cmd && !i.modifiers.shift && i.key_pressed(egui::Key::Z), cmd && i.modifiers.shift && i.key_pressed(egui::Key::Z),
-             i.key_pressed(egui::Key::ArrowLeft) && cmd, i.key_pressed(egui::Key::ArrowRight) && cmd,
-             cmd && i.key_pressed(egui::Key::C), cmd && i.key_pressed(egui::Key::V))
+             i.key_pressed(egui::Key::ArrowLeft) && cmd, i.key_pressed(egui::Key::ArrowRight) && cmd, copy, paste)
         });
         // Right after Pick the sharpest, in Cull, undo puts back all of its flags at once.
         if undo { if self.module == Module::Cull && self.cull.burst_undo.is_some() { self.undo_bursts() } else { self.undo(-1) } }
         if redo { self.undo(1); }
         if prev { if browsing { self.step_selection(-1) } else { self.step(ctx, -1) } }
         if next { if browsing { self.step_selection(1) } else { self.step(ctx, 1) } }
-        if copy { self.copied = Some(self.params.clone()); }
+        if copy {
+            // In Library and Cull, the selected photo's settings; elsewhere the open one's.
+            let from = if browsing { self.lib_sel.as_ref().map(|f| if Some(f) == self.current.as_ref() { self.params.clone() } else { params_for(f) }) } else { Some(self.params.clone()) };
+            if let Some(p) = from {
+                // Also as text on the clipboard, so the next Ctrl/Cmd+V comes through as a paste (and settings can
+                // go from one Ferrotype window to another).
+                if let Ok(t) = serde_json::to_string(&p) {
+                    ctx.copy_text(t);
+                }
+                self.copied = Some(p);
+                self.status = "Settings copied".into();
+            }
+        }
+        // Settings copied in another window arrive as text.
+        if let Some(Some(t)) = &paste
+            && let Ok(mut p) = serde_json::from_str::<Params>(t)
+        {
+            p.sanitize();
+            self.copied = Some(p);
+        }
         let paste_choose = ctx.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::V));
         if paste_choose && self.copied.is_some() {
             self.paste_dlg = Some(false);
-        } else if paste && let Some(c) = &self.copied {
-            self.params = self.params.with_parts_of(c, &self.paste_groups);
+        } else if paste.is_some() && self.copied.is_some() {
+            self.paste_settings(browsing);
         }
+    }
+
+    /// Paste the copied settings (the chosen groups): onto the Library or Cull selection while browsing, or the
+    /// open photo. (Browsing, it used to change the photo last open in Develop, out of sight.)
+    fn paste_settings(&mut self, browsing: bool) {
+        let Some(c) = self.copied.clone() else { return };
+        let groups = self.paste_groups.clone();
+        if browsing {
+            let files = if self.lib_multi.is_empty() { self.lib_sel.iter().cloned().collect() } else { self.lib_multi.clone() };
+            if !files.is_empty() {
+                self.sync_files(files, move |p| p.with_parts_of(&c, &groups));
+            }
+        } else {
+            self.params = self.params.with_parts_of(&c, &self.paste_groups);
+        }
+    }
+
+    /// The pointer is over the photo in Develop or Negative, not over a side panel.
+    fn pointer_over_canvas(&self, ctx: &egui::Context) -> bool {
+        let r = ctx.content_rect();
+        ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| p.x > r.left() + 260.0 && p.x < r.right() - RIGHT_W && p.y > r.top() + 50.0)
     }
 
     /// Move the Library / culling selection through the photos shown.
@@ -7379,7 +7516,7 @@ impl App {
 
     fn new_copy_of_current(&mut self) {
         let (f, p) = match self.module {
-            Module::Library | Module::Cull => match &self.lib_sel { Some(f) => (f.clone(), read_params(f).unwrap_or_default()), None => return },
+            Module::Library | Module::Cull => match &self.lib_sel { Some(f) => (f.clone(), params_for(f)), None => return },
             _ => match &self.current { Some(f) => (f.clone(), self.params.clone()), None => return },
         };
         if let Some(c) = self.virtual_copy(&f, &p) {
@@ -7523,6 +7660,16 @@ impl App {
                         if ui.add(egui::Button::new(RichText::new(text).monospace().size(12.0)).min_size(vec2(120.0, 24.0)).selected(waiting)).clicked() {
                             self.binding = Some(id);
                         }
+                        ui.end_row();
+                    }
+                    let fixed: Vec<_> = keys::FIXED.iter().filter(|(k, n)| q.is_empty() || n.to_lowercase().contains(&q) || k.to_lowercase().contains(&q)).collect();
+                    if !fixed.is_empty() {
+                        ui.label(caps("Fixed"));
+                        ui.end_row();
+                    }
+                    for (k, n) in fixed {
+                        ui.label(RichText::new(*n).size(12.5));
+                        ui.label(RichText::new(*k).monospace().size(12.0).color(TEXT2));
                         ui.end_row();
                     }
                 });

@@ -42,7 +42,8 @@ const OPS: [(MaskOp, &str); 3] = [(MaskOp::Add, "Add"), (MaskOp::Subtract, "Subt
 fn instant(kind: usize) -> Option<Shape> {
     match kind {
         3 => Some(Shape::Luminance { lo: 0.6, hi: 1.0, soft: 0.1 }),
-        4 => Some(Shape::Color { rgb: [0.5, 0.5, 0.5], range: 30.0 }),
+        // Range 0 until a colour is picked: a grey target at 30 already changed every mid-grey in the photo.
+        4 => Some(Shape::Color { rgb: [0.5, 0.5, 0.5], range: 0.0 }),
         5 => Some(Shape::All),
         _ => None,
     }
@@ -268,8 +269,14 @@ impl App {
                 let rgb = c.map(|v| v as f32 / 255.0);
                 let op = self.mask_ui.op;
                 let m = &mut self.params.masks[self.mask_ui.sel];
-                match m.parts.iter_mut().rev().find_map(|p| if let Shape::Color { rgb, .. } = &mut p.shape { Some(rgb) } else { None }) {
-                    Some(t) => *t = rgb,
+                match m.parts.iter_mut().rev().find_map(|p| if let Shape::Color { rgb, range } = &mut p.shape { Some((rgb, range)) } else { None }) {
+                    Some((t, range)) => {
+                        *t = rgb;
+                        // A new colour range starts at 0 (nothing picked yet): picking gives it the usual width.
+                        if *range == 0.0 {
+                            *range = 30.0;
+                        }
+                    }
                     None => {
                         let op = if m.parts.is_empty() { MaskOp::Add } else { op };
                         m.parts.push(MaskPart { shape: Shape::Color { rgb, range: 30.0 }, op, invert: false });

@@ -491,6 +491,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn nan_and_infinite_pixels_are_made_finite() {
+        let mut img = Rgb32FImage::from_pixel(4, 4, image::Rgb([0.5; 3]));
+        img.put_pixel(1, 1, image::Rgb([f32::NAN, f32::INFINITY, f32::NEG_INFINITY]));
+        finite(&mut img);
+        assert_eq!(img.get_pixel(1, 1).0, [0.0, 65504.0, -65504.0]);
+        assert_eq!(img.get_pixel(0, 0).0, [0.5; 3]);
+    }
+
+    #[test]
     fn integer_files_linearize_as_before() {
         // Every 8- and 16-bit value, with and without alpha, against into_rgb32f + linearize_srgb (8-bit both
         // ways: through its table, and with the formula as thumbnails do).

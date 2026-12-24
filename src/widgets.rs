@@ -366,9 +366,18 @@ const SLIDER_VALUE_W: f32 = 44.0;
 
 #[allow(clippy::too_many_arguments)]
 pub fn slider_ex(ui: &mut Ui, label: &str, swatch: Option<Color32>, v: &mut f32, min: f32, max: f32, default: f32, grad: Option<Grad>) -> bool {
+    slider_step(ui, label, swatch, v, min, max, default, grad, None)
+}
+
+/// `slider_ex` that moves in steps of `step` (Paper grade's half grades) instead of the one its range gives.
+#[allow(clippy::too_many_arguments)]
+pub fn slider_step(ui: &mut Ui, label: &str, swatch: Option<Color32>, v: &mut f32, min: f32, max: f32, default: f32, grad: Option<Grad>, step: Option<f32>) -> bool {
     let before = *v;
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click_and_drag());
-    let step = if max - min <= 20.0 { if max - min <= 4.0 { 0.01 } else { 0.05 } } else { 1.0 };
+    let step = step.unwrap_or(if max - min <= 20.0 { if max - min <= 4.0 { 0.01 } else { 0.05 } } else { 1.0 });
+    // White balance in Kelvin is relative: 5500 is "as shot", whatever the camera used, so it reads as As shot
+    // and as a change from there (+800 K), not as a colour temperature it isn't.
+    let kelvin = max > 1000.0;
     let snap = |x: f32| ((x.clamp(min, max)) / step).round() * step;
 
     let value_r = Rect::from_min_max(pos2(rect.right() - SLIDER_VALUE_W, rect.top()), rect.max);
@@ -381,7 +390,7 @@ pub fn slider_ex(ui: &mut Ui, label: &str, swatch: Option<Color32>, v: &mut f32,
     // Input first so the frame paints the new value.
     let mut opened = false;
     if editing.is_none() && resp.clicked() && on_value {
-        editing = Some(fmt_plain(*v, step));
+        editing = Some(fmt_plain(if kelvin { *v - default } else { *v }, step));
         opened = true;
     } else if resp.double_clicked() {
         *v = default;
@@ -395,7 +404,12 @@ pub fn slider_ex(ui: &mut Ui, label: &str, swatch: Option<Color32>, v: &mut f32,
                 *v = min + ((p.x - track.left()) / track.width()).clamp(0.0, 1.0) * (max - min);
             }
         } else {
-            *v += if fine { dx * 0.15 } else { dx };
+            // The unsnapped value is kept while dragging: snapped every frame, a slow drag's small moves were
+            // each rounded away, so the slider stuck (Paper grade's half steps most of all).
+            let raw_id = resp.id.with("raw");
+            let raw = ui.data(|d| d.get_temp::<f32>(raw_id)).filter(|r| snap(*r) == *v).unwrap_or(*v) + if fine { dx * 0.15 } else { dx };
+            ui.data_mut(|d| d.insert_temp(raw_id, raw.clamp(min, max)));
+            *v = raw;
         }
         *v = snap(*v);
     } else if resp.clicked() && let Some(p) = resp.interact_pointer_pos()
@@ -438,14 +452,14 @@ pub fn slider_ex(ui: &mut Ui, label: &str, swatch: Option<Color32>, v: &mut f32,
         let (enter, esc) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
         if te.lost_focus() || enter || esc {
             if !esc && let Ok(n) = text.trim().trim_end_matches('K').trim().replace(',', ".").parse::<f32>() {
-                *v = snap(n);
+                *v = snap(if kelvin { default + n } else { n });
             }
             ui.data_mut(|d| d.remove::<String>(edit_id));
         } else {
             ui.data_mut(|d| d.insert_temp(edit_id, text));
         }
     } else {
-        let shown = if step < 1.0 && min < 0.0 { format!("{:+.2}", *v) } else if step < 1.0 { format!("{:.1}", *v) } else if max > 1000.0 { format!("{:.0} K", *v) } else if min < 0.0 { format!("{:+.0}", *v) } else { format!("{:.0}", *v) };
+        let shown = if kelvin && !changed { "As shot".to_string() } else if kelvin { format!("{:+.0} K", *v - default) } else if step < 1.0 && min < 0.0 { format!("{:+.2}", *v) } else if step < 1.0 { format!("{:.1}", *v) } else if min < 0.0 { format!("{:+.0}", *v) } else { format!("{:.0}", *v) };
         let shown = if !changed && min < 0.0 && max <= 1000.0 { shown.trim_start_matches('+').to_string() } else { shown };
         let hover_value = resp.hover_pos().is_some_and(|h| value_r.contains(h));
         // A changed value is inverted (ink on bone), the kit's sign for "this one is set".
