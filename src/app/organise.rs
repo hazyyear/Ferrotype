@@ -1351,6 +1351,17 @@ mod tests {
     }
 
     #[test]
+    fn an_open_photo_stays_the_chosen_one_when_the_folder_is_sorted_again() {
+        let (mut app, files, d) = roll("fresh", 3);
+        app.lib.fresh = true;
+        app.sort_now();
+        app.select(&egui::Context::default(), files[2].clone());
+        app.sort_now();
+        assert_eq!(app.lib_sel, Some(files[2].clone()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn words_go_to_the_photo_they_were_typed_for() {
         let (mut app, files, d) = roll("words", 3);
         app.load_info();

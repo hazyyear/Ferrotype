@@ -1264,6 +1264,8 @@ impl App {
         self.start_history(&path);
         self.current = Some(path.clone());
         self.lib_sel = Some(path.clone());
+        // Chosen now: sorting the folder again (a new frame arriving, say) doesn't go back to its first photo.
+        self.lib.fresh = false;
         self.photo = None;
         self.rendered = None;
         self.drop_stages();
