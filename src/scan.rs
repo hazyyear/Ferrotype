@@ -100,6 +100,15 @@ fn content_mask(img: &Rgb32FImage, neg: bool, base: [f32; 3]) -> Vec<bool> {
     }).collect()
 }
 
+/// Whether a scan has next to no colour, as one of black and white film has: most of it is close to grey.
+pub fn is_grey(img: &Rgb32FImage) -> bool {
+    let grey = img.chunks(3).filter(|c| {
+        let (lo, hi) = (c[0].min(c[1]).min(c[2]), c[0].max(c[1]).max(c[2]));
+        hi - lo < hi * 0.12 + 0.004
+    }).count();
+    grey * 10 > img.len() / 3 * 9
+}
+
 /// The parts of a mask joined to the picture's edge.
 fn reached_from_edge(mask: &[bool], w: usize, h: usize) -> Vec<bool> {
     let mut out = vec![false; mask.len()];

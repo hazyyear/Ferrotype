@@ -1,9 +1,12 @@
 //! The editor window: Library, Develop and Negative modules.
 use crate::develop::{self, HUE_CENTERS, Params, hue_rotate, luma, wb_gains};
 
+mod film_view;
 mod masks;
+mod roll_apply;
 mod scan_view;
 mod scanner_view;
+mod strip_boxes;
 use masks::{Draw, MaskUi};
 use scan_view::ScanUi;
 use crate::load::{self, linear_to_srgb};
@@ -701,6 +704,9 @@ pub struct App {
     ai_busy: bool,
     tx: mpsc::Sender<Msg>,
     rx: mpsc::Receiver<Msg>,
+    /// The film screens' own state, and changes made to many frames of the roll at once.
+    film: film_view::FilmUi,
+    roll_edits: roll_apply::RollEdits,
 }
 
 pub fn run(start: Option<PathBuf>) -> eframe::Result {
@@ -984,6 +990,20 @@ fn ext_of(p: &Path) -> String {
     p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_uppercase()
 }
 
+/// A film base as a swatch, where it comes from, and its values.
+fn base_swatch(ui: &mut Ui, base: Option<[f32; 3]>, what: &str) {
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
+        ui.painter().rect_filled(r, 4.0, base.map(lin).unwrap_or(hex(0x3A3A40)));
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.label(RichText::new(what).size(12.0));
+            let rgb = base.map(|b| b.map(|v| (linear_to_srgb(v) * 255.0) as u8)).map(|c| format!("R {}  G {}  B {}", c[0], c[1], c[2])).unwrap_or("—".into());
+            ui.label(RichText::new(rgb).monospace().size(11.0).color(TEXT2));
+        });
+    });
+}
+
 /// Rough film-base colour for a stock's chip in the list.
 fn stock_chip(s: &negative::Stock) -> Color32 {
     match s.kind {
@@ -1006,9 +1026,9 @@ fn stock_picker(ui: &mut Ui, id: &str, np: &mut negative::NegParams) -> bool {
     ui.horizontal(|ui| {
         ui.label(RichText::new("Stock").size(12.0).color(LABEL));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            egui::ComboBox::from_id_salt(id).selected_text(format!("{} {}", st.brand, st.name)).width(ui.available_width().min(210.0)).height(360.0).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt(id).selected_text(negative::full_name(st)).width(ui.available_width().min(210.0)).height(360.0).show_ui(ui, |ui| {
                 for s in STOCKS {
-                    if picked(ui, np.stock == s.id, format!("{} {}", s.brand, s.name)).clicked() {
+                    if picked(ui, np.stock == s.id, negative::full_name(s)).clicked() {
                         np.stock = s.id.into();
                         np.enabled = true;
                         picked_one = true;
@@ -1120,6 +1140,7 @@ impl App {
             watch: false, watch_open: true, watch_apply: false, watch_at: 0.0, watch_sizes: Default::default(), wipe: 0.5, wipe_tex: None,
             cull: Default::default(), scan: ScanUi::default(), ai_busy: false, tx, rx, roll: Default::default(), roll_dir: None,
             search: Default::default(), search_gen: 0, search_busy: false, collections: crate::library::load(), collection: None, new_coll: None, kw_text: String::new(),
+            film: Default::default(), roll_edits: Default::default(),
         }
     }
 
@@ -1786,15 +1807,16 @@ impl App {
         }
     }
 
-    /// Record a history step and save the sidecar once a slider is released.
-    /// In the Negative view, a frame with an orange film base (C-41, ECN-2) is converted straight away, so the
-    /// Positive view shows a positive. Other frames (a slide, B&W, a positive opened here by mistake) wait for the
-    /// switch or a stock. It's an ordinary edit: undo or the switch turns it off.
+    /// In the Negative view, a frame that is plainly a colour negative is converted straight away, so the Positive
+    /// view shows a positive. Other frames (a slide, B&W, a photo that is only warm, one already edited as it is)
+    /// wait for the switch or a stock. It's an ordinary edit: undo or the switch turns it off, and it stays off.
     fn convert_if_negative(&mut self) {
-        let Some(base) = self.auto_base() else { return };
-        if self.module == Module::Negative && !self.params.neg.enabled && negative::orange_mask(base) {
-            self.auto_negative();
-            self.status = "Found an orange film base, so this was converted as a colour negative".into();
+        if self.module != Module::Negative {
+            return;
+        }
+        let Some(draft) = self.photo.as_ref().map(|ph| ph.draft.clone()) else { return };
+        if self.convert_unasked(&draft) {
+            self.status = "This scan is a colour negative, so it was converted".into();
         }
     }
 
@@ -1808,17 +1830,17 @@ impl App {
             let r = self.roll.clone();
             crate::roll::apply_stock(&r, &mut self.params);
         }
-        self.params.neg.enabled = true;
+        (self.params.neg.enabled, self.params.neg.kept_off) = (true, false);
     }
 
     /// The open photo is in the open folder, so the folder's roll notes are its own.
-    fn roll_matches_current(&mut self) -> bool {
+    pub(super) fn roll_matches_current(&mut self) -> bool {
         let here = self.current.as_ref().and_then(|c| c.parent().map(Path::to_path_buf));
         here.is_some() && here == self.folder && self.roll_loaded().is_some()
     }
 
     /// The roll's Film names a stock the conversion knows (built in or one of yours).
-    fn roll_stock_usable(&self) -> bool {
+    pub(super) fn roll_stock_usable(&self) -> bool {
         negative::STOCKS.iter().any(|s| s.id == self.roll.stock) || self.my_stocks.iter().any(|(_, c)| c.name == self.roll.stock.trim())
     }
 
@@ -1827,8 +1849,15 @@ impl App {
         if !self.roll_matches_current() || !self.roll.stock.trim().is_empty() {
             return;
         }
-        let Some(dir) = self.folder.clone() else { return };
-        self.roll.stock = self.params.neg.stock.clone();
+        self.note_stock();
+    }
+
+    /// Write this frame's film, and its box speed, into the roll notes.
+    pub(super) fn note_stock(&mut self) {
+        let Some(dir) = self.folder.clone().filter(|_| self.roll_matches_current()) else { return };
+        let st = negative::stock(&self.params.neg.stock);
+        self.roll.stock = st.id.to_string();
+        self.roll.iso = negative::iso(st).unwrap_or(0.0);
         self.status = match crate::roll::write(&dir, &self.roll) {
             Ok(()) => format!("Roll notes now say {}", self.roll.stock_name()),
             Err(e) => format!("Could not save the roll notes: {e}"),
@@ -1838,15 +1867,21 @@ impl App {
     /// When this frame converts as a different film from the one in the roll notes, say so and offer the roll's.
     pub(super) fn roll_stock_note(&mut self, ui: &mut Ui) {
         let Some(name) = self.roll_stock_mismatch() else { return };
+        let mine = negative::stock(&self.params.neg.stock);
         ui.label(RichText::new(format!("The roll notes say {name}.")).size(11.5).color(TEXT2));
-        if ui.button(format!("Use {name}")).on_hover_text("Convert this frame as the film in the roll notes").clicked() {
-            let r = self.roll.clone();
-            crate::roll::apply_stock(&r, &mut self.params);
-        }
+        ui.horizontal_wrapped(|ui| {
+            if small_action(ui, &format!("Use {name}"), false).on_hover_text("Convert this frame as the film in the roll notes").clicked() {
+                let r = self.roll.clone();
+                crate::roll::apply_stock(&r, &mut self.params);
+            }
+            if small_action(ui, &format!("Note {}", mine.name), false).on_hover_text("Change the film in the roll notes to the one this frame is converted as").clicked() {
+                self.note_stock();
+            }
+        });
     }
 
     /// The roll notes' film, when this frame converts as something else.
-    fn roll_stock_mismatch(&mut self) -> Option<String> {
+    pub(super) fn roll_stock_mismatch(&mut self) -> Option<String> {
         if !self.params.neg.enabled || !self.roll_matches_current() || !self.roll_stock_usable() {
             return None;
         }
@@ -1860,6 +1895,7 @@ impl App {
         Some(self.roll.stock_name())
     }
 
+    /// Record a history step and save the sidecar once a slider is released.
     fn commit(&mut self) {
         if self.history.get(self.hist_pos) == Some(&self.params) {
             return;
@@ -1922,6 +1958,8 @@ impl App {
         let draft = busy && self.history.get(self.hist_pos) != Some(&self.params);
         // Cropping and placing a chart show the whole frame, without the border, with the crop drawn on top.
         let shown = if matches!(self.tool, Tool::Crop | Tool::Chart) { Params { crop: [0.0; 4], border: Default::default(), ..self.params.clone() } } else { self.params.clone() };
+        // A film or look the pointer rests on in Negative is shown on the photo, from the small copy as for a drag.
+        let (shown, draft) = match self.trying() { Some(np) => (Params { neg: np.clone(), ..shown }, true), None => (shown, draft) };
         let overlay = (self.tool == Tool::Mask && self.mask_ui.overlay && self.mask_ui.sel < shown.masks.len()).then_some(self.mask_ui.sel);
         let darkroom = self.darkroom_view();
         // The scopes are only built while one is on screen; switching to one renders again (from the cache).
@@ -1974,7 +2012,7 @@ impl App {
         self.last_rgb = Some(r.srgb);
         let darkroom = r.key.6;
         self.rendered = Some(r.key);
-        if self.thumb_due && !draft && darkroom == 0 && !matches!(self.tool, Tool::Crop | Tool::Chart) && overlay.is_none() {
+        if self.thumb_due && !draft && self.trying().is_none() && darkroom == 0 && !matches!(self.tool, Tool::Crop | Tool::Chart) && overlay.is_none() {
             self.refresh_thumb();
         }
     }
@@ -4492,9 +4530,12 @@ impl App {
                         self.picking_greys = false;
                     }
                 }
+                if !show_before && let Some(name) = self.trying_name() {
+                    badge(ui, r, &format!("{name} Click to use it"));
+                }
                 if self.picking_base {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
-                    badge(ui, r, "Click the unexposed film edge");
+                    badge(ui, r, "Click the clear, orange film beside the picture");
                     if resp.clicked()
                         && let Some(pos) = resp.interact_pointer_pos()
                     {
@@ -4711,6 +4752,7 @@ impl App {
         self.params.neg.base = Some(c);
         self.params.neg.levels = None;
         self.picking_base = false;
+        self.status = "Film base picked".into();
     }
 
     fn histogram_block(&mut self, ui: &mut Ui) {
@@ -5665,7 +5707,7 @@ impl App {
         changed |= row(ui, "Lens", &mut text(&mut r.lens, "e.g. 50mm f/1.8"));
         // Film: one of the known stocks (so the conversion can use it), or any name.
         let known = negative::STOCKS.iter().find(|s| s.id == r.stock);
-        let shown = known.map_or_else(|| if r.stock.is_empty() { RichText::new("Not noted").italics().color(TEXT3) } else { RichText::new(r.stock.clone()) }, |s| RichText::new(format!("{} {}", s.brand, s.name)));
+        let shown = known.map_or_else(|| if r.stock.is_empty() { RichText::new("Not noted").italics().color(TEXT3) } else { RichText::new(r.stock.clone()) }, |s| RichText::new(negative::full_name(s)));
         changed |= row(ui, "Film", &mut |ui: &mut Ui| {
             let mut resp = egui::ComboBox::from_id_salt("roll_stock").selected_text(shown.clone()).width(ui.available_width()).height(320.0).show_ui(ui, |ui| {
                 let mut c = false;
@@ -5674,10 +5716,10 @@ impl App {
                     c = true;
                 }
                 for s in STOCKS {
-                    if picked(ui, r.stock == s.id, format!("{} {}", s.brand, s.name)).clicked() {
+                    if picked(ui, r.stock == s.id, negative::full_name(s)).clicked() {
                         r.stock = s.id.to_string();
-                        // Fill in the box speed from the name when it has one ("Portra 400").
-                        if let Some(iso) = s.name.split_whitespace().filter_map(|w| w.trim_end_matches(['D', 'T']).parse::<f32>().ok()).last() {
+                        // The number in a name isn't always the speed (Double-X 5222, NC500): the list knows it.
+                        if let Some(iso) = negative::iso(s) {
                             r.iso = iso;
                         }
                         c = true;
@@ -5741,31 +5783,17 @@ impl App {
             let push = self.roll.push_label();
             let label = if push.is_empty() { "Convert the roll with this film".to_string() } else { format!("Convert the roll with this film ({push})") };
             if ui.add(egui::Button::new(label).min_size(vec2(ui.available_width(), 28.0)))
-                .on_hover_text("Every frame in this folder is converted as this film. A push adds contrast and a pull takes it away").clicked()
+                .on_hover_text("Every frame in this folder, except rejected ones, is converted as this film. A push adds contrast and a pull takes it away. The rest of each frame's settings stay").clicked()
             {
-                let mut n = 0;
-                for f in self.files.clone() {
-                    let mut q = params_for(&f);
-                    let before = q.neg.clone();
-                    // Re-applying shouldn't stack the push contrast: start from the stock's own contrast.
-                    if q.neg.enabled && q.neg.stock == self.roll.stock {
-                        q.neg.contrast = 0.0;
-                    }
-                    crate::roll::apply_stock(&self.roll, &mut q);
-                    if q.neg != before && write_params(&f, &q).is_ok() {
-                        self.meta.insert(f.clone(), Meta::of(&q));
-                        n += 1;
-                    }
-                }
-                if let Some(cur) = self.current.clone()
-                    && cur.parent() == Some(dir.as_path())
-                    && let Some(q) = read_params(&cur)
-                {
-                    self.params.neg = q.neg;
-                    self.commit();
-                }
-                self.status = format!("{n} frame{} set to {}", if n == 1 { "" } else { "s" }, self.roll.stock_name());
+                let (roll, name) = (self.roll.clone(), self.roll.stock_name());
+                self.change_frames(self.roll_frames(), move |_, p| {
+                    let mut q = p.clone();
+                    crate::roll::apply_stock(&roll, &mut q);
+                    q.neg.kept_off = false;
+                    q
+                }, move |n| format!("{} set to {name}", roll_apply::frames(n)));
             }
+            self.roll_undo_row(ui);
         }
     }
 
@@ -6514,7 +6542,7 @@ impl App {
                 slider(ui, "Threshold", &mut p.hal_thr, 0.0, 100.0, d.hal_thr, Some(&grey_ramp(0.15, 1.0)));
                 egui::ComboBox::from_id_salt("match_stock").width(ui.available_width()).selected_text("Match a film stock's grain and halation…").show_ui(ui, |ui| {
                     for st in STOCKS {
-                        if picked(ui, false, format!("{} {}", st.brand, st.name)).clicked() {
+                        if picked(ui, false, negative::full_name(st)).clicked() {
                             negative::film_look(st, p);
                         }
                     }
@@ -6913,230 +6941,84 @@ impl App {
     // ---------- Negative ----------
 
     fn negative_left(&mut self, ui: &mut Ui) {
-        egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 12, top: 16, bottom: 10 }).show(ui, |ui| {
-            ui.label(caps("Film stock"));
-            ui.add(egui::TextEdit::singleline(&mut self.stock_query).hint_text(format!("Search {} stocks", STOCKS.len())).desired_width(f32::INFINITY).margin(vec2(10.0, 7.0)));
-            // One choice at a time, so a segmented control on one row rather than chips.
-            ui.scope(|ui| {
-                ui.spacing_mut().button_padding = vec2(8.0, 4.0);
-                segmented(ui, &mut self.stock_tab, &["All", "Colour", "B&W", "Cine", "Slide"]);
-            });
-        });
-        let y = ui.cursor().top();
-        ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, DIVIDER));
-        let q = self.stock_query.to_lowercase();
-        let tab = self.stock_tab;
-        let keep = |s: &&negative::Stock| {
-            let kind_ok = match tab { 1 => s.kind == Kind::Color, 2 => s.kind == Kind::Bw, 3 => s.kind == Kind::Cine, 4 => s.kind == Kind::Slide, _ => true };
-            kind_ok && (q.is_empty() || format!("{} {}", s.brand, s.name).to_lowercase().contains(&q))
-        };
-        let mut stock_clicked = false;
-        egui::ScrollArea::vertical().id_salt("negative_left").auto_shrink([false, false]).show(ui, |ui| {
-            egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 12, top: 4, bottom: 16 }).show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                // Your own profiles first.
-                ui.add_space(8.0);
-                ui.label(caps("My film"));
-                ui.add_space(4.0);
-                let mut apply = None;
-                let mut remove = None;
-                let mut share = None;
-                for (k, (_, c)) in self.my_stocks.iter().enumerate() {
-                    if !q.is_empty() && !c.name.to_lowercase().contains(&q) {
-                        continue;
-                    }
-                    let base = STOCKS.iter().find(|s| s.id == c.neg.stock);
-                    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
-                    if resp.hovered() {
-                        ui.painter().rect_filled(r, 6.0, hex(0x222226));
-                    }
-                    ui.painter().text(pos2(r.left() + 10.0, r.center().y), Align2::LEFT_CENTER, &c.name, FontId::proportional(13.0), TEXT);
-                    let resp = resp.on_hover_text(format!("Based on {}. Right-click to share or delete.", base.map_or(String::new(), |b| format!("{} {}", b.brand, b.name))));
-                    if resp.clicked() {
-                        apply = Some(k);
-                    }
-                    resp.context_menu(|ui| {
-                        if ui.button("Share as file…").clicked() {
-                            share = Some(k);
-                            ui.close();
-                        }
-                        if ui.button("Delete").clicked() {
-                            remove = Some(k);
-                            ui.close();
-                        }
-                    });
-                }
-                ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.my_stock_name).hint_text("Name this profile").desired_width(ui.available_width() - 64.0).margin(vec2(8.0, 5.0)));
-                    let can = !self.my_stock_name.trim().is_empty() && self.params.neg.enabled;
-                    if ui.add_enabled(can, egui::Button::new("Save")).on_hover_text("Save this photo's stock and adjustments as your own profile").on_disabled_hover_text("Convert a negative first, then name the profile").clicked() {
-                        match negative::CustomStock::new(&self.my_stock_name, &self.params.neg).install() {
-                            Ok(_) => {
-                                self.status = format!("Saved stock profile {}", self.my_stock_name.trim());
-                                self.my_stock_name.clear();
-                                self.my_stocks = negative::custom_stocks();
-                            }
-                            Err(e) => self.status = format!("Could not save: {e}"),
-                        }
-                    }
-                });
-                // Its own row, so the name field keeps its width.
-                ui.horizontal(|ui| {
-                    if small_action(ui, "Import profile…", false).on_hover_text("Add a .ferrostock film profile someone shared").clicked()
-                        && let Some(f) = rfd::FileDialog::new().add_filter("Film stock profile", &[negative::CUSTOM_EXT]).pick_file()
-                    {
-                        self.status = match negative::CustomStock::from_file(&f).and_then(|c| c.install().map(|_| c.name)) {
-                            Ok(n) => format!("Added stock profile {n}"),
-                            Err(e) => format!("Could not import: {e}"),
-                        };
-                        self.my_stocks = negative::custom_stocks();
-                    }
-                });
-                // Room before the stock list, so the save row doesn't run into its first heading.
-                ui.add_space(14.0);
-                if let Some(k) = apply {
-                    self.params.neg = self.my_stocks[k].1.apply(&self.params.neg);
-                }
-                if let Some(k) = share {
-                    let c = self.my_stocks[k].1.clone();
-                    if let Some(f) = rfd::FileDialog::new().set_file_name(format!("{}.{}", c.name, negative::CUSTOM_EXT)).save_file() {
-                        self.status = match c.to_file(&f) { Ok(()) => format!("Saved {}", f.display()), Err(e) => format!("Could not save: {e}") };
-                    }
-                }
-                if let Some(k) = remove {
-                    let _ = std::fs::remove_file(&self.my_stocks[k].0);
-                    self.my_stocks = negative::custom_stocks();
-                }
-                let mut last_brand = "";
-                for s in STOCKS.iter().filter(keep) {
-                    if s.brand != last_brand {
-                        ui.add_space(8.0);
-                        ui.label(caps(s.brand));
-                        last_brand = s.brand;
-                    }
-                    // Marked only while converting: a highlighted stock on an unconverted frame read as "in use".
-                    let on = self.params.neg.enabled && self.params.neg.stock == s.id;
-                    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
-                    if on || resp.hovered() {
-                        ui.painter().rect_filled(r, 3.0, if on { BONE } else { CARD });
-                    }
-                    ui.painter().text(pos2(r.left() + 10.0, r.center().y), Align2::LEFT_CENTER, s.name, FontId::proportional(13.0), if on { INK } else { TEXT });
-                    ui.painter().text(pos2(r.right() - 8.0, r.center().y), Align2::RIGHT_CENTER, stock_iso(s), FontId::monospace(11.0), if on { ON_BONE } else { TEXT3 });
-                    if resp.clicked() {
-                        self.params.neg.stock = s.id.into();
-                        self.params.neg.enabled = true;
-                        stock_clicked = true;
-                    }
-                }
-            });
-        });
-        if stock_clicked {
-            self.stock_picked();
-        }
+        self.stock_panel(ui);
     }
 
     fn negative_right(&mut self, ui: &mut Ui) {
-        let auto_base = self.auto_base();
         let profile = self.params.profile.clone();
-        let ir_clean = self.params.ir_clean;
-        let roll_film = self.roll_stock_mismatch();
-        let mut use_roll_film = false;
-        let np = &mut self.params.neg;
-        let st = negative::stock(&np.stock);
-        let mut add_character = false;
-        let mut open_scan = false;
         egui::ScrollArea::vertical().id_salt("negative_right").auto_shrink([false, false]).show(ui, |ui| {
             egui::Frame::new().inner_margin(16.0).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 10.0;
+                let st = negative::stock(&self.params.neg.stock);
                 ui.horizontal(|ui| {
                     // Until the frame is converted the stock is only a choice, so the header says so.
-                    let on = np.enabled;
+                    let on = self.params.neg.enabled;
                     let (r, _) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
                     ui.painter().rect_filled(r, 6.0, if on { stock_chip(st) } else { stock_chip(st).gamma_multiply(0.35) });
                     ui.painter().rect_stroke(r, 6.0, Stroke::new(1.0, hex(0x3A3A40)), egui::StrokeKind::Inside);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
-                        ui.label(RichText::new(format!("{} {}", st.brand, st.name)).family(semi()).size(15.0).color(if on { TEXT } else { TEXT2 }));
+                        ui.label(RichText::new(negative::full_name(st)).family(semi()).size(15.0).color(if on { TEXT } else { TEXT2 }));
                         let iso = stock_iso(st);
                         let what = if iso.is_empty() { kind_label(st) } else { format!("ISO {iso} · {}", kind_label(st)) };
                         ui.label(RichText::new(if on { what } else { format!("Not converted · {what}") }).size(12.0).color(TEXT2));
                     });
                 });
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Convert negative").size(12.0).color(LABEL));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| switch(ui, &mut np.enabled));
-                });
-                if let Some(name) = &roll_film {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(format!("The roll notes say {name}.")).size(11.5).color(TEXT2));
-                        use_roll_film = ui.button(format!("Use {name}")).on_hover_text("Convert this frame as the film in the roll notes").clicked();
-                    });
-                }
+                self.convert_switch(ui);
+                self.unasked_note(ui);
+                self.roll_stock_note(ui);
                 // Steps 1–3 do nothing until the frame is converted: say so, and grey them out.
-                if !np.enabled {
-                    ui.label(RichText::new("Off. Turn on, or pick a stock, to convert this frame.").size(11.5).color(TEXT2));
+                if !self.params.neg.enabled {
+                    ui.label(RichText::new("Off. Pick the film on the left, or turn this on, to convert the frame.").size(11.5).color(TEXT2));
                     // egui reads this when the ui is disabled, so it goes first. 0.75 keeps dim captions above 3:1
                     // and labels near 5:1 (egui's 0.5 gave 2:1), so you can still read what turning it on gives.
                     ui.visuals_mut().disabled_alpha = 0.75;
                     ui.disable();
-
+                } else if st.kind == Kind::Slide {
+                    ui.label(RichText::new("Slide film is a positive already, so it is shown as scanned. Adjust it in Develop.").size(11.5).color(TEXT2));
+                    self.crop_and_scan(ui);
+                    return;
                 }
                 ui.add_space(6.0);
 
                 ui.label(caps("1 · Film base"));
+                ui.label(RichText::new("The colour of clear film, beside the picture. The conversion is measured from it.").size(11.5).color(TEXT2));
                 egui::Frame::new().fill(CARD).corner_radius(8).inner_margin(10.0).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        let base = np.base.or(auto_base);
-                        let (r, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
-                        ui.painter().rect_filled(r, 4.0, base.map(lin).unwrap_or(hex(0x3A3A40)));
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 2.0;
-                            ui.label(RichText::new(if np.base.is_some() { "Sampled from rebate" } else { "Auto · brightest area" }).size(12.0));
-                            let rgb = base.map(|b| b.map(|v| (linear_to_srgb(v) * 255.0) as u8)).map(|c| format!("R {}  G {}  B {}", c[0], c[1], c[2])).unwrap_or("—".into());
-                            ui.label(RichText::new(rgb).monospace().size(11.0).color(TEXT2));
-                        });
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if np.base.is_some() && ghost(ui, "Auto", false).clicked() {
-                                np.base = None;
-                                np.levels = None;
-                            }
-                            if ui.add(egui::Button::new(RichText::new(if self.picking_base { "Cancel" } else { "Resample" }).size(11.5)).min_size(vec2(0.0, 26.0))).clicked() {
-                                self.picking_base = !self.picking_base;
-                                self.view = View::After;
-                            }
-                        });
+                    let np = &self.params.neg;
+                    let what = match (np.base, np.levels) { (None, _) => "Automatic", (_, Some(_)) => "Locked, with the levels", _ => "Picked" };
+                    base_swatch(ui, np.base.or(self.auto_base()), what);
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if small_action(ui, if self.picking_base { "Cancel" } else { "Pick on the photo" }, self.picking_base).on_hover_text("Then click the clear, orange film between the picture and the edge").clicked() {
+                            self.picking_base = !self.picking_base;
+                            self.picking_greys = false;
+                            self.view = View::After;
+                        }
+                        if small_action(ui, "From clear film…", false).on_hover_text("Take it from a scan of unexposed film, such as the leader").clicked() {
+                            self.scan_base_from_shot();
+                        }
+                        if self.params.neg.base.is_some() && small_action(ui, "Automatic", false).on_hover_text("Measure it on this frame again").clicked() {
+                            (self.params.neg.base, self.params.neg.levels) = (None, None);
+                        }
                     });
-                    // Auto takes the brightest part of the scan for clear film. On a frame cropped tight there is
-                    // none, and a highlight of the picture is taken instead: the colours come out cast, with no
-                    // other sign of why.
-                    let colour_neg = matches!(negative::stock(&np.stock).kind, negative::Kind::Color | negative::Kind::Cine);
-                    if np.enabled && np.base.is_none() && colour_neg && auto_base.is_some_and(|b| !negative::orange_mask(b)) {
-                        ui.add_space(4.0);
-                        ui.label(RichText::new("No clear film edge found, so the colours may be off. Resample on the rebate, or use a blank-frame shot.").size(11.5).color(WARN));
-                    }
+                    self.base_warning(ui);
                 });
                 ui.add_space(6.0);
 
                 ui.label(caps("2 · Look"));
-                let w = (ui.available_width() - 4.0) / 2.0;
-                for row in [[(Look::Neutral, "Neutral"), (Look::Frontier, "Frontier")], [(Look::Noritsu, "Noritsu"), (Look::Linear, "Linear")]] {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        for (l, n) in row {
-                            // Nothing looks chosen while conversion is off; picking one turns it on, like a stock.
-                            if tile(ui, n, np.enabled && np.look == l, w).clicked() {
-                                np.look = l;
-                                np.enabled = true;
-                            }
-                        }
-                    });
+                let mut hovered = None;
+                film_view::look_tiles(ui, &mut self.params.neg, &mut hovered);
+                if let Some(l) = hovered {
+                    self.try_look(ui, l);
+                }
+                if ui.add(egui::Button::new("Add this film's grain and glow")).on_hover_text(format!("Sets Grain and Halation in Develop's Effects to suit {}", negative::full_name(st))).clicked() {
+                    negative::film_look(st, &mut self.params);
+                    self.status = format!("Added {}'s grain and halation. Both are in Develop, under Effects", st.name);
                 }
                 ui.add_space(6.0);
 
-                add_character = ui.button(format!("Add {}'s grain and halation", st.name)).on_hover_text("Sets Grain and Halation in Develop's Effects").clicked();
-                ui.add_space(6.0);
-
+                let np = &mut self.params.neg;
                 ui.label(caps("3 · Paper"));
                 // Darkroom controls: a paper grade and the enlarger time. ("Print" stays the export button's word.)
                 slider_step(ui, "Paper grade", None, &mut np.grade, 0.0, 5.0, negative::NEUTRAL_GRADE, None, Some(0.5));
@@ -7183,9 +7065,10 @@ impl App {
                 let mut locked = np.levels.is_some();
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Lock balance across roll").size(12.0));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| switch(ui, &mut locked));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| switch(ui, &mut locked)).inner
+                        .on_hover_text("Print every frame from this frame's film base and levels, instead of measuring each one. For a roll shot in the same light");
                 });
-                ui.label(RichText::new(if np.levels.is_some() { "Base and levels come from this frame. Use Apply to roll so every frame matches." } else { "Each frame is balanced on its own." }).size(12.0).color(TEXT2));
+                ui.label(RichText::new(if np.levels.is_some() { "Film base and levels are fixed. Apply to the roll so every frame matches." } else { "Each frame is balanced on its own." }).size(12.0).color(TEXT2));
                 if locked != np.levels.is_some() {
                     if locked {
                         if let Some(ph) = &self.photo {
@@ -7197,41 +7080,75 @@ impl App {
                         np.levels = None;
                     }
                 }
-                if ui.button("Apply to roll").on_hover_text("Copy this conversion and colour profile to every photo in the folder").clicked() {
-                    let neg = np.clone();
-                    let cur = self.current.clone();
-                    let mut n = 0;
-                    for f in self.files.iter().filter(|f| Some(*f) != cur.as_ref()) {
-                        let q = Params { neg: neg.clone(), profile: profile.clone(), ..params_for(f) };
-                        if write_params(f, &q).is_ok() {
-                            self.meta.insert(f.clone(), Meta::of(&q));
-                            n += 1;
-                        }
-                    }
-                    self.status = format!("Applied to {n} frames");
-                }
+                self.apply_to_roll(ui);
                 ui.add_space(6.0);
 
-                // Frames, film base from a blank shot, dust and infrared clean all live in Scan, under one set of names.
-                ui.label(caps("6 · Scanning"));
-                ui.label(RichText::new(if ir_clean > 0.0 { "Frames, film base, dust and infrared clean are set in Scan. Infrared clean is on for this frame." } else { "Frames, film base, dust and infrared clean are set in Scan." }).size(11.5).color(TEXT2));
-                if ui.add(egui::Button::new("Edit in Scan").min_size(vec2(ui.available_width(), 28.0))).on_hover_text("Open this frame on Scan's light table").clicked() {
-                    open_scan = true;
-                }
+                self.crop_and_scan(ui);
             });
         });
-        if use_roll_film {
-            let r = self.roll.clone();
-            crate::roll::apply_stock(&r, &mut self.params);
+    }
+
+    /// Where the picture is in the scan. Frames of a strip, dust and infrared clean all live in Scan.
+    fn crop_and_scan(&mut self, ui: &mut Ui) {
+        ui.label(caps(if negative::stock(&self.params.neg.stock).kind == Kind::Slide { "Frame" } else { "6 · Frame" }));
+        let wide = vec2(ui.available_width(), 28.0);
+        let strip = self.is_strip_frame();
+        if ui.add_enabled(self.photo.is_some() && !strip, egui::Button::new("Crop to picture").min_size(wide))
+            .on_hover_text("Leave out the clear film and the holder around the picture. For the whole roll at once, use Scan's Roll sheet")
+            .on_disabled_hover_text(if strip { "This is one frame of a strip. Edit in Scan sets its box" } else { "Open a frame first" }).clicked()
+        {
+            self.crop_to_picture();
         }
-        if open_scan {
+        if ui.add(egui::Button::new("Edit in Scan").min_size(wide)).on_hover_text("Open this frame on Scan's light table: the frames on a strip, dust and infrared clean").clicked() {
             self.module = Module::Scan;
             self.scan.page = 0;
             self.tool = Tool::None;
         }
-        if add_character {
-            negative::film_look(st, &mut self.params);
+        if self.params.ir_clean > 0.0 {
+            ui.label(RichText::new("Infrared clean is on for this frame.").size(11.5).color(TEXT2));
         }
+    }
+
+    /// The conversion's switch. Turning it off by hand is remembered, so opening the frame doesn't turn it on again.
+    pub(super) fn convert_switch(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Convert negative").size(12.0).color(LABEL));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let np = &mut self.params.neg;
+                if switch(ui, &mut np.enabled).on_hover_text("Turn the negative into a positive").clicked() {
+                    np.kept_off = !np.enabled;
+                }
+            });
+        });
+    }
+
+    /// Copy this frame's conversion to the rest of the roll, and take that back.
+    fn apply_to_roll(&mut self, ui: &mut Ui) {
+        let cur = self.current.clone();
+        let (mut others, mut converted) = (0, 0);
+        for f in self.files.iter().filter(|f| Some(*f) != cur.as_ref()) {
+            let m = self.meta.get(f).copied().unwrap_or_default();
+            if m.flag >= 0 {
+                others += 1;
+                converted += m.neg as usize;
+            }
+        }
+        let label = if others == 0 { "Apply to roll".to_string() } else { format!("Apply to {others} other frame{}", if others == 1 { "" } else { "s" }) };
+        if ui.add_enabled(others > 0, egui::Button::new(label).min_size(vec2(ui.available_width(), 28.0)))
+            .on_hover_text("Copy this conversion and colour profile to every frame in the folder, except rejected ones. Each keeps its crop, dust and Develop settings")
+            .on_disabled_hover_text("This is the only frame in the folder").clicked()
+        {
+            let (neg, profile, name) = (self.params.neg.clone(), self.params.profile.clone(), negative::stock(&self.params.neg.stock).name);
+            let files = self.roll_frames().into_iter().filter(|f| Some(f) != cur.as_ref()).collect();
+            self.change_frames(files, move |_, p| Params { neg: neg.clone(), profile: profile.clone(), ..p.clone() }, move |n| match n {
+                0 => "Every frame has this conversion already".into(),
+                n => format!("Applied {name} to {}", roll_apply::frames(n)),
+            });
+        }
+        if converted > 0 && !self.can_undo_roll() {
+            ui.label(RichText::new(format!("{} converted already. This replaces their conversion.", if converted == others { "All of them are".to_string() } else if converted == 1 { "1 of them is".into() } else { format!("{converted} of them are") })).size(11.5).color(TEXT2));
+        }
+        self.roll_undo_row(ui);
     }
 
     fn scan_base_from_shot(&mut self) {
@@ -7259,7 +7176,7 @@ impl App {
 
     fn negative_footer(&mut self, ui: &mut Ui) {
         ui.columns(2, |c| {
-            if c[0].add(egui::Button::new("Reset conversion").min_size(vec2(c[0].available_width(), 32.0))).on_hover_text("Back to this stock's defaults").clicked() {
+            if c[0].add_enabled(self.params.neg.enabled, egui::Button::new("Reset conversion").min_size(vec2(c[0].available_width(), 32.0))).on_hover_text("Back to this stock's defaults, with an automatic film base").on_disabled_hover_text("This frame isn't converted").clicked() {
                 self.params.neg = negative::NegParams { enabled: true, stock: self.params.neg.stock.clone(), ..Default::default() };
             }
             // Secondary: Print in the top bar is this view's one filled button.
@@ -7904,6 +7821,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.poll(&ctx);
         self.scan_poll(&ctx);
+        self.poll_roll_edits(&ctx);
         self.watch_folder(&ctx);
         self.watch_edits(&ctx);
         self.shortcuts(&ctx);
