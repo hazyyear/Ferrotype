@@ -4104,10 +4104,9 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Treatment").size(12.0).color(LABEL));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        // Listed right to left, so it reads Colour, B&W on screen.
-                        let mut t = (!p.bw) as usize;
-                        segmented(ui, &mut t, &["B&W", "Colour"]);
-                        p.bw = t == 0;
+                        let mut t = p.bw as usize;
+                        segmented(ui, &mut t, &["Colour", "B&W"]);
+                        p.bw = t == 1;
                     });
                 });
                 // The eyedropper sits with "As shot" in the group's header, as Lightroom's does: an action, not a field.
@@ -4153,9 +4152,9 @@ impl App {
                     ui.label(RichText::new("Bright tones").size(12.0).color(LABEL))
                         .on_hover_text("Gentle uses the AgX tone mapper: bright highlights roll off to white and bright colours keep their hue (neon, sunsets, stage light). It looks flatter, so add Contrast to taste");
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let mut t = (!p.agx) as usize;
-                        segmented(ui, &mut t, &["Gentle", "Standard"]);
-                        p.agx = t == 0;
+                        let mut t = p.agx as usize;
+                        segmented(ui, &mut t, &["Standard", "Gentle"]);
+                        p.agx = t == 1;
                     });
                 });
                 if group_row(ui, "Presence", &[], ch.any(&["texture", "clarity", "dehaze", "vibrance", "saturation"])).is_some() {

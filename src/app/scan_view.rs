@@ -645,10 +645,9 @@ impl App {
                 }
                 if let Some(s) = &mut self.scan.strip {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        // Laid out right to left, so listed backwards: it reads Negative | Positive.
-                        let mut i = if s.show_neg { 1 } else { 0 };
-                        segmented(ui, &mut i, &["Positive", "Negative"]);
-                        s.show_neg = i == 1;
+                        let mut i = (!s.show_neg) as usize;
+                        segmented(ui, &mut i, &["Negative", "Positive"]);
+                        s.show_neg = i == 0;
                     });
                 }
             }
@@ -1633,12 +1632,9 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Roll length").size(12.0).color(LABEL));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                // Laid out right to left, so listed backwards: it reads 12 24 36 72.
-                let names: Vec<String> = ROLL_LENGTHS.iter().rev().map(|n| n.to_string()).collect();
+                let names: Vec<String> = ROLL_LENGTHS.iter().map(|n| n.to_string()).collect();
                 let names: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
-                let mut i = ROLL_LENGTHS.len() - 1 - self.scan.roll_len;
-                segmented(ui, &mut i, &names);
-                self.scan.roll_len = ROLL_LENGTHS.len() - 1 - i;
+                segmented(ui, &mut self.scan.roll_len, &names);
             });
         });
         ui.add_space(8.0);
