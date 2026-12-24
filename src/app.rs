@@ -3672,9 +3672,14 @@ impl App {
                             if in_open {
                                 ui.painter().hline(r.x_range(), r.bottom() + 2.0, Stroke::new(2.0, TEXT2));
                             }
-                            self.frame_menu(&resp, f, Place::Grid);
                             let in_multi = self.lib_multi.contains(f);
                             let sel = self.lib_sel.as_ref() == Some(f) || in_multi;
+                            // Among several selected, the one the panel on the right shows is inverted.
+                            let main = in_multi && self.lib_sel.as_ref() == Some(f);
+                            let text = RichText::new(menus::file_name(f)).size(12.0).color(if main { INK } else if sel { TEXT } else { LABEL });
+                            // The name is part of the frame. As text to select, Shift and the arrows marked its letters.
+                            let resp = resp.union(ui.add(egui::Label::new(if main { text.background_color(BONE) } else { text }).truncate().selectable(false).sense(Sense::CLICK)));
+                            self.frame_menu(&resp, f, Place::Grid);
                             if sel {
                                 // 3 px beyond the picture is what the scroll area lets through at its edges.
                                 ui.painter().rect_stroke(r.expand(1.0), 7.0, Stroke::new(2.0, ACCENT), egui::StrokeKind::Outside);
@@ -3690,10 +3695,6 @@ impl App {
                             if resp.secondary_clicked() {
                                 right = Some(f.clone());
                             }
-                            // Among several selected, the one the panel on the right shows is inverted.
-                            let main = in_multi && self.lib_sel.as_ref() == Some(f);
-                            let text = RichText::new(menus::file_name(f)).size(12.0).color(if main { INK } else if sel { TEXT } else { LABEL });
-                            ui.add(egui::Label::new(if main { text.background_color(BONE) } else { text }).truncate());
                         });
                     }
                 });
