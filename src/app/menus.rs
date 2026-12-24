@@ -1198,16 +1198,17 @@ impl App {
                 self.flush_info();
                 self.commit();
                 self.finish_jobs();
-                let r = crate::rename::undo(&d);
-                if r.is_ok() {
-                    // The undo steps know the frames by the names just taken back.
-                    (self.menu.steps, self.menu.step_at) = (vec![], 0);
-                    self.collections = crate::library::load();
-                    self.current = None;
-                    self.photo = None;
-                    self.open_path(ctx, &d);
-                }
-                self.status = match r { Ok(_) => "The old names are back".into(), Err(e) => format!("Could not undo: {e}") };
+                self.status = match crate::rename::undo(&d) {
+                    Ok(moved) => {
+                        // The names are kept as full paths; a folder opened as `.` knows its photos by shorter ones.
+                        let full = std::path::absolute(&d).unwrap_or(d.clone());
+                        let here = |p: PathBuf| if p.parent() == Some(full.as_path()) { d.join(p.file_name().unwrap_or_default()) } else { p };
+                        let moved: Vec<_> = moved.into_iter().map(|(a, b)| (here(a), here(b))).collect();
+                        self.photos_renamed(ctx, &moved);
+                        "The old names are back".into()
+                    }
+                    Err(e) => format!("Could not undo: {e}"),
+                };
             }
             Cmd::Folder => {
                 let f = sole.or_else(|| self.folder.clone());
@@ -2500,6 +2501,25 @@ mod tests {
         app.undo_frames(false);
         app.undo_frames(false);
         assert_eq!(stars(), [1, 2, 3]);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn undo_of_a_rename_keeps_the_open_photo_and_the_undo_list() {
+        let (mut app, files, d) = roll("rename-undo", 2);
+        app.folder = Some(d.clone());
+        let new = d.join("b.jpg");
+        let moved = vec![(files[0].clone(), new.clone())];
+        crate::rename::apply(&moved).unwrap();
+        app.photos_renamed(&egui::Context::default(), &moved);
+        app.current = Some(new.clone());
+        app.mark(vec![new.clone()], Some(3), None, None);
+        app.settle();
+        app.run(&egui::Context::default(), Cmd::UndoRename, vec![]);
+        assert_eq!((app.current.as_ref(), app.status.as_str()), (Some(&files[0]), "The old names are back"));
+        assert_eq!((params_for(&files[0]).rating, crate::sidecar(&new).exists()), (3, false));
+        app.undo_frames(true);
+        assert_eq!((params_for(&files[0]).rating, crate::sidecar(&new).exists()), (0, false));
         let _ = std::fs::remove_dir_all(d);
     }
 

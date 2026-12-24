@@ -243,8 +243,8 @@ pub fn can_undo(dir: &Path) -> bool {
     dir.join(LOG).exists()
 }
 
-/// Put back the names from the last rename in `dir`.
-pub fn undo(dir: &Path) -> Result<usize, String> {
+/// Put back the names from the last rename in `dir`. Returns what moved (from, to).
+pub fn undo(dir: &Path) -> Result<Vec<(PathBuf, PathBuf)>, String> {
     crate::saver::settle_folder(dir)?;
     let text = std::fs::read_to_string(dir.join(LOG)).map_err(|_| "nothing to undo".to_string())?;
     let log: Vec<(String, String)> = serde_json::from_str(&text).map_err(|e| e.to_string())?;
@@ -261,12 +261,12 @@ pub fn undo(dir: &Path) -> Result<usize, String> {
     let back = complete(&back);
     // A new photo may have taken an old name since (cameras restart numbering): never rename over it.
     refuse_clash(&back).map_err(|e| format!("{e}, so the rename can't be undone"))?;
-    let n = move_all(&back)?;
+    move_all(&back)?;
     follow(&back);
     for d in folders(back.iter().map(|(_, a)| a.as_path())).into_iter().chain([dir.to_path_buf()]) {
         let _ = std::fs::remove_file(d.join(LOG));
     }
-    Ok(n)
+    Ok(back)
 }
 
 #[cfg(test)]
@@ -393,7 +393,7 @@ mod tests {
         std::fs::write(b.join("y.jpg"), "y").unwrap();
         apply(&[(a.join("x.jpg"), a.join("x1.jpg")), (b.join("y.jpg"), b.join("y1.jpg"))]).unwrap();
         assert!(can_undo(&a) && can_undo(&b));
-        assert_eq!(undo(&b).unwrap(), 2);
+        assert_eq!(undo(&b).unwrap().len(), 2);
         assert!(a.join("x.jpg").exists() && b.join("y.jpg").exists());
         assert!(!can_undo(&a) && !can_undo(&b));
         std::fs::remove_dir_all(&root).unwrap();
