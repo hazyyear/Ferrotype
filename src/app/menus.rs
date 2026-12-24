@@ -299,8 +299,8 @@ pub(super) struct Batch {
 struct Step {
     what: &'static str,
     photos: Vec<(PathBuf, Params, Params)>,
-    /// Where the open photo's own history was then: while it is still there, this change is the latest one.
-    at: (Option<PathBuf>, usize, usize),
+    /// The open photo and where its own history was then: when it is there (again), this change is the latest one.
+    at: (Option<PathBuf>, usize),
     /// What was said when it was done.
     said: String,
 }
@@ -1692,8 +1692,15 @@ impl App {
 
     // ---------- undo while browsing ----------
 
-    fn history_at(&self) -> (Option<PathBuf>, usize, usize) {
-        (self.current.clone(), self.hist_pos, self.history.len())
+    fn history_at(&self) -> (Option<PathBuf>, usize) {
+        (self.current.clone(), self.hist_pos)
+    }
+
+    /// The open photo is edited: a change to other frames undone just before isn't what Redo is about any more.
+    pub(super) fn drop_redo(&mut self) {
+        if !self.browsing() && self.step_for(false).is_some() {
+            self.menu.steps.truncate(self.menu.step_at);
+        }
     }
 
     /// The change to frames that Undo (or Redo) is about, or None when it is about the open photo's edits. While
@@ -2547,6 +2554,33 @@ mod tests {
         // The scanner: no photo on screen.
         app.scan.page = 3;
         assert!(app.targets().is_empty());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn undo_in_develop_goes_on_past_an_edit_to_the_change_before_it() {
+        let (mut app, files, d) = roll("past-edit", 2);
+        (app.current, app.module) = (Some(files[0].clone()), Module::Develop);
+        (app.history, app.steps) = (vec![Params::default()], vec![history::Step::opened()]);
+        // Stars for a frame of the filmstrip, then an edit.
+        app.mark(vec![files[1].clone()], Some(4), None, None);
+        app.settle();
+        app.params.exposure = 0.5;
+        app.commit();
+        let mut go = |back: bool| {
+            app.undo_or_redo(back);
+            app.settle();
+            (app.params.exposure, params_for(&files[1]).rating)
+        };
+        assert_eq!([go(true), go(true), go(false), go(false)], [(0.0, 4), (0.0, 0), (0.0, 4), (0.5, 4)]);
+        // Undone before the edit: Redo is about the edit.
+        assert_eq!([go(true), go(true)], [(0.0, 4), (0.0, 0)]);
+        app.params.exposure = 1.0;
+        app.commit();
+        app.undo_or_redo(true);
+        app.undo_or_redo(false);
+        app.settle();
+        assert_eq!((app.params.exposure, params_for(&files[1]).rating), (1.0, 0));
         let _ = std::fs::remove_dir_all(d);
     }
 
