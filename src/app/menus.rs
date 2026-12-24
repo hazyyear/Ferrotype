@@ -2312,6 +2312,8 @@ impl App {
             }
         }
         assert_eq!(self.menu.running, 0);
+        // The open photo's edits too, before the test takes its folder away: the saver would go on trying to write them.
+        self.current.iter().for_each(|f| crate::saver::settle(f));
     }
 
     pub(super) fn undo_frames(&mut self, back: bool) {
