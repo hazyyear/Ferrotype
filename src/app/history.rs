@@ -389,6 +389,18 @@ impl App {
         self.save();
     }
 
+    /// Settings another program wrote for the open photo, as a step of their own: undo brings back what was here.
+    /// They are in the file already, and their heal spots and masks are where they belong.
+    pub(super) fn take_over(&mut self, p: Params) {
+        self.history.truncate(self.hist_pos + 1);
+        self.steps.resize_with(self.hist_pos + 1, Step::default);
+        self.history.push(p.clone());
+        self.steps.push(Step { name: "Edited in another program".into(), ..Default::default() });
+        self.hist_pos = self.history.len() - 1;
+        self.params = p;
+        self.applied = None;
+    }
+
     /// Make the changes since the last step part of it.
     pub(super) fn join_step(&mut self) {
         if let Some(h) = self.history.get_mut(self.hist_pos) {
