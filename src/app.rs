@@ -4458,7 +4458,7 @@ impl App {
             heads.show(ui, sections::HEAL, "Heal", |ui, _| {
                 group(ui, "New marks", None);
                 segmented(ui, heal_mode, &["Heal", "Clone", "Fill", "Red eye", "Avoid"]);
-                slider_step(ui, "Size", None, spot_size, 0.5, 10.0, 2.0, None, Some(0.1));
+                slider_step(ui, "Size", None, spot_size, 0.1, 10.0, 2.0, None, Some(0.1));
                 ui.label(RichText::new(match *heal_mode {
                     0 => "Heal copies texture from nearby and blends it into the colour around the spot.",
                     1 => "Clone copies the source exactly, colour and all.",
