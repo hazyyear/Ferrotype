@@ -1856,7 +1856,37 @@ pub fn agx(c: [f32; 3]) -> [f32; 3] {
 
 /// Parametric tone curve (Highlights, Lights, Darks, Shadows regions) on perceptual luminance.
 pub fn tone_curve(l: f32, p: &Params) -> f32 {
-    l + 0.15 * (p.c_sh / 100.0 * bump(l, 0.12, 0.2) + p.c_da / 100.0 * bump(l, 0.35, 0.22) + p.c_li / 100.0 * bump(l, 0.62, 0.22) + p.c_hi / 100.0 * bump(l, 0.88, 0.2))
+    let [sh, da, li, hi] = curve_amounts(p);
+    l + 0.15 * (sh / 100.0 * bump(l, 0.12, 0.2) + da / 100.0 * bump(l, 0.35, 0.22) + li / 100.0 * bump(l, 0.62, 0.22) + hi / 100.0 * bump(l, 0.88, 0.2))
+}
+
+/// The tone curve's four region sliders (Shadows, Darks, Lights, Highlights) as they are applied: as set, or all
+/// a little less where together they would bend the curve so far that it turned back on itself, and a brighter
+/// tone came out darker than the one below it.
+fn curve_amounts(p: &Params) -> [f32; 4] {
+    let c = [p.c_sh, p.c_da, p.c_li, p.c_hi];
+    // How fast each region falls at its steepest is 1.155 (1.05 for the two in the middle) at 100, and only two
+    // regions ever overlap: far from trouble, there is nothing to look for.
+    const FREE: f32 = 0.8;
+    if (0..3).all(|i| (c[i].abs() + c[i + 1].abs()) * 0.01155 <= FREE) {
+        return c;
+    }
+    let bent = |l: f32| c[0] * bump(l, 0.12, 0.2) + c[1] * bump(l, 0.35, 0.22) + c[2] * bump(l, 0.62, 0.22) + c[3] * bump(l, 0.88, 0.2);
+    const STEP: f32 = 1.0 / 128.0;
+    let fall = (-12..140).map(|i| (bent(i as f32 * STEP) - bent((i + 1) as f32 * STEP)) * 0.0015 / STEP).fold(0f32, f32::max);
+    if fall <= FREE {
+        return c;
+    }
+    // Past there the fall nears 1 (a flat curve) but never reaches it, so that every slider still does something
+    // up to its end.
+    let allowed = FREE + (1.0 - FREE) * (1.0 - (-(fall - FREE) / (1.0 - FREE)).exp()) * 0.95;
+    c.map(|v| v * allowed / fall)
+}
+
+/// Where the Shadows slider fades out towards black. Lifting starts from nothing at black itself, so that black
+/// stays black and the deepest shadows are opened by two stops or so, not five.
+fn shadow_toe(shadows: f32) -> (f32, f32) {
+    if shadows > 0.0 { (0.0, 0.18) } else { (-0.05, 0.08) }
 }
 
 /// Global tone on perceptual luminance (0..1-ish). (`tone_block` has it written out a block at a time; this is
@@ -1867,7 +1897,8 @@ fn tone(mut l: f32, p: &Params) -> f32 {
     let wh = 1.0 - p.whites / 100.0 * 0.2;
     l = (l - bk) / (wh - bk);
     l += p.highlights / 100.0 * 0.22 * smooth(0.45, 1.0, l) * (1.0 - smooth(1.0, 1.6, l) * 0.5);
-    l += p.shadows / 100.0 * 0.22 * (1.0 - smooth(0.0, 0.5, l)) * smooth(-0.05, 0.08, l);
+    let toe = shadow_toe(p.shadows);
+    l += p.shadows / 100.0 * 0.22 * (1.0 - smooth(0.0, 0.5, l)) * smooth(toe.0, toe.1, l);
     let k = p.contrast / 100.0;
     let lc = l.clamp(0.0, 1.0);
     l += if k > 0.0 { k * (smooth(0.0, 1.0, lc) - lc) } else { k * (lc - 0.46) * 0.6 };
@@ -2545,7 +2576,8 @@ fn tone_stage(img: &mut Rgb32FImage, aux: &Aux, p: &Params, at: Place) {
             flag(a.sat_on), p.saturation, p.vibrance, flag(a.curves.is_some()), flag(p.curve_lum), flag(a.mixer_on), flag(a.grade_on), a.mid, a.g_exp,
             p.vig, p.vig_round / 100.0, p.vig_mid, p.vig_fea, p.vig_hi, a.classic_gr, a.grain_px, p.gr_rough, p.gr_hi,
         ]);
-        prm[33..42].copy_from_slice(&[p.blacks, p.whites, p.highlights, p.shadows, p.contrast, p.c_sh, p.c_da, p.c_li, p.c_hi]);
+        let [c_sh, c_da, c_li, c_hi] = curve_amounts(p);
+        prm[33..42].copy_from_slice(&[p.blacks, p.whites, p.highlights, p.shadows, p.contrast, c_sh, c_da, c_li, c_hi]);
         prm[90] = flag(p.agx);
         for b in 0..8 {
             prm[48 + b * 3..51 + b * 3].copy_from_slice(&p.hsl[b]);
@@ -3392,6 +3424,34 @@ mod tests {
                 assert!(out.iter().all(|o| *o > 0.99), "{v} at {dehaze}: {out:?}");
             }
         }
+    }
+
+    #[test]
+    fn shadows_open_the_shadows_and_leave_black_black() {
+        let lift = |v: f32| srgb_to_linear(one([v; 3], Params { shadows: 100.0, ..Default::default() })[0]) / v;
+        assert!(one([0.0; 3], Params { shadows: 100.0, ..Default::default() })[0] < 0.005);
+        // In stops: up to two and a half, most of it a few stops above black.
+        assert!(lift(0.0002).log2() < 1.2, "{}", lift(0.0002).log2());
+        assert!((1.5..2.6).contains(&lift(0.01).log2()), "{}", lift(0.01).log2());
+        assert!((0.0..0.4).contains(&lift(0.15).log2()), "{}", lift(0.15).log2());
+    }
+
+    #[test]
+    fn tone_curve_regions_never_turn_the_curve_back() {
+        for i in 0..625 {
+            let c = [0, 1, 2, 3].map(|k| (i / 5usize.pow(k) % 5) as f32 * 50.0 - 100.0);
+            let p = Params { c_sh: c[0], c_da: c[1], c_li: c[2], c_hi: c[3], ..Default::default() };
+            let mut last = f32::MIN;
+            for j in -20..=400 {
+                let v = tone_curve(j as f32 / 300.0, &p);
+                assert!(v >= last, "{c:?} at {}: {v} after {last}", j as f32 / 300.0);
+                last = v;
+            }
+        }
+        // Everyday settings are used as they are, and a slider keeps working to its end.
+        let p = |c_sh: f32| Params { c_sh, c_da: 20.0, c_hi: -40.0, ..Default::default() };
+        assert_eq!(curve_amounts(&p(40.0)), [40.0, 20.0, 0.0, -40.0]);
+        assert!(curve_amounts(&Params { c_sh: 100.0, ..Default::default() })[0] > curve_amounts(&Params { c_sh: 95.0, ..Default::default() })[0] + 0.5);
     }
 
     #[test]

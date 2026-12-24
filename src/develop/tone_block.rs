@@ -104,6 +104,7 @@ struct Tone<'a> {
     k_hi: f32,
     k_sh: f32,
     k_con: f32,
+    toe: (f32, f32),
     curve: [f32; 4],
     // Mixer: for each band its centre, its span to the next centre, its three settings and the next band's.
     bands: [[f32; 8]; 8],
@@ -167,7 +168,8 @@ impl<'a> Tone<'a> {
             k_hi: p.highlights / 100.0 * 0.22,
             k_sh: p.shadows / 100.0 * 0.22,
             k_con: p.contrast / 100.0,
-            curve: [p.c_sh / 100.0, p.c_da / 100.0, p.c_li / 100.0, p.c_hi / 100.0],
+            toe: shadow_toe(p.shadows),
+            curve: curve_amounts(p).map(|c| c / 100.0),
             bands,
             zones,
             vig_x,
@@ -314,7 +316,7 @@ impl<'a> Tone<'a> {
     #[inline(always)]
     fn tone(&self, ls: &mut Lanes) {
         let (hi_a, hi_b) = (Smooth::new(0.45, 1.0), Smooth::new(1.0, 1.6));
-        let (sh_a, sh_b) = (Smooth::new(0.0, 0.5), Smooth::new(-0.05, 0.08));
+        let (sh_a, sh_b) = (Smooth::new(0.0, 0.5), Smooth::new(self.toe.0, self.toe.1));
         let unit = Smooth::new(0.0, 1.0);
         let (k, c) = (self.k_con, self.curve);
         for v in ls.iter_mut() {
