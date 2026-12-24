@@ -33,7 +33,7 @@ pub(super) struct FilmUi {
     pub cropped: std::collections::HashSet<PathBuf>,
 }
 
-/// A film at the top of the list: the roll's own (name and push), or one used lately.
+/// A film at the top of the list: the roll's own (its name, and its push or else its speed), or one used lately.
 #[derive(Clone)]
 enum First {
     Roll(String, String),
@@ -191,12 +191,16 @@ impl App {
             h.neg.kept_off = true;
         }
         self.auto_negative();
+        // Notes that say slide film are wrong about a scan that is a negative: a slide isn't inverted.
+        if negative::stock(&self.params.neg.stock).kind == Kind::Slide {
+            self.params.neg = NegParams { enabled: true, ..Default::default() };
+        }
         self.film.unasked = Some(self.photo_gen);
     }
 
     /// Under the switch: that the app turned it on, and how it knew.
     pub(super) fn unasked_note(&self, ui: &mut Ui) {
-        if self.params.neg.enabled && self.film.unasked == Some(self.photo_gen) {
+        if self.params.neg.enabled && self.film.unasked == Some(self.photo_gen) && negative::stock(&self.params.neg.stock).kind != Kind::Slide {
             ui.label(RichText::new("Turned on for you, as this scan is a negative. Turn it off and it stays off.").size(11.5).color(TEXT2));
         }
     }
@@ -212,7 +216,9 @@ impl App {
         let mut v = vec![];
         let roll = (self.roll_matches_current() && self.roll_stock_usable()).then(|| self.roll.stock.clone());
         if roll.is_some() {
-            v.push(First::Roll(self.roll.stock_name(), self.roll.push_label()));
+            let push = self.roll.push_label();
+            let speed = STOCKS.iter().find(|s| s.id == self.roll.stock).map(stock_iso).unwrap_or_default();
+            v.push(First::Roll(self.roll.stock_name(), if push.is_empty() { speed } else { push }));
         }
         let recent = self.film.recent.get_or_insert_with(load_recent);
         v.extend(recent.iter().filter(|id| roll.as_ref() != Some(*id)).filter_map(|id| STOCKS.iter().find(|s| s.id == *id)).map(First::Lately));
@@ -221,7 +227,7 @@ impl App {
     }
 
     /// The clearest film on the open scan and whether it is a colour negative.
-    fn clearest(&mut self) -> Option<([f32; 3], bool)> {
+    pub(super) fn clearest(&mut self) -> Option<([f32; 3], bool)> {
         let ph = self.photo.as_ref()?;
         if self.film.clearest.is_none_or(|c| c.generation != self.photo_gen) {
             // The small copy will do: both only need the scan's areas, not its detail.
@@ -291,8 +297,11 @@ impl App {
         egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 12, top: 16, bottom: 10 }).show(ui, |ui| {
             ui.label(caps("Film stock"));
             let r = ui.add(egui::TextEdit::singleline(&mut self.stock_query).hint_text(format!("Search {} stocks", STOCKS.len())).desired_width(f32::INFINITY).margin(vec2(10.0, 7.0)))
-                .on_hover_text("By name, brand, speed or process, such as tri x, kodak 400 or c-41. Enter picks the first");
+                .on_hover_text("By name, brand, speed or process, such as tri x, kodak 400 or c-41. Enter picks the first, Esc clears the box");
             enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !self.stock_query.trim().is_empty();
+            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.stock_query.clear();
+            }
             // One choice at a time, so a segmented control on one row rather than chips.
             ui.scope(|ui| {
                 ui.spacing_mut().button_padding = vec2(8.0, 4.0);
@@ -446,6 +455,7 @@ impl App {
 
     /// My film's heading, with Save and Import beside it and the name field when saving.
     fn my_film_heading(&mut self, ui: &mut Ui) {
+        let mut opened = false;
         ui.horizontal(|ui| {
             ui.label(caps("My film"));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -462,6 +472,7 @@ impl App {
                 ui.add_enabled_ui(self.params.neg.enabled, |ui| {
                     if small_action(ui, "Save", self.film.naming).on_hover_text("Keep this photo's stock and adjustments as a film of your own").on_disabled_hover_text("Convert a negative first").clicked() {
                         self.film.naming = !self.film.naming;
+                        opened = self.film.naming;
                     }
                 });
             });
@@ -472,8 +483,16 @@ impl App {
             let taken = self.my_stocks.iter().any(|(f, _)| negative::custom_file(&name).as_deref() == Some(f.as_path()));
             let mut go = false;
             ui.horizontal(|ui| {
-                let r = ui.add(egui::TextEdit::singleline(&mut self.my_stock_name).hint_text("Name this film").desired_width(ui.available_width() - 72.0).margin(vec2(8.0, 5.0)));
-                go = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !name.is_empty();
+                let r = ui.add(egui::TextEdit::singleline(&mut self.my_stock_name).hint_text("Name this film").desired_width(ui.available_width() - 86.0).margin(vec2(8.0, 5.0)));
+                // Ready to type: letters typed anywhere else are shortcuts, and P would pick the frame.
+                if opened {
+                    r.request_focus();
+                }
+                // Enter saves a new film. Replacing one of yours takes the button.
+                go = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !name.is_empty() && !taken;
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    self.film.naming = false;
+                }
                 go |= ui.add_enabled(!name.is_empty(), egui::Button::new(if taken { "Replace" } else { "Save" })).on_disabled_hover_text("Type a name first").clicked();
             });
             if taken {
@@ -551,6 +570,31 @@ impl App {
         // Copies are listed right after their scan.
         let copied = || self.files.iter().position(|f| f == cur).and_then(|i| self.files.get(i + 1)).and_then(|f| load::copy_of(f));
         self.params.strip_frame || copied().as_ref() == Some(cur)
+    }
+
+    /// The film in the roll notes as people say it, when it is one there is a conversion for.
+    pub(super) fn roll_film(&self) -> Option<String> {
+        let known = negative::STOCKS.iter().any(|s| s.id == self.roll.stock) || self.my_stocks.iter().any(|(_, c)| c.name == self.roll.stock.trim());
+        known.then(|| self.roll.stock_name())
+    }
+
+    /// Converts every frame as the film in the roll notes, with the roll's push or pull.
+    pub(super) fn convert_roll_button(&mut self, ui: &mut Ui, on: bool) {
+        let film = self.roll_film();
+        let push = self.roll.push_label();
+        let label = if push.is_empty() { "Convert the roll with this film".to_string() } else { format!("Convert the roll with this film ({push})") };
+        if ui.add_enabled(on && film.is_some(), egui::Button::new(label).min_size(vec2(ui.available_width(), 28.0)))
+            .on_hover_text("Every frame in this folder, except rejected ones, is converted as this film. A push adds contrast and a pull takes it away. The rest of each frame's settings stay")
+            .on_disabled_hover_text(if film.is_none() { "Choose the film in the roll notes first" } else { "Wait for the roll to finish" }).clicked()
+        {
+            let (roll, name) = (self.roll.clone(), film.unwrap_or_default());
+            self.change_frames(self.roll_frames(), move |_, p| {
+                let mut q = p.clone();
+                crate::roll::apply_stock(&roll, &mut q);
+                q.neg.kept_off = false;
+                q
+            }, move |n| format!("{} set to {name}", roll_apply::frames(n)));
+        }
     }
 
     /// Crop the open frame to its picture, leaving out the rebate and the holder.

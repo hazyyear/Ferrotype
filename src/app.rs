@@ -4176,12 +4176,14 @@ impl App {
             if neg {
                 // Choose by eye: next to the views, since they take over the canvas.
                 let np = &self.params.neg;
-                let can = np.enabled && negative::stock(&np.stock).kind != Kind::Slide && self.photo.is_some();
+                let slide = negative::stock(&np.stock).kind == Kind::Slide;
+                let can = np.enabled && !slide && self.photo.is_some();
+                let why = if np.enabled && slide { "Slide film isn't printed, so there is nothing to compare or balance here. Use Develop" } else { "Turn on Convert negative first" };
                 divider(ui);
                 ui.add_enabled_ui(can, |ui| {
                     for (v, name, tip) in [(1u8, "Test strip", "Five bands of print time, \u{bd} stop apart. Click the one that looks right; the next strip centres on it."),
                                            (2u8, "Ring-around", "The frame with more of each colour, lighter and darker around it. Click the one that looks right; the next ring centres on it.")] {
-                        if ghost(ui, name, darkroom == v).on_hover_text(tip).on_disabled_hover_text("Turn on Convert negative first").clicked() {
+                        if ghost(ui, name, darkroom == v).on_hover_text(tip).on_disabled_hover_text(why).clicked() {
                             self.darkroom = if self.darkroom == v { 0 } else { v };
                             self.view = View::After;
                         }
@@ -4191,10 +4193,10 @@ impl App {
                     }
                 });
                 // Also in the panel's Balance step; here it sits with the other click-on-the-photo tools.
-                let greys_ok = self.params.neg.enabled && self.photo.is_some() && darkroom == 0;
+                let greys_ok = can && darkroom == 0;
                 ui.add_enabled_ui(greys_ok, |ui| {
                     let label = if self.picking_greys { "Cancel greys" } else { "Pick greys" };
-                    if ghost(ui, label, self.picking_greys).on_hover_text("Click a dark grey and a light grey on the photo to take out colour casts").on_disabled_hover_text("Turn on Convert negative first").clicked() {
+                    if ghost(ui, label, self.picking_greys).on_hover_text("Click a dark grey and a light grey on the photo to take out colour casts").on_disabled_hover_text(why).clicked() {
                         self.picking_greys = !self.picking_greys;
                         self.picking_base = false;
                         self.view = View::After;
@@ -5776,23 +5778,11 @@ impl App {
                 self.status = format!("Could not save the roll notes: {e}");
             }
         }
-        // The film and its push set up every frame's conversion in one go.
-        let usable = negative::STOCKS.iter().any(|s| s.id == self.roll.stock) || self.my_stocks.iter().any(|(_, c)| c.name == self.roll.stock.trim());
-        if usable {
+        // The film and its push set up every frame's conversion in one go. The Roll sheet has this
+        // button beside the other whole-roll ones instead.
+        if self.roll_film().is_some() && !(self.module == Module::Scan && self.scan.page == 2) {
             ui.add_space(8.0);
-            let push = self.roll.push_label();
-            let label = if push.is_empty() { "Convert the roll with this film".to_string() } else { format!("Convert the roll with this film ({push})") };
-            if ui.add(egui::Button::new(label).min_size(vec2(ui.available_width(), 28.0)))
-                .on_hover_text("Every frame in this folder, except rejected ones, is converted as this film. A push adds contrast and a pull takes it away. The rest of each frame's settings stay").clicked()
-            {
-                let (roll, name) = (self.roll.clone(), self.roll.stock_name());
-                self.change_frames(self.roll_frames(), move |_, p| {
-                    let mut q = p.clone();
-                    crate::roll::apply_stock(&roll, &mut q);
-                    q.neg.kept_off = false;
-                    q
-                }, move |n| format!("{} set to {name}", roll_apply::frames(n)));
-            }
+            self.convert_roll_button(ui, true);
             self.roll_undo_row(ui);
         }
     }
@@ -6975,7 +6965,11 @@ impl App {
                     ui.visuals_mut().disabled_alpha = 0.75;
                     ui.disable();
                 } else if st.kind == Kind::Slide {
-                    ui.label(RichText::new("Slide film is a positive already, so it is shown as scanned. Adjust it in Develop.").size(11.5).color(TEXT2));
+                    if self.clearest().is_some_and(|(_, negative)| negative) {
+                        ui.label(RichText::new("This scan is a colour negative, and slide film is shown as scanned. Pick the film it was shot on.").size(11.5).color(WARN));
+                    } else {
+                        ui.label(RichText::new("Slide film is a positive already, so it is shown as scanned. Adjust it in Develop.").size(11.5).color(TEXT2));
+                    }
                     self.crop_and_scan(ui);
                     return;
                 }

@@ -567,7 +567,10 @@ impl App {
             }
         }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(CANVAS)).show(ui, |ui| {
-            egui::Panel::top("scan_tools").exact_size(44.0).frame(pad(BAR, 12, 0)).show(ui, |ui| self.scan_toolbar(ui));
+            // In a small window the page's own buttons get a row to themselves, or the last ones
+            // are cut off by the panel.
+            let two = ui.available_width() < [560.0, 0.0, 800.0, 0.0][page.min(3)];
+            egui::Panel::top("scan_tools").exact_size(if two { 84.0 } else { 44.0 }).frame(pad(BAR, 12, 0)).show(ui, |ui| self.scan_toolbar(ui, two));
             match page {
                 0 => {
                     egui::Panel::bottom("scan_strip").exact_size(84.0).frame(pad(BAR, 12, 10)).show(ui, |ui| self.filmstrip(ui));
@@ -593,79 +596,105 @@ impl App {
         });
     }
 
-    fn scan_toolbar(&mut self, ui: &mut Ui) {
-        ui.horizontal_centered(|ui| {
-            let mut page = self.scan.page;
-            segmented(ui, &mut page, &PAGES);
-            if page != self.scan.page {
-                self.scan.page = page;
-                self.zoom = None;
-                self.tool = Tool::None;
-                self.view = View::After;
+    fn scan_toolbar(&mut self, ui: &mut Ui, two: bool) {
+        if two {
+            ui.allocate_ui(vec2(ui.available_width(), 44.0), |ui| ui.horizontal_centered(|ui| {
+                self.scan_pages(ui);
+                self.scan_select(ui);
+            }));
+            ui.horizontal(|ui| self.scan_tools(ui));
+        } else {
+            ui.horizontal_centered(|ui| {
+                self.scan_pages(ui);
+                ui.add_space(8.0);
+                self.scan_tools(ui);
+                self.scan_select(ui);
+            });
+        }
+    }
+
+    /// Select all and Clear, at the right of the Roll sheet's toolbar.
+    fn scan_select(&mut self, ui: &mut Ui) {
+        if self.scan.page != 2 {
+            return;
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ghost(ui, "Select all", false).clicked() {
+                self.scan.sel = self.files.clone();
             }
-            ui.add_space(8.0);
-            match self.scan.page {
-                0 => {
-                    let can = self.photo.is_some();
-                    if ui.add_enabled(can, egui::Button::new("Find frames")).on_hover_text("Look for the frames on this scan again. Boxes you moved or drew are forgotten").on_disabled_hover_text("Open a scan first").clicked() {
-                        self.scan.strip = None;
-                        self.scan.look_again = true;
-                    }
-                    if let Some(s) = &mut self.scan.strip {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            // Laid out right to left, so listed backwards: it reads Negative | Positive.
-                            let mut i = if s.show_neg { 1 } else { 0 };
-                            segmented(ui, &mut i, &["Positive", "Negative"]);
-                            s.show_neg = i == 1;
-                        });
-                    }
-                }
-                1 => {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let next = self.roll_frames().len() + 1;
-                        let (text, col) = if self.watch { (format!("Waiting for frame {next}. Shoot it and it opens here"), TEXT2) } else { ("Folder watch is off".to_string(), WARN) };
-                        ui.label(RichText::new(text).monospace().size(11.5).color(col));
-                    });
-                }
-                3 => {
-                    let text = self.scan.scanning.clone().unwrap_or_else(|| self.scan.direct.subtitle().into());
-                    ui.label(RichText::new(text).monospace().size(11.5).color(TEXT2));
-                }
-                _ => {
-                    let n = self.scan.sel.len();
-                    let label = if n == 0 { "None selected".to_string() } else { format!("{n} selected") };
-                    ui.label(RichText::new(label).monospace().size(11.5).color(if n > 0 { TEXT } else { TEXT3 }));
-                    ui.add_space(6.0);
-                    let any = n > 0;
-                    let mut act = None;
-                    for (k, (name, tip)) in [("Turn right", "Turn the selected frames a quarter to the right"), ("Mirror", "Swap left and right, for film scanned from the wrong side"), ("Crop to picture", "Crop each selected frame to its picture, without the clear film and the holder around it"), ("Skip", "Leave the selected frames out of the roll by marking them rejected. Press again to bring them back")].iter().enumerate() {
-                        if ui.add_enabled(any, egui::Button::new(*name)).on_hover_text(*tip).on_disabled_hover_text("Click a frame first. Shift or Ctrl selects more").clicked() {
-                            act = Some(k);
-                        }
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ghost(ui, "Select all", false).clicked() {
-                            self.scan.sel = self.files.clone();
-                        }
-                        if any && ghost(ui, "Clear", false).clicked() {
-                            self.scan.sel.clear();
-                        }
-                    });
-                    match act {
-                        Some(0) => self.roll_each("Turned", |p| p.rotate(true)),
-                        Some(1) => self.roll_each("Mirrored", flip_frame),
-                        Some(2) => self.roll_find_frames(),
-                        Some(3) => {
-                            let skip = self.scan.sel.iter().any(|f| self.meta.get(f).is_none_or(|m| m.flag >= 0));
-                            for f in self.scan.sel.clone() {
-                                self.rate(&f, None, Some(if skip { -1 } else { 0 }), None);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
+            if !self.scan.sel.is_empty() && ghost(ui, "Clear", false).clicked() {
+                self.scan.sel.clear();
             }
         });
+    }
+
+    /// The four pages of the Scan tab.
+    fn scan_pages(&mut self, ui: &mut Ui) {
+        let mut page = self.scan.page;
+        segmented(ui, &mut page, &PAGES);
+        if page != self.scan.page {
+            self.scan.page = page;
+            self.zoom = None;
+            self.tool = Tool::None;
+            self.view = View::After;
+        }
+    }
+
+    /// The buttons that belong to the page being shown.
+    fn scan_tools(&mut self, ui: &mut Ui) {
+        match self.scan.page {
+            0 => {
+                let can = self.photo.is_some();
+                if ui.add_enabled(can, egui::Button::new("Find frames")).on_hover_text("Look for the frames on this scan again. Boxes you moved or drew are forgotten").on_disabled_hover_text("Open a scan first").clicked() {
+                    self.scan.strip = None;
+                    self.scan.look_again = true;
+                }
+                if let Some(s) = &mut self.scan.strip {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        // Laid out right to left, so listed backwards: it reads Negative | Positive.
+                        let mut i = if s.show_neg { 1 } else { 0 };
+                        segmented(ui, &mut i, &["Positive", "Negative"]);
+                        s.show_neg = i == 1;
+                    });
+                }
+            }
+            1 => {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let next = self.roll_frames().len() + 1;
+                    let (text, col) = if self.watch { (format!("Waiting for frame {next}. Shoot it and it opens here"), TEXT2) } else { ("Folder watch is off".to_string(), WARN) };
+                    ui.add(egui::Label::new(RichText::new(text).monospace().size(11.5).color(col)).truncate());
+                });
+            }
+            3 => {
+                let text = self.scan.scanning.clone().unwrap_or_else(|| self.scan.direct.subtitle().into());
+                ui.add(egui::Label::new(RichText::new(text).monospace().size(11.5).color(TEXT2)).truncate());
+            }
+            _ => {
+                let n = self.scan.sel.len();
+                let label = if n == 0 { "None selected".to_string() } else { format!("{n} selected") };
+                ui.label(RichText::new(label).monospace().size(11.5).color(if n > 0 { TEXT } else { TEXT3 }));
+                ui.add_space(6.0);
+                let any = n > 0;
+                let mut act = None;
+                for (k, (name, tip)) in [("Turn right", "Turn the selected frames a quarter to the right"), ("Mirror", "Swap left and right, for film scanned from the wrong side"), ("Crop to picture", "Crop each selected frame to its picture, without the clear film and the holder around it"), ("Skip", "Leave the selected frames out of the roll by marking them rejected. Press again to bring them back")].iter().enumerate() {
+                    if ui.add_enabled(any, egui::Button::new(*name)).on_hover_text(*tip).on_disabled_hover_text("Click a frame first. Shift or Ctrl selects more").clicked() {
+                        act = Some(k);
+                    }
+                }
+                match act {
+                    Some(0) => self.roll_each("Turned", |p| p.rotate(true)),
+                    Some(1) => self.roll_each("Mirrored", flip_frame),
+                    Some(2) => self.roll_find_frames(),
+                    Some(3) => {
+                        let skip = self.scan.sel.iter().any(|f| self.meta.get(f).is_none_or(|m| m.flag >= 0));
+                        for f in self.scan.sel.clone() {
+                            self.rate(&f, None, Some(if skip { -1 } else { 0 }), None);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 
     /// The light table with a roll open but no scan picked: one message, one button.
@@ -1779,10 +1808,13 @@ impl App {
             return;
         }
         self.ensure_info(&ctx);
-        let cols = ((ui.available_width() + 12.0) / 170.0).floor().max(2.0) as usize;
-        let w = (ui.available_width() - 12.0 * (cols - 1) as f32) / cols as f32;
+        // The scroll bar has its own space at the right, and the ring round a selected frame has
+        // room above the first row.
+        let (width, ring) = (ui.available_width() - 10.0, 5.0);
+        let cols = ((width + 12.0) / 170.0).floor().max(2.0) as usize;
+        let w = (width - 12.0 * (cols - 1) as f32) / cols as f32;
         let th = w / 1.5;
-        let row_h = th + 30.0;
+        let row_h = ring + th + 27.0;
         let n = self.files.len();
         let rows = n.div_ceil(cols);
         let (mut click, mut open) = (None, None);
@@ -1798,7 +1830,7 @@ impl App {
                         }
                         let f = self.files[i].clone();
                         let (cell, resp) = ui.allocate_exact_size(vec2(w, row_h), Sense::click());
-                        let r = Rect::from_min_size(cell.min, vec2(w, th));
+                        let r = Rect::from_min_size(cell.min + vec2(0.0, ring), vec2(w, th));
                         let m = self.meta.get(&f).copied().unwrap_or_default();
                         let info = self.scan.info.get(&f).copied().unwrap_or_default();
                         let skipped = m.flag < 0;
@@ -1839,7 +1871,7 @@ impl App {
                         }
                         let mut x = r.left() + 5.0;
                         for ch in chips {
-                            let g = ui.painter().layout_no_wrap(ch, FontId::monospace(10.0), BONE);
+                            let g = ui.painter().layout_no_wrap(ch, FontId::monospace(11.0), BONE);
                             let b = Rect::from_min_size(pos2(x, r.bottom() - 5.0 - g.size().y - 2.0), g.size() + vec2(8.0, 2.0));
                             if b.right() > r.right() - 4.0 {
                                 break;
@@ -1964,6 +1996,11 @@ impl App {
         // Every button here and above the grid changes many frames: what the last one did, and the way back.
         self.roll_undo_row(ui);
         let idle = self.scan.busy.is_none();
+        ui.add_space(4.0);
+        ui.label(caps("Convert"));
+        let film = self.roll_film().map_or("Choose the film in the roll notes, then convert every frame with it.".into(), |f| format!("{f}, from the roll notes."));
+        ui.label(RichText::new(film).size(12.0).color(TEXT2));
+        self.convert_roll_button(ui, idle);
         ui.add_space(4.0);
         ui.label(caps("Film base"));
         ui.label(RichText::new("One film base for every frame, from a scan of clear film such as the leader.").size(12.0).color(TEXT2));
