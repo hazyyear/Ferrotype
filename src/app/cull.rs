@@ -130,8 +130,10 @@ pub(super) struct CullState {
     pub pick_groups: Option<Vec<Vec<PathBuf>>>,
     /// The bursts last used by Pick the sharpest, so the panel can say where a frame ranks in its burst.
     pub groups: Vec<Vec<PathBuf>>,
+    /// Marks to take back or set again, for the roll `steps_of`.
     undo: Vec<Step>,
     redo: Vec<Step>,
+    steps_of: usize,
     /// How many frames the last Pick the sharpest changed, until the next mark: the panel then offers to undo it.
     pub burst_undo: Option<usize>,
 }
@@ -222,7 +224,7 @@ fn mark_of(id: &str) -> Option<(Option<u8>, Option<i8>, Option<u8>)> {
 
 /// The quick picture of a frame, as edited.
 fn look(f: &Path) -> Result<LookData, String> {
-    let (img, toned) = load::load_quick_toned(f, 2560)?;
+    let (img, toned) = load::load_quick_toned(f, crate::sharp::PREVIEW)?;
     let mut p = Params { border: Default::default(), ..params_for(f) };
     if toned {
         p.cam_curve.clear(); // the camera's JPEG already has it
@@ -302,7 +304,17 @@ impl App {
         }
     }
 
+    /// Forget the marks of another roll: undo must not change photos that are out of sight.
+    fn steps_here(&mut self) {
+        let generation = self.thumb_gen.load(std::sync::atomic::Ordering::Relaxed);
+        if self.cull.steps_of != generation {
+            self.cull.steps_of = generation;
+            (self.cull.undo, self.cull.redo) = (vec![], vec![]);
+        }
+    }
+
     fn push_step(&mut self, step: Step) {
+        self.steps_here();
         self.cull.redo.clear();
         self.cull.undo.push(step);
         if self.cull.undo.len() > UNDO_MAX {
@@ -312,8 +324,9 @@ impl App {
 
     /// Take back the last rating, flag or label set in Library or Cull, or (`back` false) set it again.
     pub(super) fn undo_marks(&mut self, back: bool) {
-        self.cull.burst_undo = None;
+        self.steps_here();
         let c = &mut self.cull;
+        c.burst_undo = None;
         let Some(step) = (if back { c.undo.pop() } else { c.redo.pop() }) else {
             self.status = if back { "Nothing to undo here".into() } else { "Nothing to redo here".into() };
             return;
@@ -350,7 +363,6 @@ impl App {
             self.cull.show_only(0);
             let c = &mut self.cull;
             (c.roll, c.base, c.cand, c.eye, c.burst_undo) = (Some(generation), None, None, None, None);
-            (c.undo, c.redo) = (vec![], vec![]);
             c.forget_looks();
             c.stats.clear();
             // Marks arrive with each thumbnail, which can take minutes for a new card. The counts and the filter

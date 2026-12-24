@@ -1499,9 +1499,9 @@ impl App {
                         self.params = f(&self.params);
                         self.commit();
                     }
+                    self.cull.forget_looks();
                     // Only what the sync changed: a rating, flag or label set while it ran is newer than the
                     // thread's copy, and Move rejects reads this list.
-                    self.cull.forget_looks();
                     for (p, m) in done {
                         let e = self.meta.entry(p).or_insert(m);
                         e.edited = m.edited;
