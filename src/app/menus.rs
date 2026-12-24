@@ -604,9 +604,14 @@ impl App {
         let no = |cond: bool, why: &'static str| cond.then_some(why);
         let browsing = self.browsing();
         let one_open = !browsing && self.current.is_some();
+        // Scan's Roll sheet and Scanner pages don't show the open photo, and only Capture shows it as Develop does.
+        let page = (self.module == Module::Scan).then_some(self.scan.page);
+        let shown = one_open && page.is_none_or(|p| p < 2);
+        let elsewhere = page.is_some_and(|p| p != 1);
         const FIRST: &str = "Open a roll first";
         const FRAME: &str = "Select a frame first";
         const EDITING: &str = "Open a frame in Develop first";
+        const CANVAS: &str = "Only in Develop and Negative";
         const SEVERAL: &str = "Select two or more frames in the Library first (Ctrl/Cmd-click or Shift-click)";
         const MERGING: &str = "Another merge is still running";
         match c {
@@ -623,12 +628,14 @@ impl App {
             Cmd::Undo => no(self.undo_name(true).is_none(), if browsing { "Nothing to undo here. Edits to one frame are undone in Develop" } else { "Nothing to undo" }),
             Cmd::Redo => no(self.undo_name(false).is_none(), "Nothing to redo"),
             Cmd::Paste | Cmd::PasteSome => no(self.copied.is_none(), "Copy a frame's settings first").or_else(|| no(on.is_empty(), FRAME)),
-            Cmd::PastePrevious => no(!one_open, EDITING).or_else(|| no(self.prev_params.is_none(), "No frame was open before this one")),
-            Cmd::Sync => no(!one_open, "Open the frame to copy from in Develop first"),
-            Cmd::Snapshot | Cmd::Clipping | Cmd::Flip(_) | Cmd::SavePreset | Cmd::CropPicture => no(!one_open || self.photo.is_none(), EDITING),
+            Cmd::PastePrevious => no(!shown, EDITING).or_else(|| no(self.prev_params.is_none(), "No frame was open before this one")),
+            Cmd::Sync => no(!shown, "Open the frame to copy from in Develop first"),
+            Cmd::Snapshot | Cmd::Flip(_) | Cmd::SavePreset | Cmd::CropPicture => no(!shown || self.photo.is_none(), EDITING),
             Cmd::ShowMask => no(self.module != Module::Develop || self.tool != Tool::Mask, "Choose a mask tool first"),
             Cmd::Scope(_) => no(!matches!(self.module, Module::Develop | Module::Negative), EDITING),
             Cmd::Show(View::Wipe) => no(self.module != Module::Develop, "Only in Develop").or_else(|| no(self.current.is_none(), EDITING)),
+            Cmd::Clipping | Cmd::Show(_) | Cmd::Zoom | Cmd::ZoomIn | Cmd::ZoomOut | Cmd::ZoomFit | Cmd::ZoomFill if elsewhere => Some(CANVAS),
+            Cmd::Clipping => no(!one_open || self.photo.is_none(), EDITING),
             Cmd::Show(_) => no(!one_open, EDITING),
             Cmd::Zoom | Cmd::ZoomIn | Cmd::ZoomOut | Cmd::ZoomFit | Cmd::ZoomFill if self.module == Module::Cull => no(self.lib_sel.is_none(), FIRST),
             Cmd::Zoom | Cmd::ZoomIn | Cmd::ZoomOut | Cmd::ZoomFit | Cmd::ZoomFill => no(!one_open || self.photo.is_none(), EDITING).or_else(|| no(self.darkroom_view() != 0, "Close the darkroom view first")),
@@ -1110,6 +1117,8 @@ impl App {
                 let on: std::collections::HashSet<&PathBuf> = self.scan.sel.iter().collect();
                 self.files.iter().filter(|f| on.contains(f)).cloned().collect()
             }
+            // The Scanner page shows the scanner, not the open photo.
+            Module::Scan if self.scan.page == 3 => vec![],
             _ => self.current.iter().cloned().collect(),
         }
     }
@@ -2518,6 +2527,26 @@ mod tests {
         app.undo(-1);
         app.undo_frames(true);
         assert_eq!((app.status.as_str(), params_for(&files[0]).rot90), ("Already undone in Develop: rotation on 1 frame", 0));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn scan_acts_on_what_its_page_shows() {
+        let (mut app, files, d) = roll("scan-pages", 3);
+        (app.module, app.current) = (Module::Scan, Some(files[0].clone()));
+        app.scan.sel = vec![files[2].clone()];
+        app.scan.page = 0;
+        assert_eq!(app.targets(), files[..1]);
+        assert!(app.why(Cmd::Sync, &[]).is_none() && app.why(Cmd::Show(View::Before), &[]).is_some());
+        app.scan.page = 1;
+        assert!(app.why(Cmd::Show(View::Before), &[]).is_none());
+        // The roll sheet: the frames selected, never the open one behind it.
+        app.scan.page = 2;
+        assert_eq!(app.targets(), files[2..]);
+        assert!([Cmd::Flip(false), Cmd::Sync, Cmd::PastePrevious, Cmd::Snapshot, Cmd::Clipping].into_iter().all(|c| app.why(c, &files[2..]).is_some()));
+        // The scanner: no photo on screen.
+        app.scan.page = 3;
+        assert!(app.targets().is_empty());
         let _ = std::fs::remove_dir_all(d);
     }
 
