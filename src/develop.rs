@@ -681,6 +681,42 @@ impl Params {
         Params { sh_amt: 0.0, nr_col: 0.0, ..Params::default() }
     }
 
+    /// Mirror the photo left to right as you see it, with its crop, straightening, spots, filters and brush strokes.
+    /// Toggling the flip alone left the crop where it was, over another part of the picture, and tilted a
+    /// straightened horizon the other way twice over.
+    pub fn mirror(&mut self) {
+        self.flip_h = !self.flip_h;
+        self.crop.swap(0, 2);
+        // (`0.0 - v`, so that none stays 0 and not -0.)
+        (self.t_rot, self.t_hor) = (0.0 - self.t_rot, 0.0 - self.t_hor);
+        let f = |x: &mut f32| *x = 1.0 - *x;
+        for s in &mut self.spots {
+            f(&mut s.x);
+            f(&mut s.sx);
+            s.path.iter_mut().for_each(|q| f(&mut q[0]));
+            s.angle = 0.0 - s.angle;
+        }
+        for g in &mut self.grads {
+            f(&mut g.a[0]);
+            f(&mut g.b[0]);
+        }
+        self.brushes.iter_mut().flat_map(|b| b.dabs.iter_mut()).for_each(|d| f(&mut d[0]));
+        for part in self.masks.iter_mut().flat_map(|m| m.parts.iter_mut()) {
+            match &mut part.shape {
+                Shape::Linear { a, b } => {
+                    f(&mut a[0]);
+                    f(&mut b[0]);
+                }
+                Shape::Radial { c, angle, .. } => {
+                    f(&mut c[0]);
+                    *angle = 0.0 - *angle;
+                }
+                Shape::Brush { dabs } => dabs.iter_mut().for_each(|d| f(&mut d[0])),
+                _ => {}
+            }
+        }
+    }
+
     /// Turn a quarter clockwise (or back), carrying the crop, spots, filters and brush strokes along.
     pub fn rotate(&mut self, cw: bool) {
         // The flip is applied after the quarter turns, so on a flipped photo turning the source one way turns
@@ -3890,6 +3926,42 @@ mod tests {
                 assert!(worst < 0.01, "{what}: off by {worst}, turn {}, vertical {}, horizontal {}", old.t_rot, old.t_vert, old.t_hor);
             }
         }
+    }
+
+    #[test]
+    fn a_mirrored_frame_takes_everything_on_it_along() {
+        let part = |shape| MaskPart { shape, op: MaskOp::Add, invert: false };
+        let masks = vec![Mask {
+            parts: vec![
+                part(Shape::Linear { a: [0.2, 0.1], b: [0.4, 0.5] }),
+                part(Shape::Radial { c: [0.35, 0.4], rx: 0.2, ry: 0.05, angle: 25.0, feather: 50.0 }),
+                part(Shape::Brush { dabs: vec![[0.1, 0.2, 0.05, 1.0]] }),
+            ],
+            ..Default::default()
+        }];
+        let spots = vec![Spot { x: 0.3, y: 0.4, r: 0.01, sx: 0.2, sy: 0.4, angle: 30.0, path: vec![[0.35, 0.45]], ..Default::default() }];
+        let old = Params { t_rot: 6.0, t_hor: 10.0, crop: [0.1, 0.2, 0.05, 0.0], masks, spots, ..Default::default() };
+        let mut new = old.clone();
+        new.mirror();
+        assert_eq!((new.flip_h, new.t_rot, new.t_hor, new.crop), (true, -6.0, -10.0, [0.05, 0.2, 0.1, 0.0]));
+        // Every mark is on the same place of the photo, as it is when only the flip is set and the marks follow it.
+        let mut moved = Params { flip_h: true, ..old.clone() };
+        remap_marks(&old, &mut moved, 9000, 6000);
+        let near = |a: f32, b: f32| assert!((a - b).abs() < 1e-3, "{a} {b}");
+        let (s, m) = (&new.spots[0], &moved.spots[0]);
+        for (a, b) in [(s.x, m.x), (s.sx, m.sx), (s.y, m.y), (s.path[0][0], m.path[0][0]), (s.angle, m.angle)] {
+            near(a, b);
+        }
+        for (x, y) in new.masks[0].parts.iter().zip(&moved.masks[0].parts) {
+            match (&x.shape, &y.shape) {
+                (Shape::Linear { a, b }, Shape::Linear { a: c, b: d }) => (near(a[0], c[0]), near(b[0], d[0])).0,
+                (Shape::Radial { c, angle, .. }, Shape::Radial { c: d, angle: e, .. }) => (near(c[0], d[0]), assert!((angle - e).abs() < 0.1)).0,
+                (Shape::Brush { dabs }, Shape::Brush { dabs: e }) => near(dabs[0][0], e[0][0]),
+                _ => unreachable!(),
+            }
+        }
+        new.mirror();
+        assert!((new.spots[0].x - 0.3).abs() < 1e-6 && !new.flip_h && (new.t_rot, new.crop) == (old.t_rot, old.crop));
     }
 
     #[test]

@@ -405,14 +405,6 @@ impl App {
         self.applied = None;
     }
 
-    /// Make the changes since the last step part of it.
-    pub(super) fn join_step(&mut self) {
-        if let Some(h) = self.history.get_mut(self.hist_pos) {
-            *h = self.params.clone();
-            self.save();
-        }
-    }
-
     /// Name the step the next commit records (an action's own name reads better than the settings it moved).
     pub(super) fn name_step(&mut self, name: impl Into<String>) {
         self.step_name = Some((name.into(), String::new()));

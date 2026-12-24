@@ -1,6 +1,5 @@
 //! The boxes on the light table: what they stand for, moving and resizing them by hand, and fitting them to frames
 //! that are in the roll already.
-use super::scan_view::flip_frame;
 use super::*;
 use crate::develop::Spot;
 
@@ -96,7 +95,7 @@ pub(super) fn box_of(p: &Params) -> (Crop, u8, bool) {
 fn take_back(p: &mut Params, turns: u8, flip: bool) {
     (0..turns % 4).for_each(|_| p.rotate(false));
     if flip {
-        flip_frame(p);
+        p.mirror();
     }
 }
 
@@ -107,7 +106,7 @@ pub(super) fn place(p: &mut Params, was: (u8, bool), crop: Crop, now: (u8, bool)
     p.crop = crop;
     p.spots.extend(dust);
     if now.1 {
-        flip_frame(p);
+        p.mirror();
     }
     (0..now.0 % 4).for_each(|_| p.rotate(true));
 }

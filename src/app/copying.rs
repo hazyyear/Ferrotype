@@ -21,15 +21,6 @@ fn groups_set(p: &Params) -> Vec<bool> {
     develop::PASTE_GROUPS.iter().map(|g| g.1.iter().any(|k| raw.any(&[k]) && jpeg.any(&[k]))).collect()
 }
 
-/// Mirror the photo as you see it, with its crop and straightening. Toggling the flip alone left the crop where it
-/// was, over another part of the picture, and tilted a straightened horizon the other way twice over.
-/// Spots and masks follow when the change is recorded (`move_marks`).
-fn mirror(p: &mut Params) {
-    p.flip_h = !p.flip_h;
-    p.crop.swap(0, 2);
-    (p.t_rot, p.t_hor) = (0.0 - p.t_rot, 0.0 - p.t_hor);
-}
-
 impl App {
     /// The photos Sync goes to: the ones chosen with this one in the filmstrip or the Library, or the rest of the
     /// folder.
@@ -71,17 +62,12 @@ impl App {
 
     /// Turn the photo over, left to right or top to bottom, as you see it.
     pub(super) fn flip(&mut self, vertical: bool) {
-        mirror(&mut self.params);
+        self.params.mirror();
         if vertical {
-            // The spots and masks have to follow the mirror before the turn moves them too.
-            self.name_step("Flip vertical");
-            self.commit();
             self.params.rotate(true);
             self.params.rotate(true);
-            self.join_step();
-        } else {
-            self.name_step("Flip horizontal");
         }
+        self.name_step(if vertical { "Flip vertical" } else { "Flip horizontal" });
     }
 
     /// Apply `f` to the saved settings of `files` on the jobs thread, as one undo step.
@@ -244,13 +230,13 @@ mod tests {
         let src = Rgb32FImage::from_fn(120, 80, |x, y| image::Rgb([(x as f32 / 120.0), y as f32 / 80.0, ((x + 2 * y) % 40) as f32 / 40.0 * 0.2 + 0.4]));
         let p = Params { t_rot: 4.0, t_vert: 20.0, t_hor: -15.0, crop: [0.3, 0.1, 0.05, 0.0], ..Default::default() };
         let mut q = p.clone();
-        mirror(&mut q);
+        q.mirror();
         let (a, b) = (develop::geometry(&src, &p), develop::geometry(&src, &q));
         assert_eq!(a.dimensions(), b.dimensions());
         let (w, h) = a.dimensions();
         let off: f32 = (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).map(|(x, y)| (a.get_pixel(x, y).0[0] - b.get_pixel(w - 1 - x, y).0[0]).abs()).fold(0.0, f32::max);
         assert!(off < 0.03, "{off}");
-        mirror(&mut q);
+        q.mirror();
         assert!(q == p);
     }
 }
