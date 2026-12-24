@@ -249,20 +249,6 @@ fn key_of(p: &Params, extra: impl std::hash::Hash) -> u64 {
     h.finish()
 }
 
-/// Mirror a frame left to right as you see it, carrying the crop and heal spots along.
-pub(super) fn flip_frame(p: &mut Params) {
-    p.flip_h = !p.flip_h;
-    let [l, t, r, b] = p.crop;
-    p.crop = [r, t, l, b];
-    for s in &mut p.spots {
-        s.x = 1.0 - s.x;
-        s.sx = 1.0 - s.sx;
-        for q in &mut s.path {
-            q[0] = 1.0 - q[0];
-        }
-    }
-}
-
 /// Dust found on one frame (fractions of that frame) as heal spots on the whole scan, whose uncropped frame has
 /// the aspect `aspect` (width / height). A spot's radius is a share of the long side, which differs between the two.
 fn spots_in_scan(crop: [f32; 4], aspect: f32, found: &[Spot]) -> Vec<Spot> {
@@ -566,8 +552,11 @@ impl App {
                 && let Some(c) = scan::auto_crop(&g, neg)
                 && self.film.cropped.insert(cur)
             {
+                // A step of its own, after the conversion's: undo takes the crop off and leaves the picture positive.
+                self.commit();
                 self.params.crop = c;
                 self.params.neg.levels = None;
+                self.name_step("Crop to picture");
                 self.status = "Cropped to the picture. Undo takes the crop off".into();
             }
         }
@@ -688,7 +677,7 @@ impl App {
                 }
                 match act {
                     Some(0) => self.roll_each("Turned", |p| p.rotate(true)),
-                    Some(1) => self.roll_each("Mirrored", flip_frame),
+                    Some(1) => self.roll_each("Mirrored", Params::mirror),
                     Some(2) => self.roll_find_frames(),
                     Some(3) => {
                         let skip = self.scan.sel.iter().any(|f| self.meta.get(f).is_none_or(|m| m.flag >= 0));
@@ -2180,18 +2169,6 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn flip_twice_is_no_change() {
-        let mut p = Params { crop: [0.1, 0.2, 0.05, 0.0], spots: vec![Spot { x: 0.3, y: 0.4, sx: 0.2, sy: 0.4, r: 0.01, ..Default::default() }], ..Default::default() };
-        let orig = p.clone();
-        flip_frame(&mut p);
-        assert_eq!(p.crop, [0.05, 0.2, 0.1, 0.0]);
-        assert!((p.spots[0].x - 0.7).abs() < 1e-6 && p.flip_h);
-        flip_frame(&mut p);
-        assert_eq!(p.crop, orig.crop);
-        assert!(!p.flip_h && (p.spots[0].x - 0.3).abs() < 1e-6 && (p.spots[0].sx - 0.2).abs() < 1e-6);
-    }
 
     #[test]
     fn dust_lands_where_it_was_found() {

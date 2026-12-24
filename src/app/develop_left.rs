@@ -723,4 +723,39 @@ mod tests {
         assert_eq!(file_name(" a/b: c. "), "a-b- c");
         assert_eq!(file_name("..."), "Preset");
     }
+
+    /// Presses "+ New" the way a hand (or a trackpad's tap, all in one frame) does, then types a name.
+    #[test]
+    fn a_new_snapshot_takes_the_name_typed_after_the_click() {
+        for tap in [false, true] {
+            let ctx = egui::Context::default();
+            install_style(&ctx);
+            let mut app = App::new();
+            app.current = Some("a.jpg".into());
+            let frame = |app: &mut App, events: Vec<egui::Event>| {
+                let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(260.0, 800.0))), events, ..Default::default() };
+                let _ = ctx.run_ui(input, |ui| {
+                    app.snapshots(ui);
+                    focus_ring(ui.ctx());
+                });
+            };
+            frame(&mut app, vec![]);
+            frame(&mut app, vec![]);
+            let pos = pos2(240.0, 20.0);
+            let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            if tap {
+                frame(&mut app, vec![egui::Event::PointerMoved(pos), button(true), button(false)]);
+            } else {
+                frame(&mut app, vec![egui::Event::PointerMoved(pos), button(true)]);
+                frame(&mut app, vec![button(false)]);
+            }
+            assert_eq!(app.params.snapshots.len(), 1, "the button was pressed");
+            frame(&mut app, vec![]);
+            frame(&mut app, vec![egui::Event::Text("Warm".into())]);
+            let enter = |pressed| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+            frame(&mut app, vec![enter(true)]);
+            frame(&mut app, vec![enter(false)]);
+            assert_eq!(app.params.snapshots[0].name, "Warm", "tap: {tap}");
+        }
+    }
 }

@@ -21,13 +21,16 @@ fn groups_set(p: &Params) -> Vec<bool> {
     develop::PASTE_GROUPS.iter().map(|g| g.1.iter().any(|k| raw.any(&[k]) && jpeg.any(&[k]))).collect()
 }
 
-/// Mirror the photo as you see it, with its crop and straightening. Toggling the flip alone left the crop where it
-/// was, over another part of the picture, and tilted a straightened horizon the other way twice over.
-/// Spots and masks follow when the change is recorded (`move_marks`).
-fn mirror(p: &mut Params) {
-    p.flip_h = !p.flip_h;
-    p.crop.swap(0, 2);
-    (p.t_rot, p.t_hor) = (0.0 - p.t_rot, 0.0 - p.t_hor);
+/// `now`, the settings copied onto the photo `f`, with `f`'s own heal spots and masks still on the same part of its
+/// picture: a transform or a lens profile that came along moves the photo under them. (The open photo's follow when
+/// the change is recorded.)
+pub(super) fn with_own_marks(f: &Path, was: &Params, mut now: Params) -> Params {
+    let marks = !(now.spots.is_empty() && now.masks.is_empty() && now.grads.is_empty() && now.brushes.is_empty());
+    if marks && was.geometry_key() != now.geometry_key() && let Some((w, h)) = load::full_size(f) {
+        let (w, h) = if load::orientation(f) >= 5 { (h, w) } else { (w, h) };
+        move_marks(was, &mut now, w, h);
+    }
+    now
 }
 
 impl App {
@@ -66,28 +69,23 @@ impl App {
             self.guides.clear();
         }
         self.params = presets::with_keys(&self.params, &start, sections::SECTION_KEYS[i]);
-        self.name_step(format!("Reset {}", sections::TITLES[i].to_lowercase()));
+        self.name_step(if i == sections::MIXER && self.params.bw { "Reset B&W mixer".into() } else { format!("Reset {}", sections::TITLES[i].to_lowercase()) });
     }
 
     /// Turn the photo over, left to right or top to bottom, as you see it.
     pub(super) fn flip(&mut self, vertical: bool) {
-        mirror(&mut self.params);
+        self.params.mirror();
         if vertical {
-            // The spots and masks have to follow the mirror before the turn moves them too.
-            self.name_step("Flip vertical");
-            self.commit();
             self.params.rotate(true);
             self.params.rotate(true);
-            self.join_step();
-        } else {
-            self.name_step("Flip horizontal");
         }
+        self.name_step(if vertical { "Flip vertical" } else { "Flip horizontal" });
     }
 
     /// Apply `f` to the saved settings of `files` on the jobs thread, as one undo step.
     pub(super) fn sync_files(&mut self, files: Vec<PathBuf>, f: impl Fn(&Params) -> Params + Send + Sync + 'static) {
         let say = format!("Synced {}", photos(files.len()));
-        self.batch(Some(menus::SYNC), say, files, Arc::new(move |_, p| f(p)));
+        self.batch(Some(menus::SYNC), say, files, Arc::new(move |path, p| with_own_marks(path, p, f(p))));
     }
 
     /// Choose what Paste or Sync copies, then do it.
@@ -141,7 +139,7 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 // Many files at once: the button says how many.
                 let verb = if sync { format!("Sync {}", photos(n)) } else if open_one { "Paste".into() } else { format!("Paste onto {}", photos(n)) };
-                go = primary(ui, &verb, groups.iter().any(|g| *g) && n > 0).clicked();
+                go = primary_enter(ui, &verb, groups.iter().any(|g| *g) && n > 0);
             });
         });
         if go {
@@ -240,17 +238,38 @@ mod tests {
     }
 
     #[test]
+    fn a_pasted_transform_carries_the_photos_own_marks() {
+        let dir = std::env::temp_dir().join(format!("ferrotype-marks-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("a.png");
+        image::RgbImage::new(300, 200).save(&f).unwrap();
+        let spot = develop::Spot { x: 0.8, y: 0.2, r: 0.02, sx: 0.7, sy: 0.2, ..Default::default() };
+        let own = Params { spots: vec![spot.clone()], ..Default::default() };
+        let from = Params { t_rot: 8.0, exposure: 1.0, ..Default::default() };
+        let on: Vec<bool> = develop::PASTE_GROUPS.iter().map(|g| g.1.contains(&"t_rot") || g.1.contains(&"exposure")).collect();
+        let got = with_own_marks(&f, &own, own.with_parts_of(&from, &on));
+        let mut want = Params { t_rot: 8.0, exposure: 1.0, ..own.clone() };
+        develop::remap_marks(&own, &mut want, 300, 200);
+        assert!(got.t_rot == 8.0 && got.spots == want.spots && got.spots[0] != spot);
+        // Spots that are pasted along come placed for that transform already.
+        let healed = Params { spots: vec![develop::Spot { x: 0.5, ..spot }], ..from };
+        let all = vec![true; develop::PASTE_GROUPS.len()];
+        assert!(with_own_marks(&f, &own, own.with_parts_of(&healed, &all)).spots == healed.spots);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_flip_mirrors_exactly_what_you_see() {
         let src = Rgb32FImage::from_fn(120, 80, |x, y| image::Rgb([(x as f32 / 120.0), y as f32 / 80.0, ((x + 2 * y) % 40) as f32 / 40.0 * 0.2 + 0.4]));
         let p = Params { t_rot: 4.0, t_vert: 20.0, t_hor: -15.0, crop: [0.3, 0.1, 0.05, 0.0], ..Default::default() };
         let mut q = p.clone();
-        mirror(&mut q);
+        q.mirror();
         let (a, b) = (develop::geometry(&src, &p), develop::geometry(&src, &q));
         assert_eq!(a.dimensions(), b.dimensions());
         let (w, h) = a.dimensions();
         let off: f32 = (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).map(|(x, y)| (a.get_pixel(x, y).0[0] - b.get_pixel(w - 1 - x, y).0[0]).abs()).fold(0.0, f32::max);
         assert!(off < 0.03, "{off}");
-        mirror(&mut q);
+        q.mirror();
         assert!(q == p);
     }
 }

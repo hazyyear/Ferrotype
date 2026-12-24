@@ -195,6 +195,10 @@ pub(super) fn describe_change(a: &Params, b: &Params) -> (String, String) {
         },
         // Turning a photo carries its crop, spots and masks along.
         many if many.iter().any(|(k, ..)| *k == "rot90") => plain(match (b.rot90 + 4 - a.rot90) % 4 { 1 => "Rotate right", 3 => "Rotate left", _ => "Rotate 180°" }),
+        // Choosing a film stock sets its grain and halation too.
+        many if many.iter().any(|(k, ..)| *k == "fs_stock") && many.iter().all(|(k, ..)| ["fs_", "gr_", "hal_"].iter().any(|g| k.starts_with(g))) => {
+            ("Film stock".into(), if b.fs_stock.is_empty() { "None".into() } else { String::new() })
+        }
         // Upright (or its Off button) moves several transform sliders at once, and the crop inside them.
         many if many.iter().all(|(k, ..)| k.starts_with("t_") || *k == "crop") => plain("Straighten"),
         // Geometry moves the marks on the photo with it.
@@ -376,6 +380,10 @@ impl App {
             self.hist_pos -= 1;
         }
         self.step_at = std::time::Instant::now();
+        // What undo said in the bar at the top is over with the next edit.
+        if ["Undid: ", "Redid: ", "Back to"].iter().any(|s| self.status.starts_with(s)) {
+            self.status.clear();
+        }
         if self.history.last() != Some(&self.params) {
             self.history.push(self.params.clone());
             self.steps.push(step);
@@ -389,12 +397,16 @@ impl App {
         self.save();
     }
 
-    /// Make the changes since the last step part of it.
-    pub(super) fn join_step(&mut self) {
-        if let Some(h) = self.history.get_mut(self.hist_pos) {
-            *h = self.params.clone();
-            self.save();
-        }
+    /// Settings another program wrote for the open photo, as a step of their own: undo brings back what was here.
+    /// They are in the file already, and their heal spots and masks are where they belong.
+    pub(super) fn take_over(&mut self, p: Params) {
+        self.history.truncate(self.hist_pos + 1);
+        self.steps.resize_with(self.hist_pos + 1, Step::default);
+        self.history.push(p.clone());
+        self.steps.push(Step { name: "Edited in another program".into(), ..Default::default() });
+        self.hist_pos = self.history.len() - 1;
+        self.params = p;
+        self.applied = None;
     }
 
     /// Name the step the next commit records (an action's own name reads better than the settings it moved).
@@ -508,6 +520,7 @@ mod tests {
         assert_eq!(words(step(|p| (p.t_rot, p.t_vert) = (1.0, 5.0))), "Straighten");
         assert_eq!(words(step(|p| (p.exposure, p.contrast) = (1.0, 5.0))), "Tone 2 settings");
         assert_eq!(words(step(|p| p.neg.print_exp = 0.5)), "Print time +0.50");
+        assert_eq!(words(step(|p| (p.fs_stock, p.gr_amt, p.hal_film) = ("fuji_c200".into(), 20.0, true))), "Film stock");
         assert_eq!(words(step(|p| p.rotate(true))), "Rotate right");
         assert_eq!(words(step(|p| p.spots.push(develop::Spot { clone: true, ..Default::default() }))), "Clone");
     }
@@ -524,6 +537,27 @@ mod tests {
         assert_eq!(with(&|p| p.masks.insert(1, mask("Sky copy"))), "Added Sky copy");
         assert_eq!(with(&|p| p.masks[0].name = "Clouds".into()), "Renamed Sky to Clouds");
         assert_eq!(with(&|p| p.masks[0].parts.push(develop::MaskPart { shape: develop::Shape::All, op: develop::MaskOp::Add, invert: false })), "Drew Sky");
+    }
+
+    #[test]
+    fn another_programs_edits_are_a_step_with_a_name() {
+        let mut app = App::new();
+        app.history = vec![Params::default()];
+        app.steps = vec![Step::opened()];
+        app.params.exposure = 1.0;
+        app.commit();
+        app.take_over(Params { contrast: 20.0, ..Default::default() });
+        app.params.shadows = 5.0;
+        app.commit();
+        let names: Vec<&str> = app.steps.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["Opened", "Exposure", "Edited in another program", "Shadows"]);
+        app.undo(-1);
+        app.undo(-1);
+        assert_eq!((app.params.exposure, app.status.as_str()), (1.0, "Undid: Edited in another program"));
+        // What undo said is gone with the next edit.
+        app.params.blacks = 3.0;
+        app.commit();
+        assert_eq!(app.status, "");
     }
 
     #[test]

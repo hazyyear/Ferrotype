@@ -1466,7 +1466,7 @@ impl App {
             self.applied = None;
             self.name_step("Paste settings");
         }
-        self.change(PASTE, "Pasted settings to", on, move |_, p| p.with_parts_of(&c, &groups));
+        self.change(PASTE, "Pasted settings to", on, move |f, p| copying::with_own_marks(f, p, p.with_parts_of(&c, &groups)));
     }
 
     /// The frames Paste is for.

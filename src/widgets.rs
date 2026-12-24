@@ -262,6 +262,18 @@ pub fn fit_scroll<R>(ui: &mut Ui, salt: &str, max_h: f32, body: impl FnOnce(&mut
     out.inner
 }
 
+/// The control that has the keyboard. Looking at it leaves it the keyboard: in the frame of a click egui takes the
+/// focus from any control read that the click wasn't on, so a field the click had just brought up lost it again
+/// before a letter was typed, and the letters went to the shortcuts.
+fn focused_response(ctx: &egui::Context) -> Option<Response> {
+    let id = ctx.memory(|m| m.focused())?;
+    let r = ctx.read_response(id);
+    if ctx.memory(|m| m.focused()).is_none() {
+        ctx.memory_mut(|m| m.request_focus(id));
+    }
+    r
+}
+
 /// Inside a scroll area, after its contents: when Tab has just moved to a control in it that is scrolled out of
 /// view (a plain button or text field; the controls here do it themselves), scroll to it.
 pub fn follow_focus(ui: &Ui) {
@@ -270,7 +282,7 @@ pub fn follow_focus(ui: &Ui) {
     if ui.data(|d| d.get_temp(last)) == Some(id) {
         return;
     }
-    if let Some(r) = ui.ctx().read_response(id).filter(|r| r.layer_id == ui.layer_id() && ui.min_rect().intersects(r.rect)) {
+    if let Some(r) = focused_response(ui.ctx()).filter(|r| r.layer_id == ui.layer_id() && ui.min_rect().intersects(r.rect)) {
         ui.data_mut(|d| d.insert_temp(last, id));
         ui.scroll_to_rect(r.rect.expand(8.0), None);
     }
@@ -284,7 +296,7 @@ fn wrong_id() -> egui::Id {
 /// The outline around the control the keyboard is on, the same for every control in the app. Called once a frame,
 /// after everything is drawn. Buttons only have the focus after Tab, so nobody who works by mouse sees it there.
 pub fn focus_ring(ctx: &egui::Context) {
-    let Some(r) = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)) else { return };
+    let Some(r) = focused_response(ctx) else { return };
     // Only the part in view: a control scrolled half out of its panel isn't outlined over what is next to it.
     let clip = r.interact_rect.expand(3.0);
     let p = egui::Painter::new(ctx.clone(), r.layer_id, clip);

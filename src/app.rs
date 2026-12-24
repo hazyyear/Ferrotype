@@ -1264,6 +1264,8 @@ impl App {
         self.start_history(&path);
         self.current = Some(path.clone());
         self.lib_sel = Some(path.clone());
+        // Chosen now: sorting the folder again (a new frame arriving, say) doesn't go back to its first photo.
+        self.lib.fresh = false;
         self.photo = None;
         self.rendered = None;
         self.drop_stages();
@@ -2413,9 +2415,6 @@ impl App {
             draw_guide(&pt, r, 1, Color32::from_white_alpha(45));
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
             return;
-        }
-        if self.crop_was.is_none() {
-            self.crop_was = Some((self.photo_gen, Box::new(self.params.clone()))); // what Esc goes back to
         }
         let c = self.params.crop;
         let mut c = [c[0], c[1], 1.0 - c[2], 1.0 - c[3]];
@@ -4305,8 +4304,10 @@ impl App {
                             }
                         });
                     });
-                    if p.lens_focal > 0.0 {
-                        ui.label(RichText::new(format!("{:.0} mm{}", p.lens_focal, if p.lens_f > 0.0 { format!(" · f/{:.1}", p.lens_f) } else { String::new() })).size(11.5).color(TEXT2));
+                    // The photo says both, or there is no f-number and the focal length is yours to set. Going by the
+                    // focal length alone, the slider was gone at its first move.
+                    if p.lens_focal > 0.0 && p.lens_f > 0.0 {
+                        ui.label(RichText::new(format!("{:.0} mm · f/{:.1}", p.lens_focal, p.lens_f)).size(11.5).color(TEXT2));
                     } else {
                         slider(ui, "Focal length", &mut p.lens_focal, 8.0, 300.0, 0.0, None);
                     }
@@ -4380,7 +4381,8 @@ impl App {
                 }
                 let c = p.crop;
                 let (wide, high) = (1.0 - c[0] - c[2], 1.0 - c[1] - c[3]);
-                ui.label(RichText::new(format!("Ratio {:.2} · {:.0}% of the frame. Use Crop in the toolbar to drag the corners.", wide * frame_aspect / high.max(1e-3), wide * high * 100.0)).size(11.5).color(TEXT2));
+                let how = if self.tool == Tool::Crop { "" } else { ". Use Crop in the toolbar to drag the corners." };
+                ui.label(RichText::new(format!("Ratio {:.2} · {:.0}% of the frame{how}", wide * frame_aspect / high.max(1e-3), wide * high * 100.0)).size(11.5).color(TEXT2));
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Guide").size(12.0).color(LABEL));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -4461,7 +4463,7 @@ impl App {
             heads.show(ui, sections::HEAL, "Heal", |ui, _| {
                 group(ui, "New marks", None);
                 segmented(ui, heal_mode, &["Heal", "Clone", "Fill", "Red eye", "Avoid"]);
-                slider_step(ui, "Size", None, spot_size, 0.5, 10.0, 2.0, None, Some(0.1));
+                slider_step(ui, "Size", None, spot_size, 0.1, 10.0, 2.0, None, Some(0.1));
                 ui.label(RichText::new(match *heal_mode {
                     0 => "Heal copies texture from nearby and blends it into the colour around the spot.",
                     1 => "Clone copies the source exactly, colour and all.",
@@ -4491,7 +4493,8 @@ impl App {
                         dust = ui.button("Find dust").on_hover_text("Marks small dark specks (dust on the scan or sensor) for healing").clicked();
                     });
                 });
-                ui.label(RichText::new("Choose Heal in the toolbar, then click a spot or paint over a larger area. Drag the thin source circle to take texture from somewhere else, and right-click a spot to remove it.").size(11.5).color(TEXT2));
+                let how = if self.tool == Tool::Heal { "Click" } else { "Choose Heal in the toolbar, then click" };
+                ui.label(RichText::new(format!("{how} a spot or paint over a larger area. Drag the thin source circle to take texture from somewhere else, and right-click a spot to remove it.")).size(11.5).color(TEXT2));
             });
             heads.show(ui, sections::MASKS, "Masks", |ui, _| {
                 let said;
@@ -4826,6 +4829,7 @@ impl App {
         let own = crate::lens::db().lenses.iter().find(|l| l.name() == name).map(|l| l.crop);
         self.params.lens_crop = crate::lens::camera_crop(&shot).or(own).unwrap_or(1.0);
         (self.params.lens_focal, self.params.lens_f) = (shot.focal, shot.fnum);
+        self.status = format!("Lens profile: {name}");
         self.params.lens = name;
     }
 
