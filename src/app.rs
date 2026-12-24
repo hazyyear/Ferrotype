@@ -3141,7 +3141,10 @@ impl App {
                     }
                     if turning {
                         let g = p.layout_no_wrap(format!("{:+.1}°", self.params.t_rot), FontId::new(12.0, semi()), TEXT);
-                        let b = Rect::from_min_size(h + vec2(18.0, 10.0), g.size() + vec2(12.0, 6.0));
+                        let size = g.size() + vec2(12.0, 6.0);
+                        // Beside the pointer, on the side that has room.
+                        let left = if h.x + 22.0 + size.x > p.clip_rect().right() { h.x - 18.0 - size.x } else { h.x + 18.0 };
+                        let b = Rect::from_min_size(pos2(left, h.y + 10.0), size);
                         p.rect_filled(b, 3.0, Color32::from_rgba_unmultiplied(20, 20, 22, 215));
                         p.galley(b.min + vec2(6.0, 3.0), g, TEXT);
                     }
@@ -3600,7 +3603,7 @@ impl App {
             // used to be drawn over each other).
             let narrow = ui.available_width() < 640.0;
             ui.add_enabled_ui(darkroom == 0, |ui| if narrow {
-                egui::ComboBox::from_id_salt("view").width(74.0).selected_text(labels[i]).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("view").width(62.0).selected_text(labels[i]).show_ui(ui, |ui| {
                     for (k, l) in labels.iter().enumerate() {
                         pick(ui, &mut i, k, *l);
                     }
@@ -3615,10 +3618,11 @@ impl App {
             self.view = order[i];
             // Groups: views | tools ... zoom & paper. Copy, paste and reset live under the settings panel.
             let divider = |ui: &mut Ui| {
-                ui.add_space(4.0);
+                let gap = if narrow { 0.0 } else { 4.0 };
+                ui.add_space(gap);
                 let (r, _) = ui.allocate_exact_size(vec2(1.0, 20.0), Sense::hover());
                 ui.painter().vline(r.center().x, r.y_range(), Stroke::new(1.0, BORDER));
-                ui.add_space(4.0);
+                ui.add_space(gap);
             };
             if neg {
                 // Choose by eye: next to the views, since they take over the canvas.
@@ -3664,7 +3668,7 @@ impl App {
                     let names: Vec<&str> = std::iter::once("Screen").chain(crate::output::PROOF_PAPERS.iter().map(|p| p.0)).collect();
                     let printer_name = self.printer.as_ref().map(|p| p.name.clone());
                     let shown = match (self.proof, &printer_name) {
-                        _ if narrow => "Proof".to_string(),
+                        _ if narrow => if self.proof > 0 { "Proof on" } else { "Proof" }.to_string(),
                         (0, _) => "Proof off".to_string(),
                         (k, Some(n)) if k > papers => format!("Proof · {n}"),
                         (k, _) => format!("Proof · {}", names[k.min(papers)]),
@@ -3707,7 +3711,7 @@ impl App {
                     }
                 }
                 if self.tex.is_some() && self.photo.is_some() && self.darkroom_view() == 0 {
-                    self.zoom_menu(ui);
+                    self.zoom_menu(ui, narrow);
                 }
             });
         });
@@ -3717,6 +3721,7 @@ impl App {
         let mut open = None;
         let (size, gap) = (vec2(93.0, 62.0), 6.0);
         let step = size.x + gap;
+        let edge = 3.0; // room for the ring around the first and last frame
         let cull = self.module == Module::Cull;
         // Cull goes through the frames its filter shows, so its strip holds the same ones.
         let frames: Arc<Vec<PathBuf>> = if cull { self.cull.frames.clone() } else { Arc::new(std::mem::take(&mut self.files)) };
@@ -3743,8 +3748,8 @@ impl App {
         let out = area.show_viewport(ui, |ui, vp| {
             let n = frames.len();
             let h = ui.available_height();
-            ui.set_min_size(vec2((n as f32 * step - gap).max(0.0), h));
-            let origin = pos2(ui.max_rect().left(), ui.max_rect().top() + ((h - size.y) / 2.0).max(0.0));
+            ui.set_min_size(vec2((n as f32 * step - gap).max(0.0) + 2.0 * edge, h));
+            let origin = pos2(ui.max_rect().left() + edge, ui.max_rect().top() + ((h - size.y) / 2.0).max(0.0));
             let first = (vp.min.x / step).floor().max(0.0) as usize;
             let last = ((vp.max.x / step).ceil().max(0.0) as usize + 1).min(n);
             for i in first..last {

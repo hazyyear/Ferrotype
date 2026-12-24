@@ -422,16 +422,17 @@ impl App {
         }
     }
 
-    /// The zoom level, shown and picked in the toolbar.
-    pub(super) fn zoom_menu(&mut self, ui: &mut Ui) {
+    /// The zoom level, shown and picked in the toolbar. `short` leaves out the words Fit and Fill.
+    pub(super) fn zoom_menu(&mut self, ui: &mut Ui, short: bool) {
         let pct = |s: f32| format!("{:.0}%", s * 100.0);
         let on = self.eye();
         let label = match &on {
+            None if short => pct(self.canvas_fit),
             None => format!("Fit {}", pct(self.canvas_fit)),
-            Some(e) if e.fill => format!("Fill {}", pct(e.scale)),
+            Some(e) if e.fill && !short => format!("Fill {}", pct(e.scale)),
             Some(e) => pct(e.scale),
         };
-        egui::ComboBox::from_id_salt("zoom").width(78.0).height(400.0).selected_text(label).show_ui(ui, |ui| {
+        egui::ComboBox::from_id_salt("zoom").width(if short { 54.0 } else { 78.0 }).height(400.0).selected_text(label).show_ui(ui, |ui| {
             ui.set_min_width(120.0);
             if picked(ui, on.is_none(), "Fit").clicked() {
                 self.zoom_fit();
@@ -453,12 +454,20 @@ impl App {
         self.export_dialog.is_some() || self.keys_open || self.settings_open || self.paste_dlg.is_some() || self.rename_dlg.is_some() || self.import_dlg.is_some() || self.geo_dlg.is_some()
     }
 
+    /// The key for action `id`, and whether Shift goes with it. Not to be compared as text: the arrows are saved under
+    /// another name than egui gives them.
+    pub(super) fn key_of(&self, id: &str) -> Option<(Key, bool)> {
+        let combo = self.keymap.key(id);
+        let name = combo.strip_prefix("Shift+");
+        Some((Key::from_name(name.unwrap_or(combo))?, name.is_some()))
+    }
+
     /// True when the key for action `id` was pressed; the press is used up.
     pub(super) fn take_key(&self, ctx: &egui::Context, id: &str) -> bool {
-        let combo = self.keymap.key(id);
+        let Some(want) = self.key_of(id) else { return false };
         ctx.input_mut(|i| {
             let n = i.events.len();
-            i.events.retain(|e| !matches!(e, egui::Event::Key { key, pressed: true, modifiers: m, .. } if !m.command && !m.alt && keys::combo(*key, m.shift) == combo));
+            i.events.retain(|e| !matches!(e, egui::Event::Key { key, pressed: true, modifiers: m, .. } if !m.command && !m.alt && (*key, m.shift) == want));
             i.events.len() < n
         })
     }
@@ -939,7 +948,7 @@ impl App {
                     ui.add_space(6.0);
                     ui.label(RichText::new(e).size(13.0).color(WARN));
                     ui.add_space(4.0);
-                    ui.label(RichText::new("The file may be damaged, or still being copied. The other frames are fine to open.").size(13.0).color(TEXT2));
+                    ui.label(RichText::new("It may be damaged, or still being copied. The other frames still open.").size(13.0).color(TEXT2));
                     ui.add_space(12.0);
                     again = ui.add(egui::Button::new("Try again").min_size(vec2(0.0, 28.0))).clicked();
                 });
@@ -1128,6 +1137,8 @@ impl App {
         }
 
         // The tools, on the edited photo. While it is being moved around they keep still.
+        let clip = ui.clip_rect();
+        ui.set_clip_rect(open.intersect(clip)); // zoomed in, handles would otherwise run over the tool options
         if self.view == View::After && !show_before {
             let moving = space || resp.dragged_by(PointerButton::Middle);
             let mine = if moving { ui.interact(Rect::NOTHING, ui.scope_id().with("canvas idle"), Sense::hover()) } else { resp.clone() };
@@ -1148,6 +1159,7 @@ impl App {
                 self.darkroom_overlay(ui, &resp, r);
             }
         }
+        ui.set_clip_rect(clip);
         self.hover_rgb = resp.hover_pos().filter(|p| over(*p) && !show_before).and_then(|p| {
             let ci = self.last_rgb.as_ref()?;
             let uv = (p - r.min) / r.size();

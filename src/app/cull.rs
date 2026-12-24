@@ -204,6 +204,22 @@ fn wanted(only: usize, m: Marks) -> bool {
     }
 }
 
+/// The rating, flag or label the action `id` sets, if it is one of those.
+fn mark_of(id: &str) -> Option<(Option<u8>, Option<i8>, Option<u8>)> {
+    Some(match id {
+        "rate0" | "rate1" | "rate2" | "rate3" | "rate4" | "rate5" => (id[4..].parse().ok(), None, None),
+        "pick" => (None, Some(1), None),
+        "reject" => (None, Some(-1), None),
+        "unflag" => (None, Some(0), None),
+        "red" => (None, None, Some(1)),
+        "yellow" => (None, None, Some(2)),
+        "green" => (None, None, Some(3)),
+        "blue" => (None, None, Some(4)),
+        "purple" => (None, None, Some(5)),
+        _ => return None,
+    })
+}
+
 /// The quick picture of a frame, as edited.
 fn look(f: &Path) -> Result<LookData, String> {
     let (img, toned) = load::load_quick_toned(f, 2560)?;
@@ -430,10 +446,35 @@ impl App {
         }
     }
 
-    /// Keys of the culling view. Marks and arrows are in `shortcuts`.
+    /// Marks and steps, one press at a time and in the order they were typed. Culling fast, several land in one frame:
+    /// taken all at once, a second press was lost and "next, pick" picked the frame before it.
+    fn cull_typed(&mut self, ctx: &egui::Context) {
+        let map: Vec<((Key, bool), &str)> = keys::ACTIONS.iter().filter(|a| matches!(a.0, "next" | "prev") || mark_of(a.0).is_some()).filter_map(|a| Some((self.key_of(a.0)?, a.0))).collect();
+        let mut typed = vec![];
+        ctx.input_mut(|i| i.events.retain(|e| {
+            let egui::Event::Key { key, pressed: true, modifiers: m, .. } = e else { return true };
+            let hit = if m.command || m.alt { None } else { map.iter().find(|a| a.0 == (*key, m.shift)) };
+            typed.extend(hit.map(|a| a.1));
+            hit.is_none()
+        }));
+        for id in typed {
+            match mark_of(id) {
+                Some((rating, flag, label)) => {
+                    if let Some(f) = self.lib_sel.clone().filter(|_| !self.cull.frames.is_empty()) {
+                        self.rate(&f, rating, flag, label);
+                    }
+                }
+                None => self.cull_step(if id == "next" { 1 } else { -1 }),
+            }
+            self.cull_pair();
+        }
+    }
+
+    /// Keys of the culling view.
     pub(super) fn cull_keys(&mut self, ctx: &egui::Context) {
         // A key held down steps through frames, but never marks a whole run of them.
         ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { key, repeat: true, .. } if !matches!(key, Key::ArrowLeft | Key::ArrowRight | Key::Plus | Key::Equals | Key::Minus))));
+        self.cull_typed(ctx);
         let take = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
         if take(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) || take(Modifiers::COMMAND, Key::Y) {
             self.undo_marks(false);
@@ -534,7 +575,13 @@ impl App {
                 l.out.push(job.clone());
                 job
             };
-            let _ = tx.send(Msg::Cull(Box::new(job.run())));
+            // On threads of their own: a new card's thumbnails keep the shared ones busy for minutes.
+            static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+            let done = match POOL.get_or_init(|| rayon::ThreadPoolBuilder::new().build().ok()) {
+                Some(pool) => pool.install(|| job.run()),
+                None => job.run(),
+            };
+            let _ = tx.send(Msg::Cull(Box::new(done)));
             ctx.request_repaint();
         });
     }
@@ -665,7 +712,7 @@ impl App {
             return None;
         }
         let (n, below) = (scored.len(), scored.iter().filter(|s| **s < v).count());
-        Some(if below + 1 == n { format!("Sharpest of the {n} shown") } else if below == 0 && scored.iter().any(|s| *s > v) { format!("Softest of the {n} shown") } else { format!("Sharper than {}% of the {n} shown", below * 100 / (n - 1)) })
+        Some(if below + 1 == n { format!("Sharpest of the {n} shown") } else if below == 0 { format!("{} of the {n} shown", if scored.iter().any(|s| *s > v) { "Softest" } else { "As sharp as the rest" }) } else { format!("Sharper than {}% of the {n} shown", below * 100 / (n - 1)) })
     }
 
     // ---------- the view ----------
@@ -1043,7 +1090,7 @@ impl App {
         }
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Skip soft frames").size(12.5));
+            ui.label(RichText::new("Skip soft frames").size(12.5)).on_hover_text("Arrow keys step over frames scored below a mark you set on the bar");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| switch(ui, &mut self.cull.skip_soft));
         });
         let frames = self.cull.frames.clone();
@@ -1060,8 +1107,6 @@ impl App {
                 format!("Skips below {:.0}: arrow keys step over {soft} soft frame{} of {}. Drag the mark to change it.", self.cull.soft_below(), if soft == 1 { "" } else { "s" }, frames.len())
             };
             ui.label(RichText::new(line).size(11.0).color(TEXT3));
-        } else {
-            ui.label(RichText::new("Arrow keys step over frames scored below a mark you set on the bar.").size(11.0).color(TEXT3));
         }
         ui.add_space(6.0);
         let busy = self.cull.pick_groups.is_some();
@@ -1079,7 +1124,14 @@ impl App {
 
     pub(super) fn cull_panel(&mut self, ui: &mut Ui) {
         self.cull_frames();
-        egui::ScrollArea::vertical().id_salt("cull_panel").auto_shrink([false, false]).show(ui, |ui| self.cull_controls(ui));
+        // In a low window the panel scrolls, with the bar in its margin rather than over the switches.
+        let r = ui.available_rect_before_wrap();
+        let mut wide = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(r.min, r.max + vec2(14.0, 12.0))));
+        egui::ScrollArea::vertical().id_salt("cull_panel").auto_shrink([false, false]).show(&mut wide, |ui| {
+            ui.set_max_width(r.width());
+            self.cull_controls(ui);
+        });
+        ui.allocate_rect(r, Sense::hover());
     }
 
     /// How far through the roll you are, and which of its frames to go through.
@@ -1103,6 +1155,9 @@ impl App {
         let was = self.cull.only;
         segmented(ui, &mut self.cull.only, &["All", "Unrated", "Picks", "Rejects"]);
         if self.cull.only != was {
+            if self.cull.end {
+                self.lib_sel = self.files.first().cloned(); // from the end, start the new list at its beginning
+            }
             self.cull.show_only(self.cull.only);
         }
         if self.cull.hidden > 0 {
@@ -1169,7 +1224,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Zoom").size(12.5));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                self.zoom_menu(ui);
+                self.zoom_menu(ui, false);
                 ui.label(RichText::new(&zoom_key).monospace().size(11.0).color(TEXT3));
             });
         });
@@ -1244,6 +1299,14 @@ mod tests {
         assert_eq!(step_over(5, 4, 1, |_| false), None);
         assert_eq!(step_over(5, 0, -1, |_| false), None);
         assert_eq!(step_over(5, 4, -1, |j| j == 3), Some(2));
+    }
+
+    #[test]
+    fn every_mark_has_a_key() {
+        let marks = keys::ACTIONS.iter().filter_map(|a| mark_of(a.0)).count();
+        assert_eq!(marks, 14); // 0 to 5 stars, pick, reject and clear, five labels
+        assert_eq!(mark_of("rate3"), Some((Some(3), None, None)));
+        assert_eq!(mark_of("next"), None);
     }
 
     #[test]
