@@ -257,9 +257,9 @@ fn bench_all() {
     // Building blocks, on a full-size luminance plane.
     let lum: Vec<f32> = full.as_raw().chunks(3).map(|c| develop::luma([c[0], c[1], c[2]])).collect();
     let (fw, fh) = (full.width() as usize, full.height() as usize);
-    b.case("blur full-size sigma 1", || develop::blur(&lum, fw, fh, 1.0), |v| v.clone());
-    b.case("blur full-size sigma 3", || develop::blur(&lum, fw, fh, 3.0), |v| v.clone());
-    b.case("blur full-size sigma 70", || develop::blur(&lum, fw, fh, 70.0), |v| v.clone());
+    b.case("blur full-size sigma 1", || develop::blur_exact(&lum, fw, fh, 1.0), |v| v.clone());
+    b.case("blur full-size sigma 3", || develop::blur_exact(&lum, fw, fh, 3.0), |v| v.clone());
+    b.case("blur full-size sigma 70", || develop::blur_exact(&lum, fw, fh, 70.0), |v| v.clone());
 
     // Export.
     let o = crate::ExportOpts::default();

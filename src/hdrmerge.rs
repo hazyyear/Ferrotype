@@ -30,6 +30,113 @@ fn ratio(a: &Rgb32FImage, b: &Rgb32FImage) -> Option<f32> {
     median(r)
 }
 
+/// The photos from the darkest to the brightest, and how bright each is.
+fn by_brightness(imgs: &[Rgb32FImage]) -> (Vec<usize>, Vec<f32>) {
+    let mean = |i: &Rgb32FImage| i.par_chunks(3).step_by(13).map(|c| crate::develop::luma([c[0], c[1], c[2]])).sum::<f32>();
+    let means: Vec<f32> = imgs.iter().map(mean).collect();
+    let mut order: Vec<usize> = (0..imgs.len()).collect();
+    order.sort_by(|a, b| means[*a].total_cmp(&means[*b]));
+    (order, means)
+}
+
+/// A tiny copy of a photo to tell its scene by: the brightness in stops, with what is clipped or black left out.
+pub(crate) struct Glance {
+    w: usize,
+    h: usize,
+    stops: Vec<Option<f32>>,
+}
+
+impl Glance {
+    pub fn new(img: &Rgb32FImage) -> Glance {
+        let small = crate::load::fit(img, 96);
+        let stops = small.pixels().map(|p| {
+            let l = crate::develop::luma(p.0);
+            (p.0.iter().all(|v| *v < 0.9) && l > 0.002).then(|| l.log2())
+        }).collect();
+        Glance { w: small.width() as usize, h: small.height() as usize, stops }
+    }
+
+    /// How alike two photos' patterns of light and dark are, whatever their exposures: 1 the same, 0 unrelated.
+    /// The best of a few pixels' shift each way (handheld). `None` when too little can be compared: hardly any
+    /// tones in common, or nothing but an even tone.
+    pub fn likeness(&self, other: &Glance) -> Option<f32> {
+        const SHIFT: isize = 6;
+        if (self.w, self.h) != (other.w, other.h) {
+            return None;
+        }
+        let (w, h) = (self.w as isize, self.h as isize);
+        let mut best = None;
+        for dy in -SHIFT..=SHIFT {
+            for dx in -SHIFT..=SHIFT {
+                let (mut n, mut sa, mut sb, mut aa, mut bb, mut ab) = (0f64, 0f64, 0f64, 0f64, 0f64, 0f64);
+                for y in dy.max(0)..(h + dy).min(h) {
+                    for x in dx.max(0)..(w + dx).min(w) {
+                        if let (Some(a), Some(b)) = (self.stops[(y * w + x) as usize], other.stops[((y - dy) * w + x - dx) as usize]) {
+                            let (a, b) = (a as f64, b as f64);
+                            (n, sa, sb, aa, bb, ab) = (n + 1.0, sa + a, sb + b, aa + a * a, bb + b * b, ab + a * b);
+                        }
+                    }
+                }
+                if n < 0.25 * (w * h) as f64 {
+                    continue;
+                }
+                let (va, vb) = (aa / n - (sa / n).powi(2), bb / n - (sb / n).powi(2));
+                // Less than a sixth of a stop of difference anywhere is noise, not a scene.
+                if va.min(vb) < 0.15 * 0.15 {
+                    continue;
+                }
+                let like = ((ab / n - sa / n * sb / n) / (va * vb).sqrt()) as f32;
+                best = Some(best.map_or(like, |b: f32| b.max(like)));
+            }
+        }
+        best
+    }
+}
+
+/// Below this likeness two photos are taken to show different scenes, unless their details line up. (The same scene
+/// at other exposures, a little turned or out of focus, gives 0.55 or more; unrelated photos 0.43 at most.)
+pub(crate) const ALIKE: f32 = 0.45;
+
+/// Photos that show another scene than the rest, which would be blended into nonsense.
+fn strangers(imgs: &[Rgb32FImage]) -> Vec<usize> {
+    let glances: Vec<Glance> = imgs.par_iter().map(Glance::new).collect();
+    let (_, means) = by_brightness(imgs);
+    (0..imgs.len()).filter(|&i| {
+        let others = (0..imgs.len()).filter(|j| *j != i);
+        let like: Vec<(usize, Option<f32>)> = others.map(|j| (j, glances[i].likeness(&glances[j]))).collect();
+        // One that it is like, or can't be compared with, is enough.
+        if like.iter().any(|(_, l)| l.is_none_or(|l| l >= ALIKE)) {
+            return false;
+        }
+        let Some(&(j, _)) = like.iter().max_by(|a, b| a.1.unwrap_or(0.0).total_cmp(&b.1.unwrap_or(0.0))) else { return false };
+        lined_up(&imgs[i], &imgs[j], means[i] / means[j].max(1e-6)).is_none()
+    }).collect()
+}
+
+/// `img` (brought to `reference`'s exposure by `gain`) lined up with `reference` by its details, if that takes no
+/// more than a small shift or turn: anything bigger is a false match.
+fn lined_up(reference: &Rgb32FImage, img: &Rgb32FImage, gain: f32) -> Option<[[f64; 3]; 3]> {
+    let (w, h) = reference.dimensions();
+    crate::pano::align_pair(reference, img, gain)
+        .filter(|hm| (hm[0][0] - 1.0).abs() < 0.05 && (hm[1][1] - 1.0).abs() < 0.05 && hm[0][2].abs() < w as f64 * 0.1 && hm[1][2].abs() < h as f64 * 0.1)
+}
+
+/// The settings a merged photo starts from: the lens profile saved with `first` and the camera's tone curve, so that
+/// lens corrections still work and a merge of RAWs looks like the RAWs it came from. `None` for plain defaults.
+pub(crate) fn starting_edits(first: &Path, curve: Vec<[f32; 2]>) -> Option<crate::develop::Params> {
+    let p = crate::read_params(first).unwrap_or_default();
+    (!p.lens.is_empty() || !curve.is_empty()).then(|| crate::develop::Params { lens: p.lens, lens_focal: p.lens_focal, lens_f: p.lens_f, lens_crop: p.lens_crop, cam_curve: curve, ..Default::default() })
+}
+
+/// The camera's tone curve for the RAW `file`, developed to `linear`: none for other files, which have it already.
+pub(crate) fn curve_of(file: &Path, linear: &Rgb32FImage) -> Vec<[f32; 2]> {
+    if crate::load::is_raw_photo(file) { crate::load::camera_curve(file, linear) } else { vec![] }
+}
+
+pub(crate) fn name_of(f: &Path) -> String {
+    f.file_name().unwrap_or_default().to_string_lossy().into_owned()
+}
+
 /// Merge `imgs` (linear, same size) into one image at the exposure of the middle one. `shots` gives each one's
 /// capture settings, used for the order and as a fallback for the exposure ratios. The frames are aligned in
 /// place, one at a time, so a bracket takes about one frame more than its frames (it took twice as many plus one:
@@ -42,11 +149,8 @@ pub fn merge(mut imgs: Vec<Rgb32FImage>, shots: &[Shot], progress: &dyn Fn(&str)
     if imgs.iter().any(|i| i.dimensions() != (w, h)) {
         return Err("the photos are not all the same size".into());
     }
-    // Order by brightness; the middle one is the reference everything is matched to.
-    let mean = |i: &Rgb32FImage| i.par_chunks(3).step_by(13).map(|c| crate::develop::luma([c[0], c[1], c[2]])).sum::<f32>();
-    let mut order: Vec<usize> = (0..imgs.len()).collect();
-    let means: Vec<f32> = imgs.iter().map(mean).collect();
-    order.sort_by(|a, b| means[*a].total_cmp(&means[*b]));
+    // The middle one is the reference everything is matched to.
+    let (order, means) = by_brightness(&imgs);
     let r = order[order.len() / 2];
     progress("Matching exposures");
     // Gain that brings each photo to the reference's exposure: from EXIF first, then measured.
@@ -57,9 +161,7 @@ pub fn merge(mut imgs: Vec<Rgb32FImage>, shots: &[Shot], progress: &dyn Fn(&str)
         if i == r {
             return None;
         }
-        // Only a small shift or turn is expected; anything bigger is a false match.
-        crate::pano::align_pair(&imgs[r], &imgs[i], rough[i])
-            .filter(|hm| (hm[0][0] - 1.0).abs() < 0.05 && (hm[1][1] - 1.0).abs() < 0.05 && hm[0][2].abs() < w as f64 * 0.1 && hm[1][2].abs() < h as f64 * 0.1)
+        lined_up(&imgs[r], &imgs[i], rough[i])
     }).collect();
     for (i, hm) in shifts.iter().enumerate() {
         if let Some(hm) = hm {
@@ -120,7 +222,7 @@ pub(crate) fn warp(img: &Rgb32FImage, hm: &[[f64; 3]; 3]) -> Rgb32FImage {
             let (xf, yf) = (x as f64, y as f64);
             let z = inv[2][0] * xf + inv[2][1] * yf + inv[2][2];
             let (sx, sy) = ((inv[0][0] * xf + inv[0][1] * yf + inv[0][2]) / z, (inv[1][0] * xf + inv[1][1] * yf + inv[1][2]) / z);
-            let v = crate::develop::bilinear(img, (sx as f32).clamp(0.0, (w - 1) as f32), (sy as f32).clamp(0.0, (h - 1) as f32));
+            let v = crate::develop::cubic(img, (sx as f32).clamp(0.0, (w - 1) as f32), (sy as f32).clamp(0.0, (h - 1) as f32));
             *px = v;
         }
     });
@@ -173,6 +275,18 @@ pub fn merge_files(files: &[PathBuf], progress: &dyn Fn(&str)) -> Result<PathBuf
         imgs.extend(pair.par_iter().map(|f| crate::load::load(f)).collect::<Result<Vec<_>, _>>()?);
     }
     let shots: Vec<Shot> = files.iter().map(|f| crate::lens::shot(f).unwrap_or_default()).collect();
+    if imgs.iter().all(|i| i.dimensions() == imgs[0].dimensions()) {
+        let odd = strangers(&imgs);
+        if !odd.is_empty() {
+            return Err(if odd.len() == 1 && files.len() > 2 {
+                format!("{} does not show the same scene as the others. An HDR merge needs photos taken from one spot at different exposures", name_of(&files[odd[0]]))
+            } else {
+                "these photos do not show the same scene. An HDR merge needs photos taken from one spot at different exposures".into()
+            });
+        }
+    }
+    let r = by_brightness(&imgs).0[imgs.len() / 2];
+    let curve = curve_of(&files[r], &imgs[r]);
     let hdr = merge(imgs, &shots, progress)?;
     progress("Saving");
     let dir = files[0].parent().unwrap_or(Path::new("."));
@@ -181,9 +295,7 @@ pub fn merge_files(files: &[PathBuf], progress: &dyn Fn(&str)) -> Result<PathBuf
         let _ = std::fs::remove_file(&out);
         e.to_string()
     })?;
-    // The lens profile and camera details of the first photo carry over, so lens corrections still work.
-    if let Some(p) = crate::read_params(&files[0]).filter(|p| !p.lens.is_empty()) {
-        let q = crate::develop::Params { lens: p.lens, lens_focal: p.lens_focal, lens_f: p.lens_f, lens_crop: p.lens_crop, ..Default::default() };
+    if let Some(q) = starting_edits(&files[0], curve) {
         let _ = crate::write_params(&out, &q);
     }
     Ok(out)
@@ -204,6 +316,23 @@ mod tests {
         let g = group(shots);
         let names: Vec<Vec<String>> = g.iter().map(|v| v.iter().map(|p| p.display().to_string()).collect()).collect();
         assert_eq!(names, vec![vec!["a", "b", "c"], vec!["f", "g"]]);
+    }
+
+    #[test]
+    fn photos_of_another_scene_are_found_and_brackets_are_not() {
+        let blobs = |seed: f32| move |x: f32, y: f32| 0.02 + 0.4 * ((x * 0.031 + seed).sin() * (y * 0.043 + seed * 2.0).cos() + ((x + y) * 0.017 * seed).sin() * 0.7).powi(2);
+        let shot = |seed: f32, ev: f32, dx: f32| {
+            let f = blobs(seed);
+            Rgb32FImage::from_fn(300, 200, |x, y| image::Rgb([(f(x as f32 + dx, y as f32) * 2f32.powf(ev)).min(1.0); 3]))
+        };
+        // A handheld bracket, from nearly black to mostly clipped.
+        assert!(strangers(&[shot(1.0, -4.0, 0.0), shot(1.0, -2.0, 6.0), shot(1.0, 0.0, 0.0), shot(1.0, 2.0, -5.0), shot(1.0, 4.0, 0.0)]).is_empty());
+        // One photo that doesn't belong, and none that do.
+        assert_eq!(strangers(&[shot(1.0, -1.0, 0.0), shot(2.3, 0.0, 0.0), shot(1.0, 1.0, 0.0)]), [1]);
+        assert_eq!(strangers(&[shot(1.0, -1.0, 0.0), shot(2.3, 0.0, 0.0), shot(3.9, 1.0, 0.0)]), [0, 1, 2]);
+        // An even grey card says nothing about the scene.
+        let card = |v: f32| Rgb32FImage::from_pixel(300, 200, image::Rgb([v; 3]));
+        assert!(strangers(&[card(0.1), card(0.4), shot(1.0, 0.0, 0.0)]).is_empty());
     }
 
     #[test]

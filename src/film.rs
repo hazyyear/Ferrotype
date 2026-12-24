@@ -336,6 +336,14 @@ fn stops_of(e: f32) -> f32 {
     (lin / 0.18).log2()
 }
 
+/// How much of the grain is left when each pixel shows the average of what falls in it: all of it for grains of
+/// 0.8 pixels' radius and up, less the more of them share a pixel. Measured: a full-size picture made smaller has
+/// this much grain, so the preview and a small export have as much as the full one seen at their size.
+fn seen_at(r_px: f32) -> f32 {
+    let r = r_px.min(0.8);
+    r * (1.25 + 0.55 * (1.0 - smooth(0.18, 0.45, r)))
+}
+
 /// Peak density-fluctuation scale over tones (for normalising the Amount slider), for the given fast share.
 fn peak_sigma(slide: bool, fast_share: f32) -> f32 {
     (0..=64).map(|k| k as f32 / 64.0).map(|e| {
@@ -382,7 +390,7 @@ fn grain_with(img: &mut [f32], w: usize, off: (usize, usize), long: f32, p: &Par
     let slide = t == GrainType::Slide;
     let fast_share = 0.2 + p.gr_rough.clamp(0.0, 100.0) / 100.0 * 0.5;
     let r_px = grain_radius_um(p.gr_size) * long / p.format.long_um();
-    let px_avg = (r_px / 0.8).clamp(0.35, 1.0);
+    let px_avg = seen_at(r_px);
     let size_gain = (grain_radius_um(p.gr_size) / grain_radius_um(25.0)).sqrt();
     let amp = p.gr_amt / 100.0 * 0.11 * size_gain * px_avg / peak_sigma(slide, fast_share);
     let hi = 1.0 - p.gr_hi / 100.0;
@@ -550,7 +558,7 @@ fn grain_plain(img: &mut [f32], w: usize, off: (usize, usize), long: f32, p: &Pa
     let r_px = grain_radius_um(p.gr_size) * long / p.format.long_um();
     // Grain much smaller than a pixel averages out inside it (Selwyn): fainter, but kept visible so the
     // slider still does something on a small preview.
-    let px_avg = (r_px / 0.8).clamp(0.35, 1.0);
+    let px_avg = seen_at(r_px);
     // Bigger grain is grainier (sqrt of the diameter ratio: a gentler version of Selwyn's law, so Size
     // stays a size control).
     let size_gain = (grain_radius_um(p.gr_size) / grain_radius_um(25.0)).sqrt();
@@ -686,8 +694,8 @@ fn halation_with(img: &mut [f32], w: usize, h: usize, long: f32, p: &Params, bui
         // reflected), so little comes back right under the source: the first bounce is a ring. Taking away a
         // narrower blur (`core`) hollows its middle; the energy taken is given back to the ring.
         let (b1, (tail, core)) = rayon::join(
-            || crate::develop::blur(src, sw, sh, sig),
-            || rayon::join(|| crate::develop::blur(src, sw, sh, sig * (7.0f32 / 3.0).sqrt()), || crate::develop::blur(src, sw, sh, sig * 0.45)),
+            || crate::develop::blur_exact(src, sw, sh, sig),
+            || rayon::join(|| crate::develop::blur_exact(src, sw, sh, sig * (7.0f32 / 3.0).sqrt()), || crate::develop::blur_exact(src, sw, sh, sig * 0.45)),
         );
         *glow = b1.par_iter().zip(&tail).zip(&core).map(|((x, z), k)| {
             let ring = ((x - RING_CUT * k) / (1.0 - RING_CUT)).max(0.0);
@@ -888,12 +896,12 @@ fn halation_plain(img: &mut [f32], w: usize, h: usize, long: f32, p: &Params) {
         let src: Vec<f32> = small.iter().map(|v| v[c]).collect();
         // Three bounces, each half the last, spreading sigma*sqrt(k). The second and third are blurred as one
         // gaussian with the same spread (sigma*sqrt(7/3)): the tail is smooth, and that saves two blurs.
-        let b1 = crate::develop::blur(&src, sw, sh, sig);
-        let tail = crate::develop::blur(&src, sw, sh, sig * (7.0f32 / 3.0).sqrt());
+        let b1 = crate::develop::blur_exact(&src, sw, sh, sig);
+        let tail = crate::develop::blur_exact(&src, sw, sh, sig * (7.0f32 / 3.0).sqrt());
         // Light meeting the back of the base at less than the critical angle mostly leaves (about 4% is
         // reflected), so little comes back right under the source: the first bounce is a ring. Taking away a
         // narrower blur hollows its middle; the energy taken is given back to the ring.
-        let core = crate::develop::blur(&src, sw, sh, sig * 0.45);
+        let core = crate::develop::blur_exact(&src, sw, sh, sig * 0.45);
         glow[c] = b1.par_iter().zip(&tail).zip(&core).map(|((x, z), k)| {
             let ring = ((x - RING_CUT * k) / (1.0 - RING_CUT)).max(0.0);
             a * (4.0 / 7.0 * ring + 3.0 / 7.0 * z)

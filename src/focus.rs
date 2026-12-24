@@ -4,6 +4,7 @@
 //!
 //! Frames are loaded one at a time and added to a running sum, so memory stays at about four full-size images
 //! however many frames there are.
+use crate::hdrmerge::{ALIKE, Glance, name_of};
 use image::Rgb32FImage;
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
@@ -70,13 +71,19 @@ impl Stack {
     }
 }
 
-/// The frame lined up with `reference`, if it needs moving. Focus breathing scales the frame by a few per cent;
+/// How the frame has to move to line up with `reference`. Focus breathing scales the frame by a few per cent;
 /// anything far beyond that is a false match and the frame is used as shot.
-fn aligned(reference: &Rgb32FImage, img: Rgb32FImage) -> Rgb32FImage {
+fn lined_up(reference: &Rgb32FImage, img: &Rgb32FImage) -> Option<[[f64; 3]; 3]> {
     let (w, h) = img.dimensions();
-    match crate::pano::align_pair(reference, &img, 1.0) {
-        Some(hm) if (hm[0][0] - 1.0).abs() < 0.15 && (hm[1][1] - 1.0).abs() < 0.15 && hm[0][1].abs() < 0.05 && hm[0][2].abs() < w as f64 * 0.1 && hm[1][2].abs() < h as f64 * 0.1 => crate::hdrmerge::warp(&img, &hm),
-        _ => img,
+    crate::pano::align_pair(reference, img, 1.0)
+        .filter(|hm| (hm[0][0] - 1.0).abs() < 0.15 && (hm[1][1] - 1.0).abs() < 0.15 && hm[0][1].abs() < 0.05 && hm[0][2].abs() < w as f64 * 0.1 && hm[1][2].abs() < h as f64 * 0.1)
+}
+
+/// The frame moved by `by`, if it needs moving.
+fn moved(img: Rgb32FImage, by: Option<[[f64; 3]; 3]>) -> Rgb32FImage {
+    match by {
+        Some(hm) => crate::hdrmerge::warp(&img, &hm),
+        None => img,
     }
 }
 
@@ -100,7 +107,8 @@ pub fn stack(imgs: Vec<Rgb32FImage>, progress: &dyn Fn(&str)) -> Result<Rgb32FIm
         if i == r {
             st.add_with(&img, &ref_s, top);
         } else {
-            st.add(&aligned(&reference, img), top);
+            let matched = lined_up(&reference, &img);
+            st.add(&moved(img, matched), top);
         }
     }
     Ok(st.finish(w, h))
@@ -117,6 +125,8 @@ pub fn stack_files(files: &[PathBuf], progress: &dyn Fn(&str)) -> Result<PathBuf
     progress("Loading the middle frame");
     let reference = crate::load::load(&files[r])?;
     let (w, h) = reference.dimensions();
+    let curve = crate::hdrmerge::curve_of(&files[r], &reference);
+    let seen = Glance::new(&reference);
     let (ref_s, top) = scale(&reference);
     let mut st = Stack::new(w, h);
     st.add_with(&reference, &ref_s, top);
@@ -128,9 +138,14 @@ pub fn stack_files(files: &[PathBuf], progress: &dyn Fn(&str)) -> Result<PathBuf
         progress(&format!("Frame {} of {n}", i + 1));
         let img = crate::load::load(f)?;
         if img.dimensions() != (w, h) {
-            return Err(format!("{} is not the same size as the others", f.file_name().unwrap_or_default().to_string_lossy()));
+            return Err(format!("{} is not the same size as the others", name_of(f)));
         }
-        st.add(&aligned(&reference, img), top);
+        // A photo of something else has sharp detail too, and would be pasted in wherever this scene is soft.
+        let matched = lined_up(&reference, &img);
+        if matched.is_none() && seen.likeness(&Glance::new(&img)).is_some_and(|l| l < ALIKE) {
+            return Err(format!("{} does not show the same scene as {}. Focus stacking needs photos taken from one spot, focused at different distances", name_of(f), name_of(&files[r])));
+        }
+        st.add(&moved(img, matched), top);
     }
     drop(reference);
     let out_img = st.finish(w, h);
@@ -141,9 +156,7 @@ pub fn stack_files(files: &[PathBuf], progress: &dyn Fn(&str)) -> Result<PathBuf
         let _ = std::fs::remove_file(&out);
         e.to_string()
     })?;
-    // Keep the lens profile and camera details of the first frame, so lens corrections still work.
-    if let Some(p) = crate::read_params(&files[0]).filter(|p| !p.lens.is_empty()) {
-        let q = crate::develop::Params { lens: p.lens, lens_focal: p.lens_focal, lens_f: p.lens_f, lens_crop: p.lens_crop, ..Default::default() };
+    if let Some(q) = crate::hdrmerge::starting_edits(&files[0], curve) {
         let _ = crate::write_params(&out, &q);
     }
     Ok(out)
@@ -181,6 +194,23 @@ mod tests {
             let (got, soft_err) = (err(x0, x1, &out), err(x0, x1, &blurred));
             assert!(got < soft_err * 0.25, "columns {x0}..{x1}: stacked error {got} vs blurred {soft_err}");
         }
+    }
+
+    #[test]
+    fn a_photo_of_something_else_is_named_not_stacked() {
+        let dir = std::env::temp_dir().join(format!("ferrotype-focus-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let save = |name: &str, f: &dyn Fn(u32, u32) -> u8| {
+            let p = dir.join(name);
+            image::RgbImage::from_fn(240, 160, |x, y| image::Rgb([f(x, y); 3])).save(&p).unwrap();
+            p
+        };
+        let a = |x: u32, y: u32| if (x / 60 + y / 40) % 2 == 0 { 200 } else { 60 };
+        let files = [save("a.png", &a), save("b.png", &|x, y| a(x, y) + 3), save("c.png", &|x, y| if x > 90 + y / 2 { 40 } else { 230 })];
+        let err = stack_files(&files, &|_| {}).unwrap_err();
+        assert!(err.starts_with("c.png does not show the same scene as b.png"), "{err}");
+        assert!(stack_files(&files[..2], &|_| {}).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

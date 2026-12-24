@@ -112,7 +112,7 @@ fn tone(l0: f32) -> f32 {
     let wh = 1.0 - P[34] / 100.0 * 0.2;
     var l = (l0 - bk) / (wh - bk);
     l += P[35] / 100.0 * 0.22 * smooth_(0.45, 1.0, l) * (1.0 - smooth_(1.0, 1.6, l) * 0.5);
-    l += P[36] / 100.0 * 0.22 * (1.0 - smooth_(0.0, 0.5, l)) * smooth_(-0.05, 0.08, l);
+    l += P[36] / 100.0 * 0.22 * (1.0 - smooth_(0.0, 0.5, l)) * select(smooth_(-0.05, 0.08, l), smooth_(0.0, 0.18, l), P[36] > 0.0);
     let k = P[37] / 100.0;
     let lc = clamp(l, 0.0, 1.0);
     l += select(k * (lc - 0.46) * 0.6, k * (smooth_(0.0, 1.0, lc) - lc), k > 0.0);
@@ -135,7 +135,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     var c = vec3f(px[i * 3u], px[i * 3u + 1u], px[i * 3u + 2u]);
 
     if on(8u) {
-        let hz = aux[3u * n + i];
+        let hz = min(aux[3u * n + i], 1.0);
         let s = clamp(P[9] / 100.0 * 0.9, -0.9, 0.9);
         if s > 0.0 { c = max((c - vec3f(s * hz)) / (1.0 - s * hz), vec3f(0.0)); }
         else { c = c + (-s) * 0.25 * max(vec3f(0.6) - c, vec3f(0.0)); }
@@ -153,7 +153,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     if on(15u) {
         let yl = luma(c);
         let sat0 = min(rgb_to_hsv(c).y, 1.0);
-        let k = 1.0 + P[16] / 100.0 + P[17] / 100.0 * (1.0 - sat0) * (1.0 - sat0) + P[9] / 400.0;
+        let k = 1.0 + P[16] / 100.0 + P[17] / 100.0 * (1.0 - sat0) + P[9] / 400.0;
         c = vec3f(yl) + (c - vec3f(yl)) * k;
     }
     var e: vec3f;

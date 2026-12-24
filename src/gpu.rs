@@ -301,5 +301,9 @@ mod tests {
         check(&p);
         p.agx = true;
         check(&p);
+        // Past white, and every slider that bends the tones at its end.
+        let hard = Params { exposure: 2.0, highlights: -100.0, shadows: 100.0, whites: 60.0, blacks: -60.0, dehaze: 100.0, vibrance: 100.0, c_sh: 100.0, c_da: -100.0, c_li: 100.0, c_hi: -100.0, ..Default::default() };
+        check(&hard);
+        check(&Params { shadows: -100.0, dehaze: -100.0, vibrance: -100.0, ..hard });
     }
 }
