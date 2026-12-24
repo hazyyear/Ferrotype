@@ -376,6 +376,10 @@ impl App {
             self.hist_pos -= 1;
         }
         self.step_at = std::time::Instant::now();
+        // What undo said in the bar at the top is over with the next edit.
+        if ["Undid: ", "Redid: ", "Back to"].iter().any(|s| self.status.starts_with(s)) {
+            self.status.clear();
+        }
         if self.history.last() != Some(&self.params) {
             self.history.push(self.params.clone());
             self.steps.push(step);
@@ -536,6 +540,27 @@ mod tests {
         assert_eq!(with(&|p| p.masks.insert(1, mask("Sky copy"))), "Added Sky copy");
         assert_eq!(with(&|p| p.masks[0].name = "Clouds".into()), "Renamed Sky to Clouds");
         assert_eq!(with(&|p| p.masks[0].parts.push(develop::MaskPart { shape: develop::Shape::All, op: develop::MaskOp::Add, invert: false })), "Drew Sky");
+    }
+
+    #[test]
+    fn another_programs_edits_are_a_step_with_a_name() {
+        let mut app = App::new();
+        app.history = vec![Params::default()];
+        app.steps = vec![Step::opened()];
+        app.params.exposure = 1.0;
+        app.commit();
+        app.take_over(Params { contrast: 20.0, ..Default::default() });
+        app.params.shadows = 5.0;
+        app.commit();
+        let names: Vec<&str> = app.steps.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["Opened", "Exposure", "Edited in another program", "Shadows"]);
+        app.undo(-1);
+        app.undo(-1);
+        assert_eq!((app.params.exposure, app.status.as_str()), (1.0, "Undid: Edited in another program"));
+        // What undo said is gone with the next edit.
+        app.params.blacks = 3.0;
+        app.commit();
+        assert_eq!(app.status, "");
     }
 
     #[test]
