@@ -109,7 +109,7 @@ pub(super) struct ScanUi {
     /// The photo (`App::photo_gen`) and page last checked for an orange film base and, in Capture, its frame.
     converted: usize,
     roll_len: usize,
-    sel: Vec<PathBuf>,
+    pub sel: Vec<PathBuf>,
     anchor: Option<usize>,
     info: HashMap<PathBuf, FrameInfo>,
     info_folder: Option<(PathBuf, usize)>,

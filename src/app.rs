@@ -3,9 +3,11 @@ use crate::develop::{self, HUE_CENTERS, Params, hue_rotate, luma, wb_gains};
 
 mod disk;
 mod masks;
+mod menus;
 mod scan_view;
 mod scanner_view;
 use masks::{Draw, MaskUi};
+use menus::{Cmd, MenuUi, Place, TOP_H};
 use scan_view::ScanUi;
 use crate::load::{self, linear_to_srgb};
 use crate::negative::{self, Kind, Look, STOCKS};
@@ -144,9 +146,8 @@ struct CullState {
     pick_groups: Option<Vec<Vec<PathBuf>>>,
     /// The bursts last used by Pick the sharpest, so the panel can say where a frame ranks in its burst.
     groups: Vec<Vec<PathBuf>>,
-    /// Flags as they were before the last Pick the sharpest, so one undo puts them all back.
-    /// Cleared by any other flag or rating change.
-    burst_undo: Option<Vec<(PathBuf, i8)>>,
+    /// The undo step of the last Pick the sharpest, while nothing has changed since.
+    burst_undo: Option<usize>,
 }
 
 /// The soft-frame threshold until you set one.
@@ -271,10 +272,10 @@ enum Msg {
     Geo(Result<GeoDlg, String>),
     /// A batch rename finished: what moved where.
     Renamed(Result<Vec<(PathBuf, PathBuf)>, String>),
-    /// Settings synced to these frames (with their new summaries), and the change itself, for the open photo.
-    Synced(Vec<(PathBuf, Meta)>, Arc<dyn Fn(&Params) -> Params + Send + Sync>),
     /// What other programs changed in the folder while the window was in the background.
     Away(Box<disk::Away>),
+    /// A change to several frames' saved settings finished.
+    Synced(Box<menus::Batch>),
 }
 
 /// A drag with the heal tool: painting a new stroke, or moving a spot's source (with the grab offset).
@@ -711,6 +712,7 @@ pub struct App {
     tx: mpsc::Sender<Msg>,
     rx: mpsc::Receiver<Msg>,
     disk: disk::DiskUi,
+    menu: MenuUi,
 }
 
 pub fn run(start: Option<PathBuf>) -> eframe::Result {
@@ -1137,6 +1139,7 @@ impl App {
             cull: Default::default(), scan: ScanUi::default(), ai_busy: false, tx, rx, roll: Default::default(), roll_dir: None,
             search: Default::default(), search_gen: 0, search_busy: false, collections: crate::library::load(), collection: None, new_coll: None, kw_text: String::new(),
             disk: Default::default(),
+            menu: MenuUi::default(),
         }
     }
 
@@ -1150,6 +1153,9 @@ impl App {
         self.subdirs = entries.into_iter().filter(|p| p.is_dir() && !p.file_name().unwrap_or_default().to_string_lossy().starts_with('.')).collect();
         self.subdirs.sort();
         self.collection = None;
+        if !files.is_empty() {
+            self.remember_roll(&dir);
+        }
         // Ratings and edit marks arrive with each thumbnail: reading every sidecar here froze the window on cloud folders.
         self.meta.clear();
         self.cull.failed.clear();
@@ -1621,24 +1627,7 @@ impl App {
                         self.finish_chart_profile(name, fit);
                     }
                 }
-                Msg::Synced(done, f) => {
-                    self.status = format!("Synced to {} frame{}", done.len(), if done.len() == 1 { "" } else { "s" });
-                    // A frame opened while the sync ran: its file may hold the sync without the edits made on
-                    // screen since, or the reverse. Applying the change to what's on screen keeps both.
-                    if let Some(cur) = self.current.clone()
-                        && done.iter().any(|(p, _)| *p == cur)
-                    {
-                        self.params = f(&self.params);
-                        self.commit();
-                    }
-                    // Only what the sync changed: a rating, flag or label set while it ran is newer than the
-                    // thread's copy, and Move rejects reads this list.
-                    for (p, m) in done {
-                        let e = self.meta.entry(p).or_insert(m);
-                        e.edited = m.edited;
-                        e.neg = m.neg;
-                    }
-                }
+                Msg::Synced(b) => self.batch_done(*b),
                 Msg::Sharp(p, v) => {
                     self.cull.scoring.remove(&p);
                     match v {
@@ -1795,16 +1784,19 @@ impl App {
                         // Edits made while the files moved follow them.
                         crate::saver::renamed(|f| crate::rename::moved_to(&moved, f));
                         let photos = moved.iter().filter(|(a, _)| load::is_supported(a)).count();
-                        self.status = format!("Renamed {photos} photos. Right-click a photo to undo.");
+                        self.status = format!("Renamed {photos} photo{}. Undo last rename, under File, takes it back", if photos == 1 { "" } else { "s" });
                         // A virtual copy moves only as its sidecar: `moved_to` finds its new name too.
                         let map = |p: &mut Option<PathBuf>| if let Some(new) = p.as_deref().and_then(|c| crate::rename::moved_to(&moved, c)) { *p = Some(new) };
                         map(&mut self.current);
                         map(&mut self.lib_sel);
+                        self.names_moved(&moved);
                         self.lib_multi.clear();
                         // The roll notes on disk now use the new frame names: read them again.
                         self.roll_dir = None;
                         if let Some(d) = self.folder.clone() {
                             self.open_path(ctx, &d);
+                        } else if let Some(i) = self.collections.iter().position(|c| Some(&c.name) == self.collection.as_ref()) {
+                            self.open_collection(i);
                         }
                     }
                     Err(e) => {
@@ -2293,29 +2285,8 @@ impl App {
     /// Apply `f` to the saved settings of `files`, on a thread (the open photo among them is changed on screen too,
     /// when the result arrives).
     fn sync_files(&mut self, files: Vec<PathBuf>, f: impl Fn(&Params) -> Params + Send + Sync + 'static) {
-        self.commit();
-        let tx = self.tx.clone();
-        self.status = format!("Syncing {} frames…", files.len());
-        let f = Arc::new(f);
-        std::thread::spawn(move || {
-            let _job = crate::saver::job("Syncing settings");
-            let mut failed = None;
-            let total = files.len();
-            let done: Vec<(PathBuf, Meta)> = files.into_iter().filter_map(|p| {
-                // One frame that can't be read or saved doesn't end the rest of the sync.
-                let r = caught(|| {
-                    let q = f(&params_for(&p));
-                    write_params(&p, &q).map_err(|e| crate::saver::why(&e))?;
-                    Ok(Meta::of(&q))
-                });
-                r.map_err(|e| failed.get_or_insert(format!("{}: {e}", p.file_name().unwrap_or_default().to_string_lossy())).len()).ok().map(|m| (p, m))
-            }).collect();
-            let n = done.len();
-            let _ = tx.send(Msg::Synced(done, f));
-            if let Some(e) = failed {
-                let _ = tx.send(Msg::Status(format!("Synced to {n} of {total} frames. Could not save {e}")));
-            }
-        });
+        let say = format!("Synced to {} frame{}", files.len(), if files.len() == 1 { "" } else { "s" });
+        self.batch(Some("sync"), say, files, Arc::new(move |_, p| f(p)));
     }
 
     /// Jump in history. Saved straight away, or an undone edit would come back next time the photo opens.
@@ -2517,7 +2488,7 @@ impl App {
                 let me = self.params.clone();
                 self.sync_folder(move |other| other.with_parts_of(&me, &on));
             } else {
-                self.paste_settings(matches!(self.module, Module::Library | Module::Cull));
+                self.paste_settings();
             }
         }
         if go || !open {
@@ -2547,7 +2518,7 @@ impl App {
             if d.files.len() > 4 {
                 ui.label(RichText::new("…").color(TEXT3));
             }
-            ui.label(RichText::new("Edits, Lightroom .xmp files and virtual copies are renamed too, and RAW+JPEG pairs keep matching names. Undo from the right-click menu.").size(11.5).color(TEXT2));
+            ui.label(RichText::new("Edits, Lightroom .xmp files and virtual copies are renamed too, and RAW+JPEG pairs keep matching names. Undo last rename, under File, puts the names back.").size(11.5).color(TEXT2));
             go = primary(ui, "Rename", !d.pattern.trim().is_empty()).clicked();
         });
         if go {
@@ -3619,11 +3590,12 @@ impl App {
         if !resp.dragged() && resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
         }
+        self.canvas_menu(&resp);
     }
 
-    /// Set the rating and/or flag of a photo. The open photo changes through its settings (so undo covers it).
+    /// Set the rating, flag or label of a photo. The open photo changes through its settings (so undo covers it);
+    /// while browsing it is a step of its own for Undo.
     fn rate(&mut self, f: &Path, rating: Option<u8>, flag: Option<i8>, label: Option<u8>) {
-        self.cull.burst_undo = None;
         if self.module == Module::Cull {
             let text = match (rating, flag, label) {
                 (Some(0), ..) => "No stars".to_string(),
@@ -3636,33 +3608,42 @@ impl App {
             };
             self.cull.flash = Some((text, std::time::Instant::now()));
         }
-        if let (Some(r), Some(e)) = (rating, self.search.get_mut(f)) {
-            e.rating = r;
-        }
-        let apply = |p: &mut Params| {
-            if let Some(r) = rating {
-                p.rating = r;
+        let what = if rating.is_some() { "stars" } else if flag.is_some() { "flag" } else { "label" };
+        let open = self.current.as_deref() == Some(f);
+        // Pressing a label again clears it.
+        let has = if open { self.params.label } else { self.meta.get(f).copied().or_else(|| read_params(f).map(|p| Meta::of(&p))).unwrap_or_default().label };
+        let label = label.map(|l| if has == l { 0 } else { l });
+        let set = move |p: &Params| Params { rating: rating.unwrap_or(p.rating), flag: flag.unwrap_or(p.flag), label: label.unwrap_or(p.label), ..p.clone() };
+        if open {
+            let was = self.params.clone();
+            self.params = set(&was);
+            self.show_marks(f, rating, flag, label);
+            if self.params != was && (self.browsing() || self.module == Module::Scan) {
+                self.commit();
+                self.add_step(what, vec![(f.to_path_buf(), was, self.params.clone())]);
             }
-            if let Some(fl) = flag {
-                p.flag = fl;
-            }
-            if let Some(l) = label {
-                p.label = if p.label == l { 0 } else { l }; // pressing a label again clears it
-            }
-        };
-        if self.current.as_deref() == Some(f) {
-            apply(&mut self.params);
             return;
         }
-        let mut p = params_for(f);
-        apply(&mut p);
-        crate::saver::save(f, &p);
-        self.meta.insert(f.to_path_buf(), Meta::of(&p));
+        if self.batch_running() {
+            // After it, or its older copy of this frame's settings would win.
+            self.show_marks(f, rating, flag, label);
+            self.batch(Some(what), self.status.clone(), vec![f.to_path_buf()], Arc::new(move |_, p| set(p)));
+            return;
+        }
+        let was = params_for(f);
+        let now = set(&was);
+        if now == was {
+            return;
+        }
+        crate::saver::save(f, &now);
+        self.meta.insert(f.to_path_buf(), Meta::of(&now));
+        self.show_marks(f, rating, flag, label);
+        self.add_step(what, vec![(f.to_path_buf(), was, now)]);
     }
 
     /// Web gallery of the selected photos (or all shown), in a new folder inside one the user picks.
     fn make_gallery(&mut self, ctx: &egui::Context) {
-        let files = if self.lib_multi.len() >= 2 { let mut f = self.lib_multi.clone(); load::sort_photos(&mut f); f } else { self.lib_visible() };
+        let files = self.selected_or_shown();
         let Some(parent) = rfd::FileDialog::new().set_title("Where to put the gallery folder").pick_folder() else { return };
         let title = match (&self.collection, &self.folder) {
             (Some(c), _) => c.clone(),
@@ -3695,7 +3676,7 @@ impl App {
     }
 
     fn make_contact_sheet(&mut self) {
-        let files = self.lib_visible();
+        let files = self.selected_or_shown();
         let Some(mut out) = rfd::FileDialog::new().set_file_name("contact-sheet.jpg").add_filter("JPEG", &["jpg"]).save_file() else { return };
         if out.extension().is_none() {
             out.set_extension("jpg"); // some save dialogs (GTK) drop it
@@ -3789,7 +3770,7 @@ impl App {
             return;
         }
         let (mut picked, mut rejected) = (0, 0);
-        let mut undo: Vec<(PathBuf, i8)> = vec![];
+        let mut set = std::collections::HashMap::<PathBuf, i8>::new();
         for g in &groups {
             // Flags and stars as saved: `meta` only holds photos whose thumbnails have loaded.
             let state: std::collections::HashMap<PathBuf, (i8, u8)> = g.iter().map(|f| {
@@ -3797,24 +3778,22 @@ impl App {
                 (f.clone(), m.map_or((0, 0), |m| (m.flag, m.rating)))
             }).collect();
             for (f, flag) in crate::sharp::plan(g, &self.cull.sharp, |f| state[f]) {
-                undo.push((f.clone(), state[&f].0));
-                self.rate(&f, None, Some(flag), None);
+                self.show_marks(&f, None, Some(flag), None);
                 if flag > 0 { picked += 1 } else { rejected += 1 }
+                set.insert(f, flag);
             }
         }
         self.cull.flash = Some((format!("Picked {picked} \u{b7} rejected {rejected}"), std::time::Instant::now()));
-        self.status = format!("{} burst{}: picked {picked} sharpest, marked {rejected} as rejects. Nothing is deleted; Ctrl+Z puts every flag back.", groups.len(), if groups.len() == 1 { "" } else { "s" });
-        self.cull.burst_undo = (!undo.is_empty()).then_some(undo);
+        let say = format!("{} burst{}: picked {picked} sharpest, marked {rejected} as rejects. Nothing is deleted; Ctrl+Z puts every flag back.", groups.len(), if groups.len() == 1 { "" } else { "s" });
+        // One change, so one undo puts every flag back.
+        self.batch(Some(menus::BURST_PICKS), say, set.keys().cloned().collect(), Arc::new(move |f, p| Params { flag: set.get(f).copied().unwrap_or(p.flag), ..p.clone() }));
     }
 
     /// Put back the flags the last Pick the sharpest changed, in one step.
     fn undo_bursts(&mut self) {
-        let Some(undo) = self.cull.burst_undo.take() else { return };
-        for (f, flag) in &undo {
-            self.rate(f, None, Some(*flag), None);
+        if let Some(i) = self.cull.burst_undo.take() {
+            self.undo_step(i, true);
         }
-        self.cull.flash = Some(("Burst picks undone".into(), std::time::Instant::now()));
-        self.status = format!("Put back the flags on {} frame{}", undo.len(), if undo.len() == 1 { "" } else { "s" });
     }
 
     /// Where a frame ranks for sharpness: in its burst when it's in one, else against the scored frames shown.
@@ -3892,6 +3871,7 @@ impl App {
                 self.module = Module::Develop;
                 self.select(ui.ctx(), f.clone());
             }
+            self.frame_menu(&resp, f, Place::Cull);
             // Name, stars, flag and label under the photo.
             let m = self.meta.get(f).copied().unwrap_or_default();
             let y = r.bottom() + 16.0;
@@ -4114,79 +4094,6 @@ impl App {
 
     // ---------- chrome ----------
 
-    fn top_bar(&mut self, ui: &mut Ui) {
-        ui.horizontal_centered(|ui| {
-            // Brand lockup: the bare mark and the lowercase wordmark in Bricolage, both bone.
-            ui.spacing_mut().item_spacing.x = 8.0;
-            let (r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
-            paint_mark(ui.painter(), r, BONE);
-            ui.label(RichText::new("ferrotype").family(display()).size(17.0).color(BONE).extra_letter_spacing(0.3));
-            ui.add_space(18.0);
-            ui.spacing_mut().item_spacing.x = 2.0;
-            for (m, name) in [(Module::Library, "Library"), (Module::Scan, "Scan"), (Module::Cull, "Cull"), (Module::Develop, "Develop"), (Module::Negative, "Negative")] {
-                if tab(ui, name, self.module == m).clicked() {
-                    self.module = m;
-                    self.tool = Tool::None;
-                    // The editing views open the frame picked in Library or Cull, like the D key does.
-                    if matches!(m, Module::Develop | Module::Negative | Module::Scan)
-                        && let Some(f) = self.lib_sel.clone()
-                        && self.current.as_ref() != Some(&f)
-                    {
-                        self.select(ui.ctx(), f);
-                    }
-                    self.convert_if_negative();
-                }
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
-                // Shortcuts is a dialog, not a view: a small button at the end of the bar, not a tab.
-                if ui.add(egui::Button::new(RichText::new("?").family(mono500()).size(13.0).color(TEXT2)).min_size(vec2(28.0, 28.0))).on_hover_text("Keyboard shortcuts").clicked() {
-                    self.keys_open = true;
-                }
-                if ui.add(egui::Button::new(RichText::new("Settings").size(13.0).color(TEXT2)).min_size(vec2(0.0, 28.0))).on_hover_text(format!("Screen colour\nRendering: {}", crate::gpu::status())).clicked() {
-                    self.settings_open = true;
-                }
-                // Every tab keeps the same slots (Print, Open roll, Import, search), so nothing moves when you switch.
-                let browse = matches!(self.module, Module::Library | Module::Cull);
-                if browse {
-                    // Library and Cull print the selection, or every frame shown (never rejects).
-                    let n = self.print_frames().len();
-                    let label = if n == 1 { "Print 1…".to_string() } else { format!("Print {n}…") };
-                    if primary(ui, &label, n > 0).on_hover_text("Print the selected frames, or every frame shown, to files (JPEG, TIFF or PNG). Rejects are left out").clicked() {
-                        self.export_sel.clear();
-                        self.export_dialog = Some(true);
-                    }
-                } else if primary(ui, "Print", self.photo.is_some()).on_hover_text("Print this frame to a file (JPEG, TIFF or PNG). It doesn't send anything to a printer").on_disabled_hover_text("Open a frame first").clicked() {
-                    self.export_dialog = Some(false);
-                }
-                // In every view, so a new roll is always one click away.
-                if ui.add(egui::Button::new("Open roll…").min_size(vec2(0.0, 28.0))).on_hover_text("Open a folder of frames").clicked()
-                    && let Some(d) = rfd::FileDialog::new().pick_folder()
-                {
-                    self.open_path(ui.ctx(), &d);
-                }
-                if ui.add_enabled(!self.import_busy, egui::Button::new(if self.import_busy { "Importing…" } else { "Import…" }).min_size(vec2(0.0, 28.0))).on_hover_text("Copy photos from a memory card or camera into dated folders").clicked() {
-                    self.open_import();
-                }
-                // Search is in every tab; typing outside Library and Cull takes you to the Library's results.
-                let q = ui.add(egui::TextEdit::singleline(&mut self.lib_query).hint_text("Search keywords, camera, iso>1600").desired_width(250.0).margin(vec2(10.0, 6.0)))
-                    .on_hover_text("Words match the name, keywords, camera, lens, date, roll and film notes. Put a minus in front to leave a word out (-word). You can also use iso>1600, focal<35, f<2.8, stars>=3, date:2026-05 and \"two words\".");
-                if q.changed() && !browse {
-                    self.module = Module::Library;
-                    self.tool = Tool::None;
-                }
-                self.ensure_search();
-                // The status shows in every tab: batch prints, contact sheets, merges and renames start in Library
-                // and Cull, and their progress and errors went unseen there. Errors stand out.
-                let name = if browse { String::new() } else { self.current.as_ref().and_then(|c| c.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default() };
-                let line = [name, self.status.clone()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
-                let err = status_is_error(&self.status);
-                let text = RichText::new(&line).monospace().size(11.5).color(if err { WARN } else { TEXT3 });
-                ui.add(egui::Label::new(text).truncate()).on_hover_text(line);
-            });
-        });
-    }
-
     fn canvas_toolbar(&mut self, ui: &mut Ui) {
         ui.horizontal_centered(|ui| {
             let neg = self.module == Module::Negative;
@@ -4382,6 +4289,7 @@ impl App {
                 if r.clicked() {
                     open = Some(f.clone());
                 }
+                self.frame_menu(&r, f, Place::Filmstrip);
             }
         });
         ui.data_mut(|d| d.insert_temp(id.with("x"), out.state.clamped_offset().x));
@@ -4432,6 +4340,8 @@ impl App {
                 let rb = Rect::from_center_size(pos2(avail.center().x + avail.width() / 4.0 + 4.0, avail.center().y), sb);
                 egui::Image::new(&before).corner_radius(2).paint_at(ui, ra);
                 egui::Image::new(&tex).corner_radius(2).paint_at(ui, rb);
+                let resp = ui.interact(ra.union(rb), ui.scope_id().with("split"), Sense::click());
+                self.canvas_menu(&resp);
                 badge(ui, ra, if neg { "Negative" } else { "Before" });
                 badge(ui, rb, if neg { "Positive" } else { "After" });
                 self.shown_w = sb.x;
@@ -4450,6 +4360,7 @@ impl App {
                 let r = Rect::from_center_size(avail.center(), size);
                 self.shown_w = size.x;
                 let resp = ui.interact(r, ui.scope_id().with("wipe"), Sense::click_and_drag());
+                self.canvas_menu(&resp);
                 if let Some(p) = resp.interact_pointer_pos().filter(|_| resp.dragged() || resp.clicked()) {
                     self.wipe = ((p.x - r.left()) / r.width()).clamp(0.0, 1.0);
                 }
@@ -4486,6 +4397,7 @@ impl App {
                 let tool = if neg { Tool::None } else { self.tool };
                 let picking = self.picking_base || self.picking_wb || self.picking_greys;
                 self.holding_before = tool == Tool::None && !picking && self.darkroom_view() == 0 && resp.is_pointer_button_down_on();
+                self.canvas_menu(&resp);
                 if tool == Tool::None
                     && !picking
                     && resp.double_clicked()
@@ -5002,29 +4914,7 @@ impl App {
                 self.stack_bursts = !self.stack_bursts;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let has = !self.files.is_empty();
-                ui.add_enabled_ui(has, |ui| {
-                    ui.menu_button("Share & tag", |ui| {
-                        if ui.button("Contact sheet…").on_hover_text("One image of every photo shown, numbered, like a darkroom contact print").clicked() {
-                            self.make_contact_sheet();
-                            ui.close();
-                        }
-                        if ui.button("Web gallery…").on_hover_text("A folder with a web page of the photos shown (or selected), ready to upload anywhere").clicked() {
-                            self.make_gallery(&ui.ctx().clone());
-                            ui.close();
-                        }
-                        if ui.button("Geotag from GPX…").on_hover_text("Place photos on the map from a GPX track (phone, watch or GPS logger). Uses the selected photos, or all shown").clicked() {
-                            let mut files = if self.lib_multi.len() >= 2 { self.lib_multi.clone() } else { self.lib_visible() };
-                            // A stack's hidden frames were taken at the same place: place them too.
-                            let hidden: Vec<PathBuf> = files.iter().filter(|_| self.stack_bursts).filter_map(|f| self.burst_of.get(f)).flat_map(|k| self.bursts[*k].iter().cloned()).collect();
-                            files.extend(hidden);
-                            files.sort();
-                            files.dedup();
-                            self.start_geotag(&ui.ctx().clone(), files);
-                            ui.close();
-                        }
-                    });
-                });
+                self.share_menu(ui);
                 ui.add_space(8.0);
                 plain_slider(ui, &mut self.thumb_size, 120.0, 320.0, 110.0).on_hover_text("Thumbnail size");
                 ui.label(RichText::new("Size").size(12.0).color(TEXT3));
@@ -5057,18 +4947,7 @@ impl App {
             });
             return;
         }
-        let (mut select, mut open, mut copy, mut remove) = (None, None, None, None);
-        let mut pano = None::<crate::pano::Projection>;
-        let mut export_sel = false;
-        let (mut rename, mut rename_one, mut undo_rename) = (None::<bool>, None::<PathBuf>, false);
-        let mut hdr = None::<bool>;
-        let mut focus_stack = false;
-        let mut burst_toggle = None::<PathBuf>;
-        let mut edit_in = None::<(PathBuf, Option<crate::editors::Editor>)>;
-        let editors = self.editors.clone();
-        let (mut add_to, mut add_files) = (None::<Option<usize>>, Vec::<PathBuf>::new());
-        let lib_multi = self.lib_multi.clone();
-        let can_undo_rename = self.folder.as_deref().is_some_and(crate::rename::can_undo);
+        let (mut select, mut open, mut right) = (None, None, None);
         let (cmd, shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
         let gap = 12.0;
         let cols = ((ui.available_width() + gap) / (self.thumb_size + gap)).floor().max(1.0) as usize;
@@ -5130,100 +5009,8 @@ impl App {
                             if in_open {
                                 ui.painter().hline(r.x_range(), r.bottom() + 2.0, Stroke::new(2.0, TEXT2));
                             }
-                            let is_copy = load::copy_of(f).is_some();
-                            let colls: Vec<String> = self.collections.iter().filter(|c| !c.is_smart()).map(|c| c.name.clone()).collect();
-                            let multi = self.lib_multi.len();
+                            self.frame_menu(&resp, f, Place::Grid);
                             let in_multi = self.lib_multi.contains(f);
-                            let pano_busy = self.pano_busy;
-                            let pano_warp = &mut self.pano_warp;
-                            resp.context_menu(|ui| {
-                                if stacked > 0 && ui.button(format!("Open stack ({stacked} photos)")).clicked() {
-                                    burst_toggle = Some(f.clone());
-                                    ui.close();
-                                }
-                                if in_open && ui.button("Close stack").clicked() {
-                                    burst_toggle = Some(f.clone());
-                                    ui.close();
-                                }
-                                if multi >= 2 && in_multi {
-                                    if ui.button(format!("Print {multi} frames…")).clicked() {
-                                        export_sel = true;
-                                        ui.close();
-                                    }
-                                    if ui.add_enabled(!pano_busy, egui::Button::new(format!("Merge {multi} photos to HDR"))).on_hover_text("Lines up an exposure bracket of one scene and merges it into a 32-bit photo that keeps the highlight and shadow detail").clicked() {
-                                        hdr = Some(true);
-                                        ui.close();
-                                    }
-                                    if ui.add_enabled(!pano_busy, egui::Button::new(format!("Focus-stack {multi} photos"))).on_hover_text("Lines up photos of one scene focused at different distances and keeps the sharpest part of each, so everything is in focus").clicked() {
-                                        focus_stack = true;
-                                        ui.close();
-                                    }
-                                    if ui.button(format!("Rename {multi} photos…")).clicked() {
-                                        rename = Some(true);
-                                        ui.close();
-                                    }
-                                    ui.add_enabled_ui(!pano_busy, |ui| {
-                                        ui.menu_button(format!("Merge {multi} photos to panorama"), |ui| {
-                                            ui.checkbox(&mut *pano_warp, "Fill the edges (boundary warp)").on_hover_text("Stretch the panorama out to a full rectangle instead of cropping its uneven edges");
-                                            ui.separator();
-                                            for (pr, name) in crate::pano::Projection::ALL {
-                                                if ui.button(name).clicked() {
-                                                    pano = Some(pr);
-                                                    ui.close();
-                                                }
-                                            }
-                                        });
-                                    });
-                                    ui.separator();
-                                }
-                                ui.menu_button("Edit in", |ui| {
-                                    for e in &editors {
-                                        if ui.button(&e.name).on_hover_text(e.path.display().to_string()).clicked() {
-                                            edit_in = Some((f.clone(), Some(e.clone())));
-                                            ui.close();
-                                        }
-                                    }
-                                    if ui.button("Choose a program…").on_hover_text("Opens a 16-bit TIFF copy with your edits in another program. Save it there and it appears next to the original").clicked() {
-                                        edit_in = Some((f.clone(), None));
-                                        ui.close();
-                                    }
-                                });
-                                if !(multi >= 2 && in_multi) && !is_copy && ui.button("Rename…").clicked() {
-                                    rename = Some(false);
-                                    rename_one = Some(f.clone());
-                                    ui.close();
-                                }
-                                if ui.add_enabled(!pano_busy, egui::Button::new("Find and merge HDR brackets")).on_hover_text("Finds photos taken within a few seconds at different exposures, and merges each set").clicked() {
-                                    hdr = Some(false);
-                                    ui.close();
-                                }
-                                if can_undo_rename && ui.button("Undo last rename").clicked() {
-                                    undo_rename = true;
-                                    ui.close();
-                                }
-                                ui.menu_button(if multi >= 2 && in_multi { format!("Add {multi} to collection") } else { "Add to collection".into() }, |ui| {
-                                    for (k, n) in colls.iter().enumerate() {
-                                        if ui.button(n).clicked() {
-                                            add_to = Some(Some(k));
-                                            add_files = if multi >= 2 && in_multi { lib_multi.clone() } else { vec![f.clone()] };
-                                            ui.close();
-                                        }
-                                    }
-                                    if ui.button("New collection…").clicked() {
-                                        add_to = Some(None);
-                                        add_files = if multi >= 2 && in_multi { lib_multi.clone() } else { vec![f.clone()] };
-                                        ui.close();
-                                    }
-                                });
-                                if ui.button("Make a virtual copy").clicked() {
-                                    copy = Some(f.clone());
-                                    ui.close();
-                                }
-                                if is_copy && ui.button("Remove this virtual copy").clicked() {
-                                    remove = Some(f.clone());
-                                    ui.close();
-                                }
-                            });
                             let sel = self.lib_sel.as_ref() == Some(f) || in_multi;
                             if sel {
                                 ui.painter().rect_stroke(r.expand(2.0), 7.0, Stroke::new(2.0, ACCENT), egui::StrokeKind::Outside);
@@ -5235,6 +5022,9 @@ impl App {
                             }
                             if resp.double_clicked() {
                                 open = Some(f.clone());
+                            }
+                            if resp.secondary_clicked() {
+                                right = Some(f.clone());
                             }
                             let name = match load::copy_of(f) {
                                 Some(o) => format!("{} · {}", o.file_name().unwrap_or_default().to_string_lossy(), f.extension().unwrap_or_default().to_string_lossy().replace("copy", "copy ")),
@@ -5269,94 +5059,26 @@ impl App {
                     self.lib_multi.push(f.clone());
                 }
                 if self.lib_multi.len() >= 2 {
-                    self.status = format!("{} photos selected: right-click to merge them into a panorama", self.lib_multi.len());
+                    self.status = format!("{} frames selected. Right-click them, or use the menus, for what you can do with them", self.lib_multi.len());
                 }
             } else {
                 self.lib_multi.clear();
             }
             self.lib_sel = Some(f);
         }
-        if let Some(sel) = hdr {
-            let groups = sel.then(|| {
-                let mut files = self.lib_multi.clone();
-                load::sort_photos(&mut files);
-                vec![files]
-            });
-            self.merge_hdr(ui.ctx(), groups);
-        }
-        if let Some((f, e)) = edit_in {
-            self.edit_in(ui.ctx(), f, e);
-        }
-        if let Some(f) = burst_toggle
-            && let Some(first) = self.burst_of.get(&f).map(|k| self.bursts[*k][0].clone())
-        {
-            if !self.burst_open.remove(&first) {
-                self.burst_open.insert(first);
+        if let Some(f) = right {
+            // The menu is for the frame under the pointer: it becomes the selection, unless it is part of it.
+            if !self.lib_multi.contains(&f) {
+                self.lib_multi.clear();
             }
-        }
-        if focus_stack {
-            let mut files = self.lib_multi.clone();
-            load::sort_photos(&mut files);
-            self.focus_stack(ui.ctx(), files);
-        }
-        if let Some(multi) = rename {
-            let mut files = if multi { self.lib_multi.clone() } else { rename_one.into_iter().collect() };
-            load::sort_photos(&mut files);
-            self.rename_dlg = Some(RenameDlg { files, pattern: "{date}-{n}".into(), roll: self.export.roll.clone(), preview: vec![], previewed: Default::default() });
-        }
-        if undo_rename && let Some(d) = self.folder.clone() {
-            self.commit();
-            let r = crate::rename::undo(&d);
-            self.status = match &r { Ok(n) => format!("Put back {n} names"), Err(e) => format!("Could not undo: {e}") };
-            if r.is_ok() {
-                self.current = None;
-                self.photo = None;
-                self.open_path(ui.ctx(), &d);
-            }
-        }
-        match add_to {
-            Some(Some(k)) => {
-                // Index among the plain collections (smart ones can't hold a hand-picked file).
-                if let Some(c) = self.collections.iter_mut().filter(|c| !c.is_smart()).nth(k) {
-                    let n = add_files.iter().filter(|f| !c.files.contains(f)).count();
-                    for f in add_files {
-                        if !c.files.contains(&f) {
-                            c.files.push(f);
-                        }
-                    }
-                    self.status = format!("Added {n} to {}", c.name);
-                }
-                self.save_collections();
-            }
-            Some(None) => self.new_coll = Some((String::new(), add_files)),
-            None => {}
-        }
-        if export_sel {
-            let mut files = self.lib_multi.clone();
-            load::sort_photos(&mut files);
-            self.export_sel = files;
-            self.export_dialog = Some(true);
-        }
-        if let Some(pr) = pano {
-            let mut files = self.lib_multi.clone();
-            load::sort_photos(&mut files);
-            self.merge_pano(ui.ctx(), files, pr);
+            self.lib_sel = Some(f);
         }
         if let Some(f) = open {
             self.select(ui.ctx(), f);
         }
-        if let Some(f) = copy {
-            let p = params_for(&f);
-            if let Some(c) = self.virtual_copy(&f, &p) {
-                self.lib_sel = Some(c);
-            }
-        }
-        if let Some(f) = remove {
-            self.remove_copy(&f);
-        }
     }
 
-    /// Collections: open one, save the search as a smart one, name a new one, delete one (right-click).
+    /// Collections: open one, save the search as a smart one, name a new one. Right-click for the rest.
     fn collections_panel(&mut self, ui: &mut Ui) {
         ui.add_space(18.0);
         ui.horizontal(|ui| {
@@ -5406,30 +5128,17 @@ impl App {
             ui.label(RichText::new("Right-click photos to add them to one, or save a search.").size(11.5).color(TEXT3));
         }
         let mut open = None;
-        let mut delete = None;
         for (i, c) in self.collections.iter().enumerate() {
             let on = self.collection.as_ref() == Some(&c.name);
             let count = if c.is_smart() { "smart".to_string() } else { c.files.len().to_string() };
-            let resp = list_row(ui, &c.name, &count, on).on_hover_text(if c.is_smart() { format!("Search \"{}\" in {}", c.query, c.folder.display()) } else { "Right-click to delete".into() });
+            let resp = list_row(ui, &c.name, &count, on).on_hover_text(if c.is_smart() { format!("Search \"{}\" in {}", c.query, c.folder.display()) } else { "Click to open it. Right-click for more".into() });
             if resp.clicked() {
                 open = Some(i);
             }
-            resp.context_menu(|ui| {
-                if ui.button("Delete collection").on_hover_text("Deletes only the collection. The photos stay where they are").clicked() {
-                    delete = Some(i);
-                    ui.close();
-                }
-            });
+            self.collection_menu(&resp, i);
         }
         if let Some(i) = open {
             self.open_collection(i);
-        }
-        if let Some(i) = delete {
-            let c = self.collections.remove(i);
-            if self.collection.as_ref() == Some(&c.name) {
-                self.collection = None;
-            }
-            self.save_collections();
         }
     }
 
@@ -5952,7 +5661,7 @@ impl App {
                 }
             });
         });
-        let (mut restore, mut delete) = (None, None);
+        let mut restore = None;
         for (i, sn) in self.params.snapshots.iter().enumerate() {
             let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
             if resp.hovered() {
@@ -5963,21 +5672,16 @@ impl App {
             if current {
                 ui.painter().circle_filled(pos2(r.right() - 10.0, r.center().y), 3.0, ACCENT);
             }
-            let resp = resp.on_hover_text("Click to go back to it. Right-click to delete");
+            let resp = resp.on_hover_text("Click to go back to it. Right-click for more");
             if resp.clicked() {
                 restore = Some(i);
             }
-            if resp.secondary_clicked() {
-                delete = Some(i);
-            }
+            self.snapshot_menu(&resp, i);
         }
         if let Some(i) = restore {
             let snaps = std::mem::take(&mut self.params.snapshots);
             let snap = snaps[i].params.clone();
             self.params = Params { snapshots: snaps, ..snap };
-        }
-        if let Some(i) = delete {
-            self.params.snapshots.remove(i);
         }
         ui.add_space(14.0);
         ui.horizontal(|ui| {
@@ -6953,7 +6657,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             if ui.add(btn("Copy")).on_hover_text("Copy these settings (Ctrl/Cmd+C)").clicked() {
-                self.copied = Some(self.params.clone());
+                self.choose(Cmd::Copy);
             }
             if ui.add_enabled(self.copied.is_some(), btn("Paste"))
                 .on_hover_text("Paste the copied settings (Ctrl/Cmd+V), the groups chosen under Paste some…").clicked() {
@@ -6964,10 +6668,8 @@ impl App {
                 self.paste_dlg = Some(false);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.add(btn("Reset")).on_hover_text("Clear this photo's Develop settings (undo brings them back)").clicked() {
-                    // The conversion and the profile it was measured with stay together.
-                    let start = self.current.as_deref().map_or_else(Params::default, Params::for_file);
-                    self.params = Params { neg: self.params.neg.clone(), profile: self.params.profile.clone(), ..start };
+                if ui.add(btn("Reset")).on_hover_text("Clear this photo's Develop settings. Stars, keywords, snapshots and the film conversion stay, and undo brings the rest back").clicked() {
+                    self.choose(Cmd::Reset);
                 }
             });
         });
@@ -7342,225 +7044,6 @@ impl App {
         });
     }
 
-    fn shortcuts(&mut self, ctx: &egui::Context) {
-        // Setting a shortcut in the editor: the next key press is the new binding.
-        if let Some(id) = self.binding {
-            let pressed = ctx.input(|i| i.events.iter().find_map(|e| match e {
-                egui::Event::Key { key, pressed: true, modifiers, .. } => Some((*key, modifiers.shift)),
-                _ => None,
-            }));
-            if let Some((key, shift)) = pressed {
-                if key != egui::Key::Escape {
-                    let combo = keys::combo(key, shift);
-                    if let Some(lost) = self.keymap.set(id, combo.clone()) {
-                        let name = keys::ACTIONS.iter().find(|a| a.0 == id).map_or("", |a| a.1);
-                        self.status = format!("{} was {lost}; it is now {name}, and {lost} has no key", keys::display(&combo));
-                    }
-                    if let Err(e) = self.keymap.save() {
-                        self.status = format!("Could not save shortcuts: {e}");
-                    }
-                }
-                self.binding = None;
-            }
-            return;
-        }
-        if ctx.egui_wants_keyboard_input() {
-            return;
-        }
-        let km = &self.keymap;
-        let hit: Vec<&'static str> = ctx.input(|i| keys::ACTIONS.iter().map(|a| a.0).filter(|id| km.pressed(i, id)).collect());
-        let browsing = matches!(self.module, Module::Library | Module::Cull);
-        // Ratings and labels work on the selection while browsing, or on the open photo.
-        let target = if browsing { self.lib_sel.clone() } else { self.current.clone() };
-        for id in hit {
-            let (stars, flag, label) = match id {
-                "rate0" | "rate1" | "rate2" | "rate3" | "rate4" | "rate5" => (Some(id[4..].parse::<u8>().unwrap_or(0)), None, None),
-                "pick" => (None, Some(1i8), None),
-                "reject" => (None, Some(-1), None),
-                "unflag" => (None, Some(0), None),
-                "red" => (None, None, Some(1u8)),
-                "yellow" => (None, None, Some(2)),
-                "green" => (None, None, Some(3)),
-                "blue" => (None, None, Some(4)),
-                "purple" => (None, None, Some(5)),
-                _ => (None, None, None),
-            };
-            if stars.is_some() || flag.is_some() || label.is_some() {
-                if let Some(f) = &target {
-                    self.rate(f, stars, flag, label);
-                    self.status = match (stars, flag, label) {
-                        (Some(n), ..) => format!("Rated {n} stars"),
-                        (_, Some(1), _) => "Picked".into(),
-                        (_, Some(-1), _) => "Rejected".into(),
-                        (_, Some(_), _) => "Flag cleared".into(),
-                        _ => "Label set".into(),
-                    };
-                }
-                continue;
-            }
-            match id {
-                "next" | "prev" => {
-                    let d = if id == "next" { 1 } else { -1 };
-                    if browsing {
-                        self.step_selection(d);
-                    } else if self.pointer_over_canvas(ctx) && self.tool == Tool::None && self.zoom.is_none() {
-                        // Over the photo, as in Lightroom; over the panels the arrows nudge the slider under the mouse.
-                        self.step(ctx, d);
-                    }
-                }
-                "cull" => {
-                    self.module = if self.module == Module::Cull { Module::Library } else { Module::Cull };
-                }
-                "compare" => self.cull.compare = !self.cull.compare,
-                "focus" => self.cull.focus = !self.cull.focus,
-                "library" => self.module = Module::Library,
-                "develop" => {
-                    if let Some(f) = self.lib_sel.clone()
-                        && browsing
-                    {
-                        self.module = Module::Develop;
-                        if self.current.as_ref() != Some(&f) {
-                            self.select(ctx, f);
-                        }
-                    } else {
-                        self.module = Module::Develop;
-                    }
-                }
-                "vcopy" => self.new_copy_of_current(),
-                "edit_in" => {
-                    let f = if self.module == Module::Library { self.lib_sel.clone() } else { self.current.clone() };
-                    if let Some(f) = f {
-                        let first = self.editors.first().cloned();
-                        self.edit_in(ctx, f, first);
-                    }
-                }
-                _ if browsing => {}
-                "zoom" => self.toggle_zoom([0.5, 0.5]),
-                "before" => self.view = if self.view == View::Before { View::After } else { View::Before },
-                "clipping" => self.clip_view = !self.clip_view,
-                "crop" | "heal" | "gradient" | "brush" | "target" if self.module == Module::Develop => {
-                    let t = match id { "crop" => Tool::Crop, "heal" => Tool::Heal, "target" => Tool::Target, _ => Tool::Mask };
-                    if t == Tool::Target {
-                        self.open[if self.target_mode == 0 { 1 } else { 2 }] = true;
-                    }
-                    if t == Tool::Mask {
-                        self.mask_ui.draw = if id == "brush" { Draw::Brush } else { Draw::Linear };
-                    }
-                    self.tool = if self.tool == t { Tool::None } else { t };
-                    self.zoom = None;
-                    self.view = View::After;
-                }
-                "wb" => {
-                    self.picking_wb = !self.picking_wb;
-                    self.tool = Tool::None;
-                    self.zoom = None;
-                }
-                "crop_guide" if self.tool == Tool::Crop => self.crop_guide = (self.crop_guide + 1) % CROP_GUIDES.len(),
-                "crop_turn" if self.tool == Tool::Crop => {
-                    self.crop_portrait = !self.crop_portrait;
-                    if let Some(a) = self.crop_ratio() {
-                        self.set_crop_aspect(a);
-                    } else {
-                        // Free: turn the frame itself, keeping its centre.
-                        let [l, t, r, b] = self.params.crop;
-                        let (cx, cy, w, h) = ((l + 1.0 - r) / 2.0, (t + 1.0 - b) / 2.0, 1.0 - l - r, 1.0 - t - b);
-                        let fa = self.photo.as_ref().map_or(1.5, |ph| { let (w, h) = develop::oriented(ph.preview.width(), ph.preview.height(), &self.params); w as f32 / h as f32 });
-                        let (nw, nh) = ((h / fa).min(1.0), (w * fa).min(1.0));
-                        let (cx, cy) = (cx.clamp(nw / 2.0, 1.0 - nw / 2.0), cy.clamp(nh / 2.0, 1.0 - nh / 2.0));
-                        self.params.crop = [cx - nw / 2.0, cy - nh / 2.0, 1.0 - cx - nw / 2.0, 1.0 - cy - nh / 2.0];
-                    }
-                }
-                "rot_left" => self.params.rotate(false),
-                "rot_right" => self.params.rotate(true),
-                "snapshot" => self.add_snapshot(),
-                _ => {}
-            }
-        }
-        let (esc, enter, help) = ctx.input(|i| (i.key_pressed(egui::Key::Escape), i.key_pressed(egui::Key::Enter),
-            i.events.iter().any(|e| matches!(e, egui::Event::Text(t) if t == "?"))));
-        if help {
-            self.keys_open = true;
-        }
-        // Esc steps back out of whatever is on: a picker, then a tool, then 1:1 zoom. Dialogs and the darkroom
-        // views handle their own.
-        let dialog = self.export_dialog.is_some() || self.keys_open || self.settings_open || self.paste_dlg.is_some() || self.rename_dlg.is_some();
-        if esc && !dialog && self.darkroom == 0 {
-            if self.picking_wb || self.picking_base || self.picking_greys {
-                (self.picking_wb, self.picking_base, self.picking_greys) = (false, false, false);
-            } else if self.tool != Tool::None {
-                self.tool = Tool::None;
-            } else if self.zoom.is_some() {
-                self.zoom = None;
-            }
-        }
-        // Enter finishes a crop.
-        if enter && !dialog && self.tool == Tool::Crop {
-            self.tool = Tool::None;
-        }
-        let (undo, redo, prev, next, copy, paste) = ctx.input(|i| {
-            let cmd = i.modifiers.command;
-            // The windowing layer turns Ctrl/Cmd+C and V into Copy and Paste events, not key presses (and sends
-            // Paste only when the clipboard holds text), so both are looked for.
-            let copy = i.events.iter().any(|e| matches!(e, egui::Event::Copy)) || (cmd && !i.modifiers.shift && i.key_pressed(egui::Key::C));
-            let paste = i.events.iter().find_map(|e| match e { egui::Event::Paste(t) => Some(Some(t.clone())), _ => None })
-                .or_else(|| (cmd && !i.modifiers.shift && i.key_pressed(egui::Key::V)).then_some(None));
-            (cmd && !i.modifiers.shift && i.key_pressed(egui::Key::Z), cmd && i.modifiers.shift && i.key_pressed(egui::Key::Z),
-             i.key_pressed(egui::Key::ArrowLeft) && cmd, i.key_pressed(egui::Key::ArrowRight) && cmd, copy, paste)
-        });
-        // Right after Pick the sharpest, in Cull, undo puts back all of its flags at once.
-        if undo { if self.module == Module::Cull && self.cull.burst_undo.is_some() { self.undo_bursts() } else { self.undo(-1) } }
-        if redo { self.undo(1); }
-        if prev { if browsing { self.step_selection(-1) } else { self.step(ctx, -1) } }
-        if next { if browsing { self.step_selection(1) } else { self.step(ctx, 1) } }
-        if copy {
-            // In Library and Cull, the selected photo's settings; elsewhere the open one's.
-            let from = if browsing { self.lib_sel.as_ref().map(|f| if Some(f) == self.current.as_ref() { self.params.clone() } else { params_for(f) }) } else { Some(self.params.clone()) };
-            if let Some(p) = from {
-                // Also as text on the clipboard, so the next Ctrl/Cmd+V comes through as a paste (and settings can
-                // go from one Ferrotype window to another).
-                if let Ok(t) = serde_json::to_string(&p) {
-                    ctx.copy_text(t);
-                }
-                self.copied = Some(p);
-                self.status = "Settings copied".into();
-            }
-        }
-        // Settings copied in another window arrive as text.
-        if let Some(Some(t)) = &paste
-            && let Ok(mut p) = serde_json::from_str::<Params>(t)
-        {
-            p.sanitize();
-            self.copied = Some(p);
-        }
-        let paste_choose = ctx.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::V));
-        if paste_choose && self.copied.is_some() {
-            self.paste_dlg = Some(false);
-        } else if paste.is_some() && self.copied.is_some() {
-            self.paste_settings(browsing);
-        }
-    }
-
-    /// Paste the copied settings (the chosen groups): onto the Library or Cull selection while browsing, or the
-    /// open photo. (Browsing, it used to change the photo last open in Develop, out of sight.)
-    fn paste_settings(&mut self, browsing: bool) {
-        let Some(c) = self.copied.clone() else { return };
-        let groups = self.paste_groups.clone();
-        if browsing {
-            let files = if self.lib_multi.is_empty() { self.lib_sel.iter().cloned().collect() } else { self.lib_multi.clone() };
-            if !files.is_empty() {
-                self.sync_files(files, move |p| p.with_parts_of(&c, &groups));
-            }
-        } else {
-            self.params = self.params.with_parts_of(&c, &self.paste_groups);
-        }
-    }
-
-    /// The pointer is over the photo in Develop or Negative, not over a side panel.
-    fn pointer_over_canvas(&self, ctx: &egui::Context) -> bool {
-        let r = ctx.content_rect();
-        ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| p.x > r.left() + 260.0 && p.x < r.right() - RIGHT_W && p.y > r.top() + 50.0)
-    }
-
     /// Move the Library / culling selection through the photos shown.
     fn step_selection(&mut self, d: isize) {
         let vis = self.lib_visible();
@@ -7587,17 +7070,6 @@ impl App {
         self.lib_sel = Some(vis[i].clone());
     }
 
-    fn new_copy_of_current(&mut self) {
-        let (f, p) = match self.module {
-            Module::Library | Module::Cull => match &self.lib_sel { Some(f) => (f.clone(), params_for(f)), None => return },
-            _ => match &self.current { Some(f) => (f.clone(), self.params.clone()), None => return },
-        };
-        if let Some(c) = self.virtual_copy(&f, &p) {
-            self.status = format!("Made {}", c.file_name().unwrap_or_default().to_string_lossy());
-            self.lib_sel = Some(c);
-        }
-    }
-
     fn add_snapshot(&mut self) {
         if self.current.is_none() {
             return;
@@ -7608,7 +7080,6 @@ impl App {
         self.status = format!("Saved {name}");
     }
 
-    /// The shortcut editor: click a key, press the new one.
     /// (Re)load the printer profile for soft proofing from the settings, and save them.
     fn load_printer(&mut self) {
         self.printer = None;
@@ -7700,63 +7171,6 @@ impl App {
         }
         if !open {
             self.settings_open = false;
-        }
-    }
-
-    fn keys_window(&mut self, ctx: &egui::Context) {
-        if !self.keys_open {
-            return;
-        }
-        // Esc while waiting for a key cancels the binding, not the dialog.
-        let binding = self.binding.is_some();
-        let open = dialog(ctx, "keys", "Keyboard shortcuts", 380.0, |ui| {
-            ui.label(RichText::new("Click a shortcut, then press the new key (Esc cancels). The ones under Fixed, at the end, stay as they are.").size(11.5).color(TEXT2));
-            ui.add_space(4.0);
-            ui.add(egui::TextEdit::singleline(&mut self.keys_query).hint_text("Find a shortcut").desired_width(f32::INFINITY));
-            ui.add_space(4.0);
-            let q = self.keys_query.trim().to_lowercase();
-            egui::ScrollArea::vertical().max_height(460.0).show(ui, |ui| {
-                egui::Grid::new("keys").num_columns(2).spacing(vec2(16.0, 4.0)).show(ui, |ui| {
-                    for (id, name, _) in keys::ACTIONS {
-                        if !q.is_empty() && !name.to_lowercase().contains(&q) {
-                            continue;
-                        }
-                        if q.is_empty()
-                            && let Some((_, g)) = keys::GROUPS.iter().find(|(first, _)| first == id)
-                        {
-                            ui.label(caps(g));
-                            ui.end_row();
-                        }
-                        ui.label(RichText::new(*name).size(12.5));
-                        let waiting = self.binding == Some(*id);
-                        let text = if waiting { "Press a key…".to_string() } else { keys::display(self.keymap.key(id)) };
-                        if ui.add(egui::Button::new(RichText::new(text).monospace().size(12.0)).min_size(vec2(120.0, 24.0)).selected(waiting)).clicked() {
-                            self.binding = Some(id);
-                        }
-                        ui.end_row();
-                    }
-                    let fixed: Vec<_> = keys::FIXED.iter().filter(|(k, n)| q.is_empty() || n.to_lowercase().contains(&q) || k.to_lowercase().contains(&q)).collect();
-                    if !fixed.is_empty() {
-                        ui.label(caps("Fixed"));
-                        ui.end_row();
-                    }
-                    for (k, n) in fixed {
-                        ui.label(RichText::new(*n).size(12.5));
-                        ui.label(RichText::new(*k).monospace().size(12.0).color(TEXT2));
-                        ui.end_row();
-                    }
-                });
-            });
-            ui.add_space(6.0);
-            if ui.button("Reset to defaults").clicked() {
-                self.keymap.reset();
-                let _ = self.keymap.save();
-            }
-            ui.add_space(4.0);
-        });
-        if !open && !(binding && ctx.input(|i| i.key_pressed(egui::Key::Escape))) {
-            self.keys_open = false;
-            self.binding = None;
         }
     }
 
@@ -7971,6 +7385,7 @@ impl eframe::App for App {
     /// A caption still being typed is not saved until its field loses focus: save it when the window closes.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.commit();
+        self.finish_jobs();
         crate::saver::at_exit();
     }
 
@@ -8006,24 +7421,25 @@ impl eframe::App for App {
         let side = |fill| egui::Frame::new().fill(fill).stroke(Stroke::new(1.0, BORDER));
         let pad = |fill, x: i8, y: i8| egui::Frame::new().fill(fill).inner_margin(egui::Margin::symmetric(x, y));
 
-        egui::Panel::top("top").exact_size(48.0).frame(pad(PANEL, 16, 0)).show(ui, |ui| self.top_bar(ui));
+        egui::Panel::top("top").exact_size(TOP_H).frame(pad(PANEL, 16, 0)).show(ui, |ui| self.top_bar(ui));
+        let panels = !self.menu.bare;
         match self.module {
             Module::Cull => {
-                egui::Panel::right("cull_right").exact_size(280.0).resizable(false).frame(pad(PANEL, 16, 16)).show(ui, |ui| self.cull_panel(ui));
+                if panels { egui::Panel::right("cull_right").exact_size(280.0).resizable(false).frame(pad(PANEL, 16, 16)).show(ui, |ui| self.cull_panel(ui)); }
                 egui::CentralPanel::default().frame(egui::Frame::new().fill(CANVAS)).show(ui, |ui| {
-                    egui::Panel::bottom("cull_strip").exact_size(84.0).frame(pad(BAR, 12, 10)).show(ui, |ui| self.filmstrip(ui));
+                    if panels { egui::Panel::bottom("cull_strip").exact_size(84.0).frame(pad(BAR, 12, 10)).show(ui, |ui| self.filmstrip(ui)); }
                     egui::CentralPanel::default().frame(egui::Frame::new().fill(CANVAS)).show(ui, |ui| self.cull_view(ui));
                 });
             }
             Module::Scan => self.scan_module(ui),
             Module::Library => {
-                egui::Panel::left("lib_left").exact_size(260.0).resizable(false).frame(pad(PANEL, 12, 16)).show(ui, |ui| self.library_left(ui));
-                egui::Panel::right("lib_right").exact_size(320.0).resizable(false).frame(pad(PANEL, 16, 16)).show(ui, |ui| {
+                if panels { egui::Panel::left("lib_left").exact_size(260.0).resizable(false).frame(pad(PANEL, 12, 16)).show(ui, |ui| self.library_left(ui)); }
+                if panels { egui::Panel::right("lib_right").exact_size(320.0).resizable(false).frame(pad(PANEL, 16, 16)).show(ui, |ui| {
                     egui::ScrollArea::vertical().id_salt("lib_info").auto_shrink([false, false]).show(ui, |ui| {
                         self.library_info(ui);
                         self.roll_panel(ui);
                     });
-                });
+                }); }
                 egui::CentralPanel::default().frame(egui::Frame::new().fill(BG)).show(ui, |ui| {
                     if !self.files.is_empty() { egui::Panel::top("lib_tools").exact_size(48.0).frame(pad(BG, 16, 0)).show(ui, |ui| self.library_toolbar(ui)); }
                     egui::CentralPanel::default().frame(pad(BG, 16, 16)).show(ui, |ui| self.library_grid(ui));
@@ -8031,23 +7447,23 @@ impl eframe::App for App {
             }
             m => {
                 let neg = m == Module::Negative;
-                egui::Panel::left("left").exact_size(260.0).resizable(false)
+                if panels { egui::Panel::left("left").exact_size(260.0).resizable(false)
                     .frame(if neg { side(PANEL) } else { pad(PANEL, 12, 16) })
-                    .show(ui, |ui| if neg { self.negative_left(ui) } else { self.develop_left(ui) });
+                    .show(ui, |ui| if neg { self.negative_left(ui) } else { self.develop_left(ui) }); }
                 // With no frame open the controls would edit nothing, so they are shown dimmed.
                 let open = self.current.is_some();
-                egui::Panel::right("right").exact_size(RIGHT_W).resizable(false).frame(side(PANEL)).show(ui, |ui| {
+                if panels { egui::Panel::right("right").exact_size(RIGHT_W).resizable(false).frame(side(PANEL)).show(ui, |ui| {
                     egui::Panel::bottom("right_footer").frame(pad(PANEL, 16, 10)).show(ui, |ui| ui.add_enabled_ui(open, |ui| if neg { self.negative_footer(ui) } else { self.develop_footer(ui) }));
                     egui::Panel::top("hist").frame(pad(PANEL, 16, 12)).show(ui, |ui| self.histogram_block(ui));
                     egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| ui.add_enabled_ui(open, |ui| if neg { self.negative_right(ui) } else { self.develop_right(ui) }));
-                });
+                }); }
                 if !neg && self.curve_big {
                     self.curve_window(&ctx);
                 }
                 self.refresh_render(&ctx);
                 egui::CentralPanel::default().frame(egui::Frame::new().fill(CANVAS)).show(ui, |ui| {
-                    egui::Panel::top("tools").exact_size(44.0).frame(pad(BAR, 12, 0)).show(ui, |ui| self.canvas_toolbar(ui));
-                    egui::Panel::bottom("strip").exact_size(84.0).frame(pad(BAR, 12, 10)).show(ui, |ui| self.filmstrip(ui));
+                    if panels { egui::Panel::top("tools").exact_size(44.0).frame(pad(BAR, 12, 0)).show(ui, |ui| self.canvas_toolbar(ui)); }
+                    if panels { egui::Panel::bottom("strip").exact_size(84.0).frame(pad(BAR, 12, 10)).show(ui, |ui| self.filmstrip(ui)); }
                     egui::CentralPanel::default().frame(egui::Frame::new().fill(CANVAS)).show(ui, |ui| self.image_view(ui));
                 });
             }
@@ -8059,6 +7475,7 @@ impl eframe::App for App {
         self.geotag_window(&ctx);
         self.keys_window(&ctx);
         self.settings_window(&ctx);
+        self.menu_windows(&ctx);
         // One history step (and one sidecar write) per caption, not per keystroke.
         if !ctx.input(|i| i.pointer.any_down()) && !ctx.memory(|m| m.has_focus(egui::Id::NULL.with("caption"))) {
             self.commit();
