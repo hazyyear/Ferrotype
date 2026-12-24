@@ -1,13 +1,13 @@
 //! The geometry resample (crop, straighten, perspective, scale, flip, lens distortion) 64 pixels at a time.
 //!
 //! `resample_plain` works out one pixel after the other: where it comes from in the source (`Mapper::map`),
-//! then the four source pixels around that place, blended (`bilinear`). Here the same arithmetic runs for a
+//! then the sixteen source pixels around that place, blended (`cubic`). Here the same arithmetic runs for a
 //! block of pixels step by step, each step a plain loop over the block that the compiler turns into SIMD:
 //! where the pixels come from, which source pixels and weights that means, the source pixels fetched (four
 //! values at a time, the fourth one unused), and the blend. Each value is worked out by the same operations in
 //! the same order, so the picture is the same bit for bit (the tests compare the two).
 
-use super::{LensMap, Mapper};
+use super::{LensMap, Mapper, cubic_limits, cubic_weights};
 use super::tone_block::Build;
 use image::Rgb32FImage;
 use rayon::prelude::*;
@@ -59,7 +59,7 @@ fn row_plain(raw: &[f32], size: (usize, usize), m: &Mapper, at: &Place, oy: usiz
 }
 
 /// Where a block of pixels comes from, worked out before the pixels are fetched: the source positions, and
-/// for each the four source pixels around it and their weights.
+/// for each the source pixels around it and their weights.
 struct Block {
     x: Lanes,
     y: Lanes,
@@ -69,21 +69,21 @@ struct Block {
     places: Places,
 }
 
-/// For a block of source positions: where the four pixels around each start in the source, the weights (each
-/// four times over, one for each value of a pixel), and whether the position is in the picture at all (all bits
-/// set) or comes out black (none).
+/// For a block of source positions: the pixel up and to the left of each, the weights of the four columns and four
+/// rows of pixels around it, whether the position is in the picture at all (all bits set) or comes out black
+/// (none), and two places to have the processor read ahead.
 struct Places {
-    at: [[u32; B]; 4],
-    ux: Quads,
-    wx: Quads,
-    uy: Quads,
-    wy: Quads,
-    keep: [[u32; 4]; B],
+    x0: [i32; B],
+    y0: [i32; B],
+    wx: [Lanes; 4],
+    wy: [Lanes; 4],
+    keep: [u32; B],
+    ahead: [[u32; B]; 2],
 }
 
 impl Places {
     fn new() -> Places {
-        Places { at: [[0; B]; 4], ux: [[0.0; 4]; B], wx: [[0.0; 4]; B], uy: [[0.0; 4]; B], wy: [[0.0; 4]; B], keep: [[0; 4]; B] }
+        Places { x0: [0; B], y0: [0; B], wx: [[0.0; B]; 4], wy: [[0.0; B]; 4], keep: [0; B], ahead: [[0; B]; 2] }
     }
 }
 
@@ -109,7 +109,7 @@ fn row_body(raw: &[f32], (w, h): (usize, usize), m: &Mapper, at: &Place, oy: usi
             prepare(m, (w, h), at, fy, &mut next, b + 1);
             ask_for(raw, &next.places);
         }
-        blend(raw, &now.places, &mut v);
+        blend(raw, (w, h), &now.places, &mut v);
         // Lateral chromatic aberration: red and blue are sampled a little further in or out.
         if tca && (0..n).any(|l| now.sr[l] != 1.0 || now.sb[l] != 1.0) {
             for (red, channel) in [(true, 0), (false, 2)] {
@@ -123,7 +123,7 @@ fn row_body(raw: &[f32], (w, h): (usize, usize), m: &Mapper, at: &Place, oy: usi
                 // the picture's edge.
                 place(w, h, f32::INFINITY, &cx, &cy, &mut other);
                 other.keep = now.places.keep;
-                blend(raw, &other, &mut t);
+                blend(raw, (w, h), &other, &mut t);
                 for l in 0..B {
                     if now.sr[l] != 1.0 || now.sb[l] != 1.0 {
                         v[l][channel] = t[l][channel];
@@ -219,37 +219,34 @@ pub(super) fn hold(v: f32, max: f32) -> f32 {
     if v < 0.0 { 0.0 } else if v > max { max } else { v }
 }
 
-/// The first half of `bilinear` for a block of positions: which pixels, and their weights. The picture's last
-/// pixels reach `slack` further out.
+/// The first half of `cubic` for a block of positions: which pixels, and their weights. The picture's last pixels
+/// reach `slack` further out.
 #[inline(always)]
 fn place(w: usize, h: usize, slack: f32, x: &Lanes, y: &Lanes, p: &mut Places) {
     let (wmax, hmax) = ((w - 1) as f32, (h - 1) as f32);
     let (wi, hi) = (w as i32, h as i32);
-    let (mut fx, mut fy, mut keep) = ([0f32; B], [0f32; B], [0u32; B]);
+    let (mut fx, mut fy) = ([0f32; B], [0f32; B]);
     for l in 0..B {
         let (px, py) = (x[l], y[l]);
         let inside = !(px < -slack || py < -slack || px > wmax + slack || py > hmax + slack);
         let (px, py) = (hold(px, wmax), hold(py, hmax));
-        // NaN gets past that test, as it does in `bilinear`, where `as u32` then makes 0 of it.
+        // NaN gets past that test, as it does in `resample_plain`, where `as u32` then makes 0 of it.
         let tx = if inside && px == px { px } else { 0.0 };
         let ty = if inside && py == py { py } else { 0.0 };
         // SAFETY: both are between 0 and the picture's size less one, which fits (checked in `run_with`).
         let (x0, y0) = unsafe { (tx.to_int_unchecked::<i32>(), ty.to_int_unchecked::<i32>()) };
-        let (x1, y1) = ((x0 + 1).min(wi - 1), (y0 + 1).min(hi - 1));
         fx[l] = px - x0 as f32;
         fy[l] = py - y0 as f32;
-        p.at[0][l] = ((y0 * wi + x0) * 3) as u32;
-        p.at[1][l] = ((y0 * wi + x1) * 3) as u32;
-        p.at[2][l] = ((y1 * wi + x0) * 3) as u32;
-        p.at[3][l] = ((y1 * wi + x1) * 3) as u32;
-        keep[l] = if inside { u32::MAX } else { 0 };
+        (p.x0[l], p.y0[l]) = (x0, y0);
+        p.ahead[0][l] = ((y0 * wi + x0) * 3) as u32;
+        p.ahead[1][l] = (((y0 + 2).min(hi - 1) * wi + x0) * 3) as u32;
+        p.keep[l] = if inside { u32::MAX } else { 0 };
     }
-    for l in 0..B {
-        p.ux[l] = [1.0 - fx[l]; 4];
-        p.wx[l] = [fx[l]; 4];
-        p.uy[l] = [1.0 - fy[l]; 4];
-        p.wy[l] = [fy[l]; 4];
-        p.keep[l] = [keep[l]; 4];
+    for (f, w) in [(&fx, &mut p.wx), (&fy, &mut p.wy)] {
+        let [w0, w1, w2, w3] = w;
+        for l in 0..B {
+            [w0[l], w1[l], w2[l], w3[l]] = cubic_weights(f[l]);
+        }
     }
 }
 
@@ -259,8 +256,9 @@ fn ask_for(raw: &[f32], p: &Places) {
     #[cfg(target_arch = "x86_64")]
     {
         use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-        // The upper and the lower row of pixels, one request for every few pixels (a cache line holds five).
-        for row in [&p.at[0], &p.at[2]] {
+        // Two of the four rows of pixels (the others were read for the output row before), one request for every few
+        // pixels (a cache line holds five).
+        for row in &p.ahead {
             for l in (0..B).step_by(4) {
                 // SAFETY: a prefetch reads nothing and cannot fault; the address is inside `raw` anyway.
                 unsafe { _mm_prefetch::<_MM_HINT_T0>(raw.as_ptr().wrapping_add(row[l] as usize) as *const i8) };
@@ -268,7 +266,7 @@ fn ask_for(raw: &[f32], p: &Places) {
         }
     }
     #[cfg(target_arch = "aarch64")]
-    for row in [&p.at[0], &p.at[2]] {
+    for row in &p.ahead {
         // Apple's cache lines hold 128 bytes (ten pixels), so one request for every eight pixels.
         for l in (0..B).step_by(8) {
             let a = raw.as_ptr().wrapping_add(row[l] as usize);
@@ -280,28 +278,51 @@ fn ask_for(raw: &[f32], p: &Places) {
     let _ = (raw, p);
 }
 
-/// The second half of `bilinear`: the pixels fetched and blended. Red, green and blue are the first three
-/// values of each of `out`.
+/// The second half of `cubic`: the pixels fetched and blended. Red, green and blue are the first three values of
+/// each of `out`.
 #[inline(always)]
-fn blend(raw: &[f32], p: &Places, out: &mut Quads) {
-    // The pixels themselves: three values and whatever follows them (nothing after the picture's last pixel).
-    let mut taps = [[[0f32; 4]; B]; 4];
-    for (taps, at) in taps.iter_mut().zip(&p.at) {
-        for l in 0..B {
-            let i = at[l] as usize;
-            taps[l] = match raw.get(i..i + 4) {
-                Some(s) => [s[0], s[1], s[2], s[3]],
-                None => [raw[i], raw[i + 1], raw[i + 2], 0.0],
-            };
+fn blend(raw: &[f32], (w, h): (usize, usize), p: &Places, out: &mut Quads) {
+    let (wi, hi) = (w as i32, h as i32);
+    for l in 0..B {
+        let (x0, y0) = (p.x0[l], p.y0[l]);
+        // The pixels themselves: four rows of four pixels' values as they lie in the picture, and one value more.
+        let first = ((y0 - 1) * wi + x0 - 1) * 3;
+        let mut edge = [[0f32; 13]; 4];
+        let inside = x0 >= 1 && y0 >= 1 && x0 + 3 < wi && y0 + 2 < hi;
+        let rows: [&[f32; 13]; 4] = match if inside { raw.get(first as usize..first as usize + 9 * w + 13) } else { None } {
+            Some(near) => std::array::from_fn(|j| near[j * 3 * w..].first_chunk().expect("sliced to hold them")),
+            None => {
+                for (j, row) in edge.iter_mut().enumerate() {
+                    for i in 0..4 {
+                        let at = (((y0 + j as i32 - 1).clamp(0, hi - 1) * wi + (x0 + i as i32 - 1).clamp(0, wi - 1)) * 3) as usize;
+                        row[i * 3..i * 3 + 3].copy_from_slice(&raw[at..at + 3]);
+                    }
+                }
+                edge.each_ref()
+            }
+        };
+        let (wx, wy) = ([p.wx[0][l], p.wx[1][l], p.wx[2][l], p.wx[3][l]], [p.wy[0][l], p.wy[1][l], p.wy[2][l], p.wy[3][l]]);
+        // Down the four columns, then across them.
+        let mut col = [0f32; 13];
+        for k in 0..12 {
+            col[k] = rows[0][k] * wy[0] + rows[1][k] * wy[1] + rows[2][k] * wy[2] + rows[3][k] * wy[3];
         }
-    }
-    let [a, b, c, d] = &taps;
-    let (a, b, c, d) = (a.as_flattened(), b.as_flattened(), c.as_flattened(), d.as_flattened());
-    let (ux, wx, uy, wy, keep) = (p.ux.as_flattened(), p.wx.as_flattened(), p.uy.as_flattened(), p.wy.as_flattened(), p.keep.as_flattened());
-    let out = out.as_flattened_mut();
-    for j in 0..4 * B {
-        let v = (a[j] * ux[j] + b[j] * wx[j]) * uy[j] + (c[j] * ux[j] + d[j] * wx[j]) * wy[j];
-        out[j] = f32::from_bits(v.to_bits() & keep[j]);
+        let quad = |r: &[f32; 13], i: usize| [r[i], r[i + 1], r[i + 2], r[i + 3]];
+        let (a, b, c, d) = (quad(&col, 0), quad(&col, 3), quad(&col, 6), quad(&col, 9));
+        let mut lo = quad(rows[1], 3);
+        let mut hi = lo;
+        for t in [quad(rows[1], 6), quad(rows[2], 3), quad(rows[2], 6)] {
+            for k in 0..4 {
+                lo[k] = if t[k] < lo[k] { t[k] } else { lo[k] };
+                hi[k] = if t[k] > hi[k] { t[k] } else { hi[k] };
+            }
+        }
+        for k in 0..4 {
+            let v = a[k] * wx[0] + b[k] * wx[1] + c[k] * wx[2] + d[k] * wx[3];
+            let (least, most) = cubic_limits(lo[k], hi[k]);
+            let v = if v < least { least } else if v > most { most } else { v };
+            out[l][k] = f32::from_bits(v.to_bits() & p.keep[l]);
+        }
     }
 }
 
@@ -425,6 +446,21 @@ mod tests {
                 assert!(px.0.iter().all(|v| (v - 0.5).abs() < 1e-3), "{:?} with flip {}, turn {}, lens {}", px.0, p.flip_h, p.t_rot, p.lens);
             }
         }
+    }
+
+    #[test]
+    fn a_small_turn_keeps_the_fine_detail_and_draws_no_rings() {
+        // Waves four pixels long, turned by two degrees: mixing four pixels keeps 82% of their height, on average.
+        let wave = |x: f32| 0.4 + 0.2 * (x * std::f32::consts::FRAC_PI_2).sin();
+        let src = Rgb32FImage::from_fn(400, 300, |x, _| image::Rgb([wave(x as f32); 3]));
+        let out = super::super::geometry(&src, &Params { t_rot: 2.0, ..Default::default() });
+        let inner: Vec<f32> = (100..200).flat_map(|y| (100..300).map(move |x| (x, y))).map(|(x, y)| out.get_pixel(x, y).0[1]).collect();
+        let height = (inner.iter().map(|v| (v - 0.4).powi(2)).sum::<f32>() / inner.len() as f32).sqrt() / (0.2 * std::f32::consts::FRAC_1_SQRT_2);
+        assert!((0.9..1.02).contains(&height), "{height}");
+        // A lamp far past white next to black: nothing below black, and no more than a quarter over.
+        let lamp = Rgb32FImage::from_fn(400, 300, |x, _| image::Rgb([if (180..220).contains(&x) { 5.0 } else { 0.0 }; 3]));
+        let out = super::super::geometry(&lamp, &Params { t_rot: 2.0, ..Default::default() });
+        assert!(out.iter().all(|v| (0.0..=6.25).contains(v)));
     }
 
     #[test]

@@ -222,7 +222,7 @@ pub(crate) fn warp(img: &Rgb32FImage, hm: &[[f64; 3]; 3]) -> Rgb32FImage {
             let (xf, yf) = (x as f64, y as f64);
             let z = inv[2][0] * xf + inv[2][1] * yf + inv[2][2];
             let (sx, sy) = ((inv[0][0] * xf + inv[0][1] * yf + inv[0][2]) / z, (inv[1][0] * xf + inv[1][1] * yf + inv[1][2]) / z);
-            let v = crate::develop::bilinear(img, (sx as f32).clamp(0.0, (w - 1) as f32), (sy as f32).clamp(0.0, (h - 1) as f32));
+            let v = crate::develop::cubic(img, (sx as f32).clamp(0.0, (w - 1) as f32), (sy as f32).clamp(0.0, (h - 1) as f32));
             *px = v;
         }
     });

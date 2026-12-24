@@ -1457,6 +1457,44 @@ pub fn bilinear(img: &Rgb32FImage, x: f32, y: f32) -> [f32; 3] {
     [0, 1, 2].map(|i| (a[i] * (1.0 - fx) + b[i] * fx) * (1.0 - fy) + (c[i] * (1.0 - fx) + d[i] * fx) * fy)
 }
 
+/// How much the four pixels in a row around a place `f` of the way from the second to the third count
+/// (Catmull-Rom). On a pixel (`f` = 0) it is that pixel alone.
+#[inline(always)]
+fn cubic_weights(f: f32) -> [f32; 4] {
+    [((2.0 - f) * f - 1.0) * f * 0.5, ((3.0 * f - 5.0) * f * f + 2.0) * 0.5, ((4.0 - 3.0 * f) * f + 1.0) * f * 0.5, (f - 1.0) * f * f * 0.5]
+}
+
+/// The limits for a value sampled between four pixels, `lo` and `hi` the least and greatest of them: past them by
+/// no more than a quarter of their difference, or the sampling would draw dark rings around lamps, and not below
+/// zero unless the photo is there already (a colour outside sRGB).
+#[inline(always)]
+fn cubic_limits(lo: f32, hi: f32) -> (f32, f32) {
+    let room = (hi - lo) * 0.25;
+    let (under, floor) = (lo - room, if lo < 0.0 { lo } else { 0.0 });
+    (if under > floor { under } else { floor }, hi + room)
+}
+
+/// The picture at (x, y), which must be inside it, from the sixteen pixels around: `bilinear` mixes only four, which
+/// softens a photo that is turned a little or has its lens corrected.
+pub fn cubic(img: &Rgb32FImage, x: f32, y: f32) -> [f32; 3] {
+    let (w, h) = (img.width() as i64, img.height() as i64);
+    let (x0, y0) = (x as u32 as i64, y as u32 as i64);
+    let (wx, wy) = (cubic_weights(x - x0 as f32), cubic_weights(y - y0 as f32));
+    let raw = img.as_raw();
+    let tap = |i: i64, j: i64, c: usize| raw[(((y0 + j - 1).clamp(0, h - 1) * w + (x0 + i - 1).clamp(0, w - 1)) * 3) as usize + c];
+    [0, 1, 2].map(|c| {
+        let column = |i: i64| tap(i, 0, c) * wy[0] + tap(i, 1, c) * wy[1] + tap(i, 2, c) * wy[2] + tap(i, 3, c) * wy[3];
+        let v = column(0) * wx[0] + column(1) * wx[1] + column(2) * wx[2] + column(3) * wx[3];
+        let (mut lo, mut hi) = (tap(1, 1, c), tap(1, 1, c));
+        for t in [tap(2, 1, c), tap(1, 2, c), tap(2, 2, c)] {
+            lo = if t < lo { t } else { lo };
+            hi = if t > hi { t } else { hi };
+        }
+        let (least, most) = cubic_limits(lo, hi);
+        if v < least { least } else if v > most { most } else { v }
+    })
+}
+
 /// A part of the output to render, for 1:1 zoom: x, y, width, height in output pixels.
 pub type Window = [u32; 4];
 
@@ -1755,9 +1793,9 @@ fn reshape(src: &Rgb32FImage, p: &Params, win: Option<Window>) -> Rgb32FImage {
 fn resample_plain(src: &Rgb32FImage, m: &Mapper, at: &resample::Place, out: &mut Rgb32FImage) {
     let (w, h) = src.dimensions();
     let ow = out.width();
-    // `bilinear`, with the picture's last pixels reaching `slack` further out.
+    // `cubic`, with the picture's last pixels reaching `slack` further out.
     let inside = |x: f32, y: f32| !(x < -m.slack || y < -m.slack || x > (w - 1) as f32 + m.slack || y > (h - 1) as f32 + m.slack);
-    let sample = |x: f32, y: f32| bilinear(src, resample::hold(x, (w - 1) as f32), resample::hold(y, (h - 1) as f32));
+    let sample = |x: f32, y: f32| cubic(src, resample::hold(x, (w - 1) as f32), resample::hold(y, (h - 1) as f32));
     out.par_chunks_mut(ow as usize * 3).enumerate().for_each(|(oy, row)| {
         for ox in 0..ow as usize {
             let (x, y, sr, sb, gain) = m.map((ox as u32 + at.x0) as f32 + at.dx, (oy as u32 + at.y0) as f32 + at.dy);
