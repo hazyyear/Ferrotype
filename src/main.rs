@@ -1430,6 +1430,26 @@ mod tests {
     }
 
     #[test]
+    fn a_contact_sheet_never_replaces_a_photo() {
+        let dir = std::env::temp_dir().join(format!("ferrotype-sheet-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in ["a.png", "b.png"] {
+            image::RgbImage::from_pixel(8, 8, image::Rgb([90; 3])).save(dir.join(n)).unwrap();
+        }
+        let sheet = |out: &str| cli_contact(&["--out".into(), dir.join(out).display().to_string(), dir.join("a.png").display().to_string()]);
+        let photo = std::fs::read(dir.join("a.png")).unwrap();
+        assert!(matches!(sheet("a.png"), Err(Stop::Failed(e)) if e.contains("one of your photos")));
+        // Not on this sheet, but it has edits: a photo all the same.
+        write_params(&dir.join("b.png"), &Params { rating: 4, ..Default::default() }).unwrap();
+        assert!(sheet("b.png").is_err());
+        assert_eq!(std::fs::read(dir.join("a.png")).unwrap(), photo);
+        assert_eq!(std::fs::read(dir.join("b.png")).unwrap(), photo);
+        std::fs::write(dir.join("sheet.jpg"), "last time's").unwrap();
+        assert!(sheet("sheet.jpg").is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn rejecting_the_jpeg_of_a_pair_leaves_the_raw_alone() {
         let dir = std::env::temp_dir().join(format!("ferrotype-pair-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1732,9 +1752,15 @@ fn cli_contact(args: &[String]) -> Result<(), Stop> {
         return Err(missing("contact", "photos"));
     }
     let files = photos_named(&files)?;
-    // An --out you name is yours to replace; the default never replaces an earlier sheet (contact-2.jpg…).
+    // An --out you name is yours to replace, unless it is a photo; the default never replaces an earlier sheet
+    // (contact-2.jpg…).
     let (out, new) = match out {
         Some(o) => {
+            if let Ok(real) = o.canonicalize()
+                && (sidecar(&o).exists() || files.iter().any(|f| load::copy_of(f).as_ref().unwrap_or(f).canonicalize().is_ok_and(|f| f == real)))
+            {
+                return Err(format!("{} is one of your photos: choose another name for the sheet", o.display()).into());
+            }
             if let Some(d) = o.parent().filter(|d| !d.as_os_str().is_empty()) {
                 std::fs::create_dir_all(d).map_err(|e| format!("{}: {}", d.display(), saver::why(&e)))?;
             }

@@ -59,7 +59,7 @@ pub fn load(path: &Path) -> Result<Rgb32FImage, String> {
 }
 
 fn unreadable(e: std::io::Error) -> String {
-    if e.kind() == std::io::ErrorKind::NotFound { "the file isn't there any more".into() } else { e.to_string() }
+    if e.kind() == std::io::ErrorKind::NotFound { "the file isn't there".into() } else { e.to_string() }
 }
 
 /// A decoder's complaint, after what it means.
@@ -83,6 +83,8 @@ fn picture_error(e: image::ImageError) -> String {
         Decoding(e) => damaged(e),
         IoError(e) => unreadable(e),
         Unsupported(e) if matches!(e.format_hint(), image::error::ImageFormatHint::Unknown | image::error::ImageFormatHint::PathExtension(_)) => damaged("no picture found in it"),
+        // Palette, Lab, 32-bit float greyscale and a few more.
+        Unsupported(e) if matches!(e.format_hint(), image::error::ImageFormatHint::Exact(image::ImageFormat::Tiff)) => "this kind of TIFF isn't supported yet: save it again as 8 or 16 bit RGB or greyscale".into(),
         e => e.to_string(),
     }
 }
