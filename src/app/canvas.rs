@@ -850,7 +850,7 @@ impl App {
             return;
         }
         let (full, tx, ctx) = (ph.full.clone(), self.tx.clone(), ui.ctx().clone());
-        let analyse = (key.p.neg.enabled && key.p.neg.levels.is_none()).then(|| ph.preview.clone());
+        let analyse = (key.p.neg.enabled && (key.p.neg.levels.is_none() || key.p.neg.base.is_none())).then(|| ph.preview.clone());
         let (cache, printer) = (self.caches[2].clone(), self.printer.clone());
         if let Some(z) = &mut self.zoom {
             z.busy = true;
@@ -862,7 +862,7 @@ impl App {
                 if let Some(pv) = analyse {
                     // A window can't be analysed on its own: use the whole frame's film base and levels.
                     let (b, l) = negative::analyse(&develop::geometry(&pv, &p), &p.neg);
-                    (p.neg.base, p.neg.levels) = (Some(b), Some(l));
+                    (p.neg.base, p.neg.levels) = (Some(b), Some(p.neg.levels.unwrap_or(l)));
                 }
                 let whole = develop::output_size(full.width(), full.height(), &p);
                 let finish = |out: &Rgb32FImage| {
