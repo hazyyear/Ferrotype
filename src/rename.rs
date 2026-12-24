@@ -81,7 +81,11 @@ fn list(dir: &Path) -> Listing {
 fn companions(listing: &Listing, a: &Path, b: &Path) -> Vec<(PathBuf, PathBuf)> {
     let prefix = format!("{}.", a.file_name().unwrap_or_default().to_string_lossy());
     let new = b.file_name().unwrap_or_default().to_string_lossy();
-    listing.iter().filter_map(|(n, path)| Some((path.clone(), b.with_file_name(format!("{new}.{}", n.strip_prefix(&prefix)?))))).collect()
+    let named: Vec<(&str, &PathBuf)> = listing.iter().filter_map(|(n, path)| Some((n.strip_prefix(&prefix)?, path))).collect();
+    // `IMG_1.NEF.jpg` beside `IMG_1.NEF` is a photo of its own, with companions of its own.
+    let photos: Vec<&str> = named.iter().map(|n| n.0).filter(|n| crate::load::is_supported(Path::new(&format!("{prefix}{n}")))).collect();
+    let another = |n: &str| photos.iter().any(|p| n.strip_prefix(p).is_some_and(|rest| rest.is_empty() || rest.starts_with('.')));
+    named.iter().filter(|(n, _)| !another(n)).map(|(n, path)| (path.to_path_buf(), b.with_file_name(format!("{new}.{n}")))).collect()
 }
 
 /// `plan`, with what came to belong to its photos after it was made: a rating given or a virtual copy made since the
@@ -132,7 +136,12 @@ pub fn apply(plan: &[(PathBuf, PathBuf)]) -> Result<usize, String> {
             None => std::fs::remove_file(log),
         };
     };
-    for dir in folders(plan.iter().map(|(a, _)| a.as_path())) {
+    let dirs = folders(plan.iter().map(|(a, _)| a.as_path()));
+    // Its list is all that tells which file is which.
+    if !halfway(&dirs).is_empty() {
+        return Err("an earlier rename here was cut short. Undo last rename, under File, first".into());
+    }
+    for dir in dirs {
         let log = dir.join(LOG);
         lists.push((log.clone(), std::fs::read(&log).ok()));
         if let Err(e) = crate::write_atomic(&log, text.as_bytes()) {
@@ -140,7 +149,8 @@ pub fn apply(plan: &[(PathBuf, PathBuf)]) -> Result<usize, String> {
             return Err(format!("could not save the undo list: {}", crate::saver::why(&e)));
         }
     }
-    let n = move_all(plan).inspect_err(|_| put_back(&lists))?;
+    // (When some could not go back the list stays: it is how they still can.)
+    let n = move_all(plan).inspect_err(|_| if plan.iter().all(|(a, _)| a.exists()) { put_back(&lists) })?;
     follow(plan);
     Ok(n)
 }
@@ -217,25 +227,40 @@ fn folders<'a>(files: impl Iterator<Item = &'a Path>) -> std::collections::BTree
     files.map(|f| f.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf()).collect()
 }
 
+/// The names files have halfway through a rename: this, their place in the plan, and numbers of this rename's own.
+const HALFWAY: &str = ".ferrotype-renaming-";
+
+/// Whether some photos of a folder with these files are still halfway through a rename: the power went, or the drive.
+pub fn cut_short(files: &[PathBuf]) -> bool {
+    files.iter().any(|f| f.file_name().is_some_and(|n| n.to_string_lossy().starts_with(HALFWAY)))
+}
+
 fn move_all(plan: &[(PathBuf, PathBuf)]) -> Result<usize, String> {
-    let tmp: Vec<PathBuf> = plan.iter().enumerate().map(|(i, (a, _))| a.with_file_name(format!(".ferrotype-renaming-{i}-{}", std::process::id()))).collect();
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let own = format!("{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let tmp: Vec<PathBuf> = plan.iter().enumerate().map(|(i, (a, _))| a.with_file_name(format!("{HALFWAY}{i}-{own}"))).collect();
+    // All of them or none: a roll with half its names changed would be known by the wrong ones everywhere.
+    let put_back = |e: String| {
+        let left = tmp.iter().zip(plan).filter(|(t, (a, _))| std::fs::rename(t, a).is_err() && !a.exists()).count();
+        if left == 0 { e } else { format!("{e}. {left} files could not be put back: Undo last rename does it once the folder can be written again") }
+    };
     for (i, (a, _)) in plan.iter().enumerate() {
-        if let Err(e) = std::fs::rename(a, &tmp[i]) {
-            // Put back what already moved.
-            for (j, (b, _)) in plan.iter().enumerate().take(i) {
-                let _ = std::fs::rename(&tmp[j], b);
-            }
-            return Err(format!("{}: {e}", a.display()));
-        }
+        std::fs::rename(a, &tmp[i]).map_err(|e| put_back(format!("{}: {e}", a.display())))?;
     }
-    let mut failed = vec![];
     for (i, (_, b)) in plan.iter().enumerate() {
         if let Err(e) = std::fs::rename(&tmp[i], b) {
-            let _ = std::fs::rename(&tmp[i], &plan[i].0);
-            failed.push(format!("{}: {e}", b.display()));
+            for (t, (_, b)) in tmp.iter().zip(plan).take(i) {
+                let _ = std::fs::rename(b, t);
+            }
+            return Err(put_back(format!("{}: {e}", b.display())));
         }
     }
-    if failed.is_empty() { Ok(plan.len()) } else { Err(failed.join("; ")) }
+    Ok(plan.len())
+}
+
+/// Files a rename in `dirs` left halfway, by their place in its plan.
+fn halfway(dirs: &std::collections::BTreeSet<PathBuf>) -> std::collections::HashMap<usize, PathBuf> {
+    dirs.iter().flat_map(|d| list(d)).filter_map(|(n, path)| Some((n.strip_prefix(HALFWAY)?.split('-').next()?.parse().ok()?, path))).collect()
 }
 
 /// Whether `dir` has a rename that can be undone.
@@ -248,7 +273,14 @@ pub fn undo(dir: &Path) -> Result<usize, String> {
     crate::saver::settle_folder(dir)?;
     let text = std::fs::read_to_string(dir.join(LOG)).map_err(|_| "nothing to undo".to_string())?;
     let log: Vec<(String, String)> = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-    let log: Vec<(PathBuf, PathBuf)> = log.into_iter().rev().map(|(a, b)| (PathBuf::from(b), PathBuf::from(a))).collect();
+    // A rename that was cut short left files under the names they have on the way. When the first is one of them,
+    // none had its new name yet.
+    let half = halfway(&folders(log.iter().map(|l| Path::new(&l.0))));
+    let early = half.contains_key(&0);
+    let log: Vec<(PathBuf, PathBuf)> = log.into_iter().enumerate().rev().filter_map(|(i, (a, b))| {
+        let from = half.get(&i).cloned().or((!early).then(|| b.into()))?;
+        Some((from, PathBuf::from(a)))
+    }).collect();
     let mut back: Vec<(PathBuf, PathBuf)> = log.iter().filter(|(from, _)| from.exists()).cloned().collect();
     // The folder itself was moved or renamed since (or its drive has another letter): look for the files in it.
     if back.is_empty() && folders(log.iter().map(|l| l.0.as_path())).len() == 1 {
@@ -347,6 +379,72 @@ mod tests {
     }
 
     #[test]
+    fn a_rename_that_fails_halfway_leaves_every_name_as_it_was() {
+        let dir = std::env::temp_dir().join(format!("ferrotype-rename-half-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["A.jpg", "B.jpg", "C.jpg"] {
+            std::fs::write(dir.join(f), f).unwrap();
+        }
+        // The second name is longer than a file's name can be, which shows only when the files have begun to move.
+        let to = |n: &str| dir.join(n);
+        let plan = vec![(to("A.jpg"), to("1.jpg")), (to("B.jpg"), to(&"x".repeat(300))), (to("C.jpg"), to("A.jpg"))];
+        assert!(apply(&plan).is_err());
+        for f in ["A.jpg", "B.jpg", "C.jpg"] {
+            assert_eq!(std::fs::read_to_string(dir.join(f)).unwrap_or_default(), f);
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3, "and nothing else is left behind");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_rename_cut_short_can_be_undone() {
+        let dir = std::env::temp_dir().join(format!("ferrotype-rename-cut-{}", std::process::id()));
+        let names = ["A.jpg", "B.jpg", "B.jpg.ferrotype.json", "C.jpg"];
+        // Every file takes the name of the next one.
+        let plan: Vec<(PathBuf, PathBuf)> = [("A.jpg", "B.jpg"), ("B.jpg", "C.jpg"), ("B.jpg.ferrotype.json", "C.jpg.ferrotype.json"), ("C.jpg", "D.jpg")].map(|(a, b)| (dir.join(a), dir.join(b))).into();
+        // The power goes after each of the eight steps.
+        for stop in 1..8 {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            for f in names {
+                std::fs::write(dir.join(f), f).unwrap();
+            }
+            std::fs::write(dir.join(LOG), serde_json::to_string(&plan).unwrap()).unwrap();
+            let tmp = |i: usize| dir.join(format!("{HALFWAY}{i}-1-0"));
+            for k in 0..stop {
+                if k < 4 { std::fs::rename(&plan[k].0, tmp(k)) } else { std::fs::rename(tmp(k - 4), &plan[k - 4].1) }.unwrap();
+            }
+            let here: Vec<PathBuf> = list(&dir).into_iter().map(|l| l.1).collect();
+            assert!(cut_short(&here), "after {stop}");
+            assert!(apply(&[(dir.join("D.jpg"), dir.join("E.jpg"))]).is_err(), "not over its list");
+            undo(&dir).unwrap();
+            for f in names {
+                assert_eq!(std::fs::read_to_string(dir.join(f)).unwrap_or_default(), f, "after {stop}");
+            }
+            assert_eq!(list(&dir).len(), 4, "after {stop}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn another_photo_that_begins_with_the_name_is_not_a_companion() {
+        let dir = std::env::temp_dir().join(format!("ferrotype-rename-begins-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A program that exports `A.NEF` as `A.NEF.jpg`: both are photos.
+        for f in ["A.NEF", "A.NEF.jpg", "A.NEF.jpg.ferrotype.json"] {
+            std::fs::write(dir.join(f), f).unwrap();
+        }
+        let one = plan(&[dir.join("A.NEF")], "B", "");
+        assert_eq!(one, [(dir.join("A.NEF"), dir.join("B.NEF"))]);
+        let both = plan(&[dir.join("A.NEF"), dir.join("A.NEF.jpg")], "roll-{n}", "");
+        assert_eq!(apply(&both), Ok(3), "{both:?}");
+        assert_eq!(std::fs::read_to_string(dir.join("roll-002.jpg.ferrotype.json")).unwrap(), "A.NEF.jpg.ferrotype.json");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn renaming_the_jpeg_of_a_pair_leaves_the_raw_xmp() {
         let dir = std::env::temp_dir().join(format!("ferrotype-rename4-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -365,7 +463,7 @@ mod tests {
 
     #[test]
     fn photos_that_differ_only_in_their_ending_do_not_become_a_pair() {
-        let dir = std::env::temp_dir().join(format!("ferrotype-rename5-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ferrotype-rename6-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         for f in ["a.NEF", "a.xmp", "b.DNG", "b.xmp", "c.jpg", "trip-2.png"] {

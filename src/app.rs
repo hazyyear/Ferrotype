@@ -1057,6 +1057,9 @@ impl App {
         // Stop watching edit copies left behind in other folders.
         self.edit_watch.retain(|(f, _)| f.parent() == Some(dir.as_path()));
         self.show_files(ctx, files, Some(dir));
+        if crate::rename::cut_short(&entries) && !self.renaming() {
+            self.status = "A rename in this folder was cut short, so photos are missing here. Undo last rename, under File, brings them back".into();
+        }
         if let Some(f) = file {
             if load::is_supported(&f) {
                 self.select(ctx, f);
