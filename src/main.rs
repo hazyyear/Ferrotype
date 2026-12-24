@@ -630,9 +630,17 @@ pub fn export_embed(p: &Params, o: &ExportOpts, src: &Path) -> output::Embed {
     e
 }
 
+/// Largest print, in megapixels: 6 GB while it is made. A 40 × 60 in poster at 300 dpi is 216.
+const PRINT_MAX_MP: f32 = 500.0;
+
 /// Export one rendered photo to `out`, as an HDR gain-map JPEG when asked. `src` is the original file (for the
 /// camera and lens details written with `o.meta`).
 pub fn write_export(full: &Rgb32FImage, p: &Params, o: &ExportOpts, out: &Path, src: &Path) -> Result<(), String> {
+    // 8 × 10 in at 4800 dpi would take 22 GB of memory, and end the app.
+    if let Some(mp) = o.canvas_px().map(|(w, h, _)| w as f32 * h as f32 / 1e6).filter(|mp| *mp > PRINT_MAX_MP) {
+        return Err(format!("this print size is {mp:.0} megapixels at {} dpi, and {PRINT_MAX_MP:.0} is the most: choose fewer dots per inch", o.print[2]));
+    }
+    output::check_logo(&o.wm_logo)?;
     // Replacing a file the user chose to replace: write beside it and swap, so a full disk or a crash midway
     // leaves the old file rather than neither. (A name `claim_output` just reserved is still empty.)
     if std::fs::metadata(out).is_ok_and(|m| m.len() > 0) {
@@ -763,6 +771,11 @@ pub fn export_file(path: &Path, out_dir: &Path, o: &ExportOpts, n: usize, overri
     export_prepared(path, &export_source(path, overrides)?, out_dir, o, n)
 }
 
+/// `load::load`, naming the photo when it can't be read: for work on several at once.
+pub fn load_named(path: &Path) -> Result<Rgb32FImage, String> {
+    load::load(path).map_err(|e| format!("{}: {e}", path.file_name().unwrap_or_default().to_string_lossy()))
+}
+
 /// Largest decoded photo (bytes) beside which the next one is read while it is exported. Above this, one photo
 /// at a time as before: full-size renders of big files take several GB each.
 const AHEAD_BYTES: usize = 400 << 20;
@@ -849,7 +862,8 @@ pub fn photos_under(dir: &Path) -> Vec<(PathBuf, PathBuf)> {
     while let Some(rel) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(dir.join(&rel)) else { continue };
         let entries: Vec<_> = rd.flatten().map(|e| e.path()).filter(|p| !p.file_name().unwrap_or_default().to_string_lossy().starts_with('.')).collect();
-        let mut subdirs: Vec<&PathBuf> = entries.iter().filter(|p| p.is_dir() && p.file_name().is_some_and(|n| n != "_rejects")).collect();
+        // (A link that leads back up would be followed for ever.)
+        let mut subdirs: Vec<&PathBuf> = entries.iter().filter(|p| p.is_dir() && p.file_name().is_some_and(|n| n != "_rejects") && !(p.is_symlink() && import::leads_up(p, &dir.join(&rel)))).collect();
         subdirs.sort();
         stack.extend(subdirs.into_iter().rev().map(|p| rel.join(p.file_name().unwrap_or_default())));
         out.extend(photos_in(&entries).into_iter().map(|p| (rel.clone(), p)));
@@ -872,7 +886,7 @@ pub fn make_pano(files: &[PathBuf], proj: pano::Projection, warp: bool, progress
     let mut imgs: Vec<Rgb32FImage> = Vec::with_capacity(files.len());
     for pair in files.chunks(2) {
         let done: Vec<Rgb32FImage> = pair.par_iter().map(|f| {
-            let img = load::load(f)?;
+            let img = load_named(f)?;
             let prof = read_params(f).filter(|p| !p.lens.is_empty()).map(|p| (p.lens, p.lens_focal, p.lens_f, p.lens_crop)).or_else(|| lens::detect(f));
             let img = match prof {
                 Some((lens, lens_focal, lens_f, lens_crop)) => develop::geometry(&img, &Params { lens, lens_focal, lens_f, lens_crop, ..Default::default() }),
@@ -897,84 +911,99 @@ pub fn make_pano(files: &[PathBuf], proj: pano::Projection, warp: bool, progress
     Ok(out)
 }
 
-/// `ferrotype import`: copy photos from a card into dated folders.
-fn cli_import(args: &[String]) -> Result<(), String> {
-    let mut o = import::ImportOpts::load();
-    let (mut src, mut dry) = (None::<PathBuf>, false);
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        match a.as_str() {
-            "--to" => o.dest = it.next().ok_or("--to needs a folder")?.clone(),
-            "--folders" => o.folders = it.next().ok_or("--folders needs a pattern like {yyyy}/{date}")?.clone(),
-            "--name" => o.name = it.next().ok_or("--name needs a pattern like {date}-{n}")?.clone(),
-            "--backup" => o.backup = it.next().ok_or("--backup needs a folder")?.clone(),
-            "--all" => o.skip_known = false,
-            "--dry-run" => dry = true,
-            f => src = Some(operand(f, "import")?),
-        }
+/// Text for the command line's output. A reader that has seen enough (`ferrotype stocks | head`) closes it, and
+/// `println!` ends the program with an internal error then.
+macro_rules! say {
+    ($($t:tt)*) => {{ let _ = std::io::Write::write_fmt(&mut std::io::stdout(), format_args!("{}\n", format_args!($($t)*))); }};
+}
+
+/// Progress and problems, on standard error.
+macro_rules! note {
+    ($($t:tt)*) => {{ let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{}\n", format_args!($($t)*))); }};
+}
+
+/// Why a command ended early: a command line that can't be used (exit code 2, as most tools do), or work that failed
+/// (1).
+#[derive(Debug)]
+enum Stop {
+    Usage(String),
+    Failed(String),
+}
+
+/// What is said about an option is a fixed text; what goes wrong while working is made up on the spot.
+impl From<&'static str> for Stop {
+    fn from(s: &'static str) -> Stop {
+        Stop::Usage(s.into())
     }
-    let src = match src {
-        Some(s) => s,
-        None => import::cards().into_iter().next().ok_or("no memory card found: name the folder to import from")?,
-    };
-    if o.dest.trim().is_empty() {
-        return Err("--to needs a folder".into());
+}
+
+impl From<String> for Stop {
+    fn from(s: String) -> Stop {
+        Stop::Failed(s)
     }
-    let jobs = import::plan(&src, &o);
-    let new: Vec<&import::Job> = jobs.iter().filter(|j| !(o.skip_known && j.known)).collect();
-    eprintln!("{} photos on {}, {} to import", jobs.len(), src.display(), new.len());
-    if dry {
-        for j in new {
-            println!("{} -> {}", j.from.display(), j.to.display());
-        }
-        return Ok(());
-    }
-    let (done, errs) = import::run(&jobs, &o, &|i, n| if n > 0 && (i % 10 == 0 || i == n) { eprintln!("{i}/{n}") });
-    for e in &errs {
-        eprintln!("{e}");
-    }
-    println!("Imported {} files into {}", done.len(), o.dest);
-    if errs.is_empty() { Ok(()) } else { Err(format!("{} files could not be copied", errs.len())) }
 }
 
 const USAGE: &str = "ferrotype                      open the editor
-ferrotype <folder|file>         open the editor on a folder or photo
-ferrotype export [--out DIR] [--tif|--png|--hdr] [--size PX|--short PX|--mp N] [--quality Q] [--max-kb KB]
-                [--sharpen screen|matte|glossy[:low|:high]] [--preset NAME] [--no-copyright] [--neg STOCK] [--lens] [--upright MODE] [--space SPACE] FILES...
-                [--set instagram|story|portfolio] [--print 8x10|20x30cm] [--dpi N] [--watermark TEXT] [--logo PNG]
-                [--name PATTERN] [--roll N] [--meta] [--gps]
-                                render files with their saved edits (headless); --lens adds the lens profile;
-                                --name uses {name} {n} {date} {roll} {stock} {camera} {lens};
-                                --meta writes camera, lens, roll and stock into the JPEG; --gps adds the location;
-                                a FOLDER is exported with its subfolders, keeping the folder tree (rejects left out)
+ferrotype FOLDER|PHOTO          open the editor on a folder or a photo
+ferrotype export [OPTIONS] FILES...
+                                print photos with their saved edits. A FOLDER is printed with its subfolders in
+                                the same tree, rejected frames left out. Never replaces a file.
+      --out DIR                 where to (default: the current folder)
+      --tif, --png              16-bit TIFF or 8-bit PNG (default: JPEG)
+      --hdr                     JPEG with an HDR gain map
+      --size PX                 long edge in pixels (default: full size)
+      --short PX, --mp N        short edge in pixels, or megapixels, instead
+      --quality Q               JPEG quality, 1 to 100 (default 92)
+      --max-kb KB               lower the JPEG quality until the file fits
+      --sharpen KIND            screen, matte or glossy, with :low or :high after it for less or more
+      --space SPACE             srgb, p3, adobe or prophoto
+      --print SIZE              paper size: 8x10 (inches) or 20x30cm
+      --dpi N                   dots per inch for --print (default 300)
+      --set NAME                instagram, story or portfolio
+      --preset NAME             a print preset saved in the editor; other options change it
+      --name PATTERN            file name from {name} {n} {date} {time} {camera} {lens} {iso} {focal} {aperture}
+                                {shutter} {roll} {stock}
+      --roll N                  the roll number for {roll}
+      --meta                    write camera, lens, roll and film stock into the file
+      --gps                     write the location into the file
+      --no-copyright            leave out your name and copyright (Settings, Your details)
+      --watermark TEXT          text in the corner
+      --logo IMAGE              a logo in the corner
+      --neg STOCK               convert as this film stock (see ferrotype stocks)
+      --lens                    use the lens profile found for each photo
+      --upright MODE            straighten: auto, level, vertical or full
 ferrotype rename --name PATTERN [--roll N] [--dry-run] FILES...
-                                rename photos and their edits from a pattern (tokens as for export)
+                                rename photos and their edits from a pattern ({name} {n} {date}… as for export)
 ferrotype rename --undo FOLDER  put back the names from the last rename in FOLDER
 ferrotype import [--to DIR] [--folders {yyyy}/{date}] [--name PATTERN] [--backup DIR] [--all] [--dry-run] [CARD]
-                                copy photos from a memory card (found by its DCIM folder) into dated
-                                folders; photos imported before are left out unless --all
+                                copy photos from a memory card (found by its DCIM folder) or any folder into
+                                dated folders; photos imported before are left out unless --all
 ferrotype pano [--projection auto|cylindrical|spherical|perspective] [--warp] FILES...
                                 merge overlapping photos into FIRST-pano.tif; --warp fills the
                                 empty edges by stretching instead of cropping them off
 ferrotype hdr FILES...          merge an exposure bracket into FIRST-hdr.exr (32-bit, opens like any photo)
 ferrotype hdr --auto FOLDER     find brackets (by capture time and exposure) and merge each
+ferrotype stack FILES...        focus-stack photos focused at different distances into FIRST-stack.exr
 ferrotype geotag --gpx TRACK.gpx [--offset HOURS] [--dry-run] FILES...
                                 give photos the GPX track's position when they were taken; --offset is the
                                 camera clock's time zone (+2 = UTC+2), guessed from the track when left out
 ferrotype gallery [--out FOLDER] [--title TEXT] [--size PX] [--no-details] FILES...
                                 a web gallery (index.html, photos, thumbnails) to upload anywhere
-ferrotype stack FILES...        focus-stack photos focused at different distances into FIRST-stack.exr
 ferrotype contact [--out FILE] [--cols N] FILES...
                                 one contact sheet image of all FILES (default contact.jpg, 6 columns)
 ferrotype lens FILES...         show which lens profile each photo gets
 ferrotype stocks                list film stock ids
-ferrotype ai-setup              download the optional AI denoise (ONNX Runtime, RawNIND and SCUNet, about 140 MB)";
+ferrotype ai-setup              download the optional AI denoise (ONNX Runtime, RawNIND and SCUNet, about 140 MB)
+ferrotype --version             show the version
+
+FILES can be folders: every photo in them is used. ferrotype COMMAND --help shows one command.
+Exit code: 0 done, 1 something failed, 2 the command line can't be used.";
 
 /// A file or folder given on the command line. Anything else that looks like an option is a typo, caught before any
 /// work is done: `--qualty 80` used to export at the default quality and report two failed "files".
-fn operand(a: &str, cmd: &str) -> Result<PathBuf, String> {
+fn operand(a: &str, cmd: &str) -> Result<PathBuf, Stop> {
     if a.starts_with("--") || (a.starts_with('-') && a.len() == 2 && a.as_bytes()[1].is_ascii_alphabetic()) {
-        return Err(format!("unknown option {a} (see ferrotype {cmd} --help)"));
+        return Err(Stop::Usage(format!("unknown option {a} (see ferrotype {cmd} --help)")));
     }
     Ok(PathBuf::from(a))
 }
@@ -984,7 +1013,7 @@ fn usage_of(cmd: &str) -> String {
     let mut out = vec![];
     let mut on = false;
     for l in USAGE.lines() {
-        if l.starts_with("ferrotype") {
+        if !l.starts_with(' ') {
             on = l.split_whitespace().nth(1) == Some(cmd);
         }
         if on {
@@ -994,65 +1023,143 @@ fn usage_of(cmd: &str) -> String {
     if out.is_empty() { USAGE.to_string() } else { out.join("\n") }
 }
 
-fn cli_export(args: &[String]) -> Result<(), String> {
+/// `ferrotype pano` with too little after it: what is missing, and how the command goes.
+fn missing(cmd: &str, what: &str) -> Stop {
+    Stop::Usage(format!("ferrotype {cmd} needs {what}\n\n{}", usage_of(cmd)))
+}
+
+/// The value after an option, which mustn't be the next option.
+fn value<'a>(it: &mut std::slice::Iter<'a, String>, or: &'static str) -> Result<&'a String, Stop> {
+    it.next().filter(|v| !v.starts_with("--")).ok_or(Stop::from(or))
+}
+
+/// A number after an option, from `least` up.
+fn number<T: std::str::FromStr + PartialOrd>(it: &mut std::slice::Iter<String>, least: T, or: &'static str) -> Result<T, Stop> {
+    value(it, or)?.parse().ok().filter(|v| *v >= least).ok_or(Stop::from(or))
+}
+
+/// The photos named on the command line, those of folders included. One that isn't there stops the command before it
+/// writes anything.
+fn photos_named(args: &[PathBuf]) -> Result<Vec<PathBuf>, Stop> {
+    let gone: Vec<String> = args.iter().filter(|f| !load::copy_of(f).unwrap_or(f.to_path_buf()).exists()).map(|f| format!("{}: no such file or folder", f.display())).collect();
+    if !gone.is_empty() {
+        return Err(Stop::Failed(gone.join("\n")));
+    }
+    let files: Vec<PathBuf> = args.iter().flat_map(|f| if f.is_dir() { photos_under(f).into_iter().map(|p| p.1).collect() } else { vec![f.clone()] }).collect();
+    if files.is_empty() && !args.is_empty() {
+        return Err(Stop::Failed(format!("no photos in {}", args[0].display())));
+    }
+    Ok(files)
+}
+
+/// `ferrotype import`: copy photos from a card into dated folders.
+fn cli_import(args: &[String]) -> Result<(), Stop> {
+    let mut o = import::ImportOpts::load();
+    let (mut src, mut dry) = (None::<PathBuf>, false);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--to" => o.dest = value(&mut it, "--to needs a folder")?.clone(),
+            "--folders" => o.folders = value(&mut it, "--folders needs a pattern like {yyyy}/{date}")?.clone(),
+            "--name" => o.name = value(&mut it, "--name needs a pattern like {date}-{n}")?.clone(),
+            "--backup" => o.backup = value(&mut it, "--backup needs a folder")?.clone(),
+            "--all" => o.skip_known = false,
+            "--dry-run" => dry = true,
+            f if src.is_some() => return Err(Stop::Usage(format!("one card or folder at a time: {f} is a second one"))),
+            f => src = Some(operand(f, "import")?),
+        }
+    }
+    let src = match src {
+        Some(s) => s,
+        None => import::cards().into_iter().next().ok_or_else(|| "no memory card found: name the folder to import from".to_string())?,
+    };
+    if o.dest.trim().is_empty() {
+        return Err("--to needs a folder".into());
+    }
+    if !src.is_dir() {
+        return Err(Stop::Failed(format!("{}: {}", src.display(), if src.exists() { "not a folder" } else { "no such folder" })));
+    }
+    let jobs = import::plan(&src, &o);
+    let new: Vec<&import::Job> = jobs.iter().filter(|j| !(o.skip_known && j.known)).collect();
+    note!("{} photos on {}, {} to import", jobs.len(), src.display(), new.len());
+    if dry {
+        for j in new {
+            say!("{} -> {}", j.from.display(), j.to.display());
+        }
+        return Ok(());
+    }
+    if new.is_empty() {
+        return Ok(());
+    }
+    let (done, errs) = import::run(&jobs, &o, &|i, n| if n > 0 && (i % 10 == 0 || i == n) { note!("{i}/{n}") });
+    for e in &errs {
+        note!("{e}");
+    }
+    say!("Imported {} files into {}", done.len(), o.dest);
+    if errs.is_empty() { Ok(()) } else { Err(Stop::Failed(format!("{} files could not be copied", errs.len()))) }
+}
+
+fn cli_export(args: &[String]) -> Result<(), Stop> {
     let (mut out, mut o, mut neg, mut files) = (PathBuf::from("."), ExportOpts::default(), None::<String>, vec![]);
     let mut lens_auto = false;
     // A saved preset is the starting point, wherever it is given: options next to it change it, before or after.
     if let Some(i) = args.iter().position(|a| a == "--preset") {
         let v = args.get(i + 1).ok_or("--preset needs the name of a saved export preset")?;
         let all = ExportPreset::load_all();
-        let pr = all.iter().find(|x| x.name.eq_ignore_ascii_case(v)).ok_or_else(|| format!("no export preset called {v}. Saved: {}", all.iter().map(|x| x.name.as_str()).collect::<Vec<_>>().join(", ")))?;
+        let saved = if all.is_empty() { "none are saved".to_string() } else { format!("saved: {}", all.iter().map(|x| x.name.as_str()).collect::<Vec<_>>().join(", ")) };
+        let pr = all.iter().find(|x| x.name.eq_ignore_ascii_case(v)).ok_or_else(|| Stop::Usage(format!("no print preset called {v} ({saved})")))?;
         o = pr.opts();
     }
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--out" => out = it.next().ok_or("--out needs a folder")?.into(),
+            "--out" => out = value(&mut it, "--out needs a folder")?.into(),
             "--tif" => o.ext = "tif",
             "--png" => o.ext = "png",
             "--hdr" => o.hdr = true,
-            "--size" => o.long_edge = it.next().and_then(|v| v.parse().ok()).ok_or("--size needs the long edge in pixels")?,
-            "--quality" => o.quality = it.next().and_then(|v| v.parse().ok()).ok_or("--quality needs 1-100")?,
-            "--short" => o.short_edge = it.next().and_then(|v| v.parse().ok()).ok_or("--short needs the short edge in pixels")?,
-            "--mp" => o.megapixels = it.next().and_then(|v| v.parse().ok()).filter(|m: &f32| *m > 0.0).ok_or("--mp needs megapixels, for example 12")?,
-            "--max-kb" => o.max_kb = it.next().and_then(|v| v.parse().ok()).ok_or("--max-kb needs a size in kilobytes")?,
+            "--size" => o.long_edge = number(&mut it, 1, "--size needs the long edge in pixels")?,
+            "--quality" => o.quality = Some(number(&mut it, 1, "--quality needs a number from 1 to 100")?).filter(|q| *q <= 100).ok_or("--quality needs a number from 1 to 100")?,
+            "--short" => o.short_edge = number(&mut it, 1, "--short needs the short edge in pixels")?,
+            "--mp" => o.megapixels = number(&mut it, 0.0001, "--mp needs megapixels, for example 12")?,
+            "--max-kb" => o.max_kb = number(&mut it, 1, "--max-kb needs a size in kilobytes")?,
             "--sharpen" => {
-                let v = it.next().ok_or("--sharpen needs screen, matte or glossy (add :low or :high)")?;
+                let v = value(&mut it, "--sharpen needs screen, matte or glossy (add :low or :high)")?;
                 let (kind, amt) = v.split_once(':').unwrap_or((v, "standard"));
                 o.out_sharp = match kind { "screen" => 1, "matte" => 2, "glossy" => 3, _ => return Err("--sharpen is screen, matte or glossy".into()) };
-                o.out_sharp_amt = match amt { "low" => 0, "high" => 2, _ => 1 };
+                o.out_sharp_amt = match amt { "low" => 0, "standard" => 1, "high" => 2, _ => return Err("--sharpen takes :low or :high after the kind".into()) };
             }
             "--preset" => {
                 it.next(); // applied first, above
             }
             "--no-copyright" => o.copyright = false,
-            "--neg" => neg = Some(it.next().ok_or("--neg needs a stock id")?.clone()),
+            "--neg" => neg = Some(value(&mut it, "--neg needs a stock id")?.clone()),
             "--lens" => lens_auto = true,
             "--space" => {
-                let v = it.next().ok_or("--space needs srgb, p3, adobe or prophoto")?;
+                let v = value(&mut it, "--space needs srgb, p3, adobe or prophoto")?;
                 o.space = colour::Space::parse(v).ok_or("--space is srgb, p3, adobe or prophoto")?;
             }
             "--upright" => {
-                let v = it.next().ok_or("--upright needs auto, level, vertical or full")?;
+                let v = value(&mut it, "--upright needs auto, level, vertical or full")?;
                 o.upright = Some(upright::Mode::parse(v).ok_or("--upright is auto, level, vertical or full")?);
             }
-            "--name" => o.name = it.next().ok_or("--name needs a pattern like \"{roll}-{n}\"")?.clone(),
-            "--roll" => o.roll = it.next().ok_or("--roll needs a roll number")?.clone(),
+            "--name" => o.name = value(&mut it, "--name needs a pattern like \"{roll}-{n}\"")?.clone(),
+            "--roll" => o.roll = value(&mut it, "--roll needs a roll number")?.clone(),
             "--meta" => o.meta = true,
             "--gps" => o.gps = true,
-            "--watermark" => o.wm_text = it.next().ok_or("--watermark needs text")?.clone(),
-            "--logo" => o.wm_logo = it.next().ok_or("--logo needs an image file")?.clone(),
+            "--watermark" => o.wm_text = value(&mut it, "--watermark needs text")?.clone(),
+            "--logo" => o.wm_logo = value(&mut it, "--logo needs an image file")?.clone(),
             "--print" => {
-                let v = it.next().ok_or("--print needs a paper size like 8x10 (inches) or 20x30cm")?;
+                let v = value(&mut it, "--print needs a paper size like 8x10 (inches) or 20x30cm")?;
                 let cm = v.ends_with("cm");
                 let (a, b) = v.trim_end_matches("cm").trim_end_matches("in").split_once('x').ok_or("--print size looks like 8x10 or 20x30cm")?;
-                let (a, b): (f32, f32) = (a.parse().map_err(|_| "bad print size")?, b.parse().map_err(|_| "bad print size")?);
+                let side = |v: &str| v.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0).ok_or("--print size looks like 8x10 or 20x30cm");
+                let (a, b) = (side(a)?, side(b)?);
                 let k = if cm { 1.0 / 2.54 } else { 1.0 };
                 o.print = [a.min(b) * k, a.max(b) * k, o.print[2]];
             }
             "--dpi" => o.print[2] = it.next().and_then(|v| v.parse().ok()).filter(|d: &f32| (1.0..=4800.0).contains(d)).ok_or("--dpi needs a number from 1 to 4800")?,
             "--set" => {
-                let v = it.next().ok_or("--set needs instagram, story or portfolio")?;
+                let v = value(&mut it, "--set needs instagram, story or portfolio")?;
                 let (_, canvas, long, q) = output::SETS.iter().find(|s| s.0.eq_ignore_ascii_case(v)).ok_or("--set is instagram, story or portfolio")?;
                 (o.canvas, o.long_edge, o.quality, o.ext) = (*canvas, *long, *q, "jpg");
             }
@@ -1060,8 +1167,15 @@ fn cli_export(args: &[String]) -> Result<(), String> {
         }
     }
     if files.is_empty() {
-        return Err(USAGE.into());
+        return Err(missing("export", "photos to print"));
     }
+    if o.hdr && o.ext != "jpg" {
+        return Err("--hdr makes a JPEG: leave out --tif or --png".into());
+    }
+    if o.print[0] > 0.0 && o.canvas[0] > 0 {
+        return Err("--print and --set both give the size: choose one".into());
+    }
+    output::check_logo(&o.wm_logo)?;
     // Folders: every photo inside, into the same tree under --out (named after the folder).
     let jobs: Vec<(PathBuf, PathBuf)> = files.iter().flat_map(|f| {
         if f.is_dir() {
@@ -1075,7 +1189,10 @@ fn cli_export(args: &[String]) -> Result<(), String> {
     if let Some(s) = &neg
         && !negative::STOCKS.iter().any(|st| st.id == s)
     {
-        return Err(format!("unknown film stock '{s}' (run `ferrotype stocks` for the list)"));
+        return Err(Stop::Usage(format!("unknown film stock {s} (ferrotype stocks lists them)")));
+    }
+    if jobs.is_empty() {
+        return Err(Stop::Failed(format!("no photos to print in {}", files[0].display())));
     }
     let mut failed = 0;
     // A folder that can't be made stops the export there, as it always did.
@@ -1099,24 +1216,29 @@ fn cli_export(args: &[String]) -> Result<(), String> {
         }
         let out = &jobs[n].0;
         if let Err(e) = std::fs::create_dir_all(out) {
-            stopped = Some(e.to_string());
+            stopped = Some(format!("{}: {}", out.display(), saver::why(&e)));
             return;
         }
         if lens_auto && lens_of(n).is_none() {
-            eprintln!("{}: no lens profile found", f.display());
+            note!("{}: no lens profile found", f.display());
         }
         match src.and_then(|src| export_prepared(f, &src, out, &o, n + 1)) {
-            Ok(o) => println!("{} -> {}", f.display(), o.display()),
+            Ok(o) => {
+                say!("{} -> {}", f.display(), o.display());
+                if load::cut_short(f) {
+                    note!("{}: this file is cut short, so part of the picture is missing", f.display());
+                }
+            }
             Err(e) => {
                 failed += 1;
-                eprintln!("{}: {e}", f.display());
+                note!("{}: {e}", f.display());
             }
         }
     });
     if let Some(e) = stopped {
-        return Err(e);
+        return Err(Stop::Failed(e));
     }
-    if failed > 0 { Err(format!("{failed} file(s) failed")) } else { Ok(()) }
+    if failed > 0 { Err(Stop::Failed(format!("{failed} of {} could not be printed", files.len()))) } else { Ok(()) }
 }
 
 #[cfg(test)]
@@ -1267,7 +1389,7 @@ mod tests {
 
     #[test]
     fn command_line_typos_are_caught() {
-        assert!(operand("--qualty", "export").unwrap_err().contains("unknown option --qualty"));
+        assert!(matches!(operand("--qualty", "export"), Err(Stop::Usage(e)) if e.contains("unknown option --qualty")));
         assert!(operand("-q", "export").is_err());
         assert_eq!(operand("IMG_1.NEF", "export").unwrap(), PathBuf::from("IMG_1.NEF"));
         assert!(usage_of("contact").starts_with("ferrotype contact") && !usage_of("contact").contains("ferrotype export"));
@@ -1365,140 +1487,175 @@ mod tests {
     }
 }
 
-fn cli_hdr(args: &[String]) -> Result<(), String> {
-    let (auto, files): (bool, Vec<PathBuf>) = match args.first().map(String::as_str) {
-        Some("--auto") => (true, args[1..].iter().map(|a| operand(a, "hdr")).collect::<Result<_, _>>()?),
-        _ => (false, args.iter().map(|a| operand(a, "hdr")).collect::<Result<_, _>>()?),
-    };
-    if files.is_empty() {
-        return Err(USAGE.into());
+fn cli_hdr(args: &[String]) -> Result<(), Stop> {
+    let auto = args.iter().any(|a| a == "--auto");
+    let given: Vec<PathBuf> = args.iter().filter(|a| *a != "--auto").map(|a| operand(a, "hdr")).collect::<Result<_, _>>()?;
+    if given.is_empty() {
+        return Err(missing("hdr", "the photos of a bracket"));
     }
+    if !auto && let Some(d) = given.iter().find(|f| f.is_dir()) {
+        return Err(Stop::Usage(format!("{} is a folder: ferrotype hdr --auto finds the brackets in it", d.display())));
+    }
+    let files = photos_named(&given)?;
     let groups = if auto {
-        let all: Vec<PathBuf> = files.iter().flat_map(|f| if f.is_dir() { photos_under(f).into_iter().map(|p| p.1).collect() } else { vec![f.clone()] }).collect();
-        let g = hdrmerge::brackets(&all);
-        println!("Found {} bracket{}", g.len(), if g.len() == 1 { "" } else { "s" });
+        let g = hdrmerge::brackets(&files);
+        say!("Found {} bracket{}", g.len(), if g.len() == 1 { "" } else { "s" });
         g
     } else {
         vec![files]
     };
-    for g in groups {
-        let out = hdrmerge::merge_files(&g, &|s| eprintln!("{s}…"))?;
-        println!("{} -> {}", g.iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join(" + "), out.display());
+    let mut failed = 0;
+    for g in &groups {
+        let names = g.iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join(" + ");
+        match hdrmerge::merge_files(g, &|s| note!("{s}…")) {
+            Ok(out) => say!("{names} -> {}", out.display()),
+            Err(e) if groups.len() == 1 => return Err(e.into()),
+            // One bad bracket doesn't stop the rest.
+            Err(e) => {
+                failed += 1;
+                note!("{names}: {e}");
+            }
+        }
     }
-    Ok(())
+    if failed > 0 { Err(Stop::Failed(format!("{failed} of {} brackets could not be merged", groups.len()))) } else { Ok(()) }
 }
 
-fn cli_geotag(args: &[String]) -> Result<(), String> {
+fn cli_geotag(args: &[String]) -> Result<(), Stop> {
     let (mut gpx, mut offset, mut dry, mut files) = (None::<PathBuf>, None::<i32>, false, vec![]);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--gpx" => gpx = Some(it.next().ok_or("--gpx needs a track file")?.into()),
-            "--offset" => offset = Some((it.next().and_then(|v| v.parse::<f32>().ok()).ok_or("--offset needs hours, like +2 or -5.5")? * 60.0).round() as i32),
+            "--gpx" => gpx = Some(value(&mut it, "--gpx needs a track file")?.into()),
+            "--offset" => {
+                let hours = it.next().and_then(|v| v.parse::<f32>().ok()).filter(|h| (-14.0..=14.0).contains(h));
+                offset = Some((hours.ok_or("--offset needs hours, like +2 or -5.5")? * 60.0).round() as i32);
+            }
             "--dry-run" => dry = true,
             f => files.push(operand(f, "geotag")?),
         }
     }
-    let gpx = gpx.ok_or(USAGE)?;
+    let gpx = gpx.ok_or_else(|| missing("geotag", "--gpx and a track file"))?;
+    if files.is_empty() {
+        return Err(missing("geotag", "photos"));
+    }
+    let files = photos_named(&files)?;
     let track = geotag::read_gpx(&gpx)?;
     let times: Vec<(PathBuf, Option<i64>)> = files.iter().map(|f| (f.clone(), lens::shot(f).and_then(|s| geotag::camera_seconds(&s.taken)))).collect();
     let minutes = offset.unwrap_or_else(|| geotag::guess_offset(&track, &times.iter().filter_map(|t| t.1).collect::<Vec<_>>()));
-    println!("Camera clock at UTC{:+}:{:02}", minutes / 60, (minutes % 60).abs());
-    let mut n = 0;
+    say!("Camera clock at UTC{}{}:{:02}", if minutes < 0 { "-" } else { "+" }, minutes.abs() / 60, minutes.abs() % 60);
+    let (mut n, mut failed) = (0, 0);
     for (f, t) in times {
         let at = t.and_then(|t| geotag::locate(&track, t - minutes as i64 * 60));
         match at {
             Some(g) => {
-                n += 1;
-                println!("{}  {}", f.display(), geotag::describe(&g));
                 if !dry {
+                    // The photo would start without its edits, and be saved that way.
+                    if sidecar_damaged(&f) {
+                        failed += 1;
+                        note!("{}: its edits file is damaged, so nothing was saved to it", f.display());
+                        continue;
+                    }
                     let mut p = params_for(&f);
                     p.gps = Some(g.into());
-                    write_params(&f, &p).map_err(|e| e.to_string())?;
+                    if let Err(e) = write_params(&f, &p) {
+                        failed += 1;
+                        note!("{}: {}", f.display(), saver::why(&e));
+                        continue;
+                    }
                 }
+                n += 1;
+                say!("{}  {}", f.display(), geotag::describe(&g));
             }
-            None => println!("{}  (not on the track)", f.display()),
+            None => say!("{}  ({})", f.display(), if t.is_none() { "no capture time" } else { "not on the track" }),
         }
     }
-    println!("{n} of {} photos placed{}", files.len(), if dry { " (dry run, nothing saved)" } else { "" });
-    Ok(())
+    say!("{n} of {} photos placed{}", files.len(), if dry { " (dry run, nothing saved)" } else { "" });
+    if failed > 0 { Err(Stop::Failed(format!("{failed} could not be saved"))) } else { Ok(()) }
 }
 
-fn cli_gallery(args: &[String]) -> Result<(), String> {
+fn cli_gallery(args: &[String]) -> Result<(), Stop> {
     let (mut out, mut o, mut files) = (None::<PathBuf>, gallery::Options::default(), vec![]);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--out" => out = Some(it.next().ok_or("--out needs a folder")?.into()),
-            "--title" => o.title = it.next().ok_or("--title needs a title")?.clone(),
-            "--size" => o.size = it.next().and_then(|v| v.parse().ok()).ok_or("--size needs the long edge in pixels")?,
+            "--out" => out = Some(value(&mut it, "--out needs a folder")?.into()),
+            "--title" => o.title = value(&mut it, "--title needs a title")?.clone(),
+            "--size" => o.size = number(&mut it, 1, "--size needs the long edge in pixels")?,
             "--no-details" => o.details = false,
             f => files.push(operand(f, "gallery")?),
         }
     }
-    let mut files: Vec<PathBuf> = files.iter().flat_map(|f| if f.is_dir() { photos_under(f).into_iter().map(|p| p.1).collect() } else { vec![f.clone()] }).collect();
     if files.is_empty() {
-        return Err(USAGE.into());
+        return Err(missing("gallery", "photos"));
     }
+    let mut files = photos_named(&files)?;
     load::sort_photos(&mut files);
     let dir = match out {
         Some(d) => {
-            std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+            std::fs::create_dir_all(&d).map_err(|e| format!("{}: {}", d.display(), saver::why(&e)))?;
             if d.join("index.html").exists() {
-                return Err(format!("{} already has a gallery: choose another folder", d.display()));
+                return Err(Stop::Failed(format!("{} already has a gallery: choose another folder", d.display())));
             }
             d
         }
         None => gallery::new_folder(Path::new("."), &o.title)?,
     };
-    let page = gallery::make(&files, &dir, &o, &|n, t| eprintln!("{n}/{t}"))?;
-    println!("{}", page.display());
-    Ok(())
+    let (page, left_out) = gallery::make(&files, &dir, &o, &|n, t| note!("{n}/{t}"))?;
+    say!("{}", page.display());
+    for e in &left_out {
+        note!("{e}");
+    }
+    if left_out.is_empty() { Ok(()) } else { Err(Stop::Failed(format!("{} of {} photos could not be read and are not in the gallery", left_out.len(), files.len()))) }
 }
 
-fn cli_stack(args: &[String]) -> Result<(), String> {
-    let mut files: Vec<PathBuf> = args.iter().map(|a| operand(a, "stack")).collect::<Result<_, _>>()?;
+fn cli_stack(args: &[String]) -> Result<(), Stop> {
+    let files: Vec<PathBuf> = args.iter().map(|a| operand(a, "stack")).collect::<Result<_, _>>()?;
+    let mut files = photos_named(&files)?;
     if files.len() < 2 {
-        return Err(USAGE.into());
+        return Err(missing("stack", "two photos or more"));
     }
     load::sort_photos(&mut files);
-    let out = focus::stack_files(&files, &|s| eprintln!("{s}…"))?;
-    println!("{} -> {}", files.len(), out.display());
+    let out = focus::stack_files(&files, &|s| note!("{s}…"))?;
+    say!("{} photos -> {}", files.len(), out.display());
     Ok(())
 }
 
-fn cli_rename(args: &[String]) -> Result<(), String> {
+fn cli_rename(args: &[String]) -> Result<(), Stop> {
     let (mut pattern, mut roll, mut dry, mut files) = (String::new(), String::new(), false, vec![]);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--name" => pattern = it.next().ok_or("--name needs a pattern like \"{date}-{n}\"")?.clone(),
-            "--roll" => roll = it.next().ok_or("--roll needs a roll number")?.clone(),
+            "--name" => pattern = value(&mut it, "--name needs a pattern like \"{date}-{n}\"")?.clone(),
+            "--roll" => roll = value(&mut it, "--roll needs a roll number")?.clone(),
             "--dry-run" => dry = true,
             "--undo" => {
-                let dir = it.next().ok_or("--undo needs the folder")?;
+                let dir = value(&mut it, "--undo needs the folder")?;
                 let n = rename::undo(Path::new(dir))?;
-                println!("Put back {n} names");
+                say!("Put back {n} names");
                 return Ok(());
             }
             f => files.push(operand(f, "rename")?),
         }
     }
-    if pattern.is_empty() || files.is_empty() {
-        return Err(USAGE.into());
+    if files.is_empty() {
+        return Err(missing("rename", "photos"));
     }
+    if pattern.trim().is_empty() {
+        return Err(missing("rename", "--name and a pattern"));
+    }
+    let files = photos_named(&files)?;
     let plan = rename::plan(&files, &pattern, &roll);
     for (a, b) in &plan {
-        println!("{} -> {}", a.display(), b.file_name().unwrap_or_default().to_string_lossy());
+        say!("{} -> {}", a.display(), b.file_name().unwrap_or_default().to_string_lossy());
     }
     if !dry {
         let n = rename::apply(&plan)?;
-        println!("Renamed {n} files (undo with: ferrotype rename --undo FOLDER)");
+        say!("Renamed {n} files{}", if n > 0 { " (undo with: ferrotype rename --undo FOLDER)" } else { "" });
     }
     Ok(())
 }
 
-fn cli_pano(args: &[String]) -> Result<(), String> {
+fn cli_pano(args: &[String]) -> Result<(), Stop> {
     let (mut proj, mut files, mut warp) = (pano::Projection::Auto, vec![], false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -1508,97 +1665,132 @@ fn cli_pano(args: &[String]) -> Result<(), String> {
             f => files.push(operand(f, "pano")?),
         }
     }
+    let files = photos_named(&files)?;
     if files.len() < 2 {
-        return Err(USAGE.into());
+        return Err(missing("pano", "two photos or more"));
     }
-    let out = make_pano(&files, proj, warp, &|m| eprintln!("{m}…"))?;
-    println!("{}", out.display());
+    let out = make_pano(&files, proj, warp, &|m| note!("{m}…"))?;
+    say!("{}", out.display());
     Ok(())
 }
 
-fn cli_contact(args: &[String]) -> Result<(), String> {
+fn cli_contact(args: &[String]) -> Result<(), Stop> {
     let (mut out, mut cols, mut files) = (None::<PathBuf>, 6, vec![]);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--out" => out = Some(it.next().ok_or("--out needs a file name")?.into()),
-            "--cols" => cols = it.next().and_then(|v| v.parse().ok()).ok_or("--cols needs a number")?,
+            "--out" => {
+                let o = PathBuf::from(value(&mut it, "--out needs a file name")?);
+                let ext = o.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+                out = Some(o).filter(|_| ["jpg", "jpeg", "png", "tif", "tiff"].contains(&ext.as_str()));
+                if out.is_none() {
+                    return Err("--out needs a file name that ends in .jpg, .png or .tif".into());
+                }
+            }
+            "--cols" => cols = number(&mut it, 1, "--cols needs a number")?,
             f => files.push(operand(f, "contact")?),
         }
     }
     if files.is_empty() {
-        return Err(USAGE.into());
+        return Err(missing("contact", "photos"));
     }
+    let files = photos_named(&files)?;
     // An --out you name is yours to replace; the default never replaces an earlier sheet (contact-2.jpg…).
-    let out = match out {
-        Some(o) => o,
-        None => claim_output(Path::new("."), "contact", "jpg")?,
+    let (out, new) = match out {
+        Some(o) => {
+            if let Some(d) = o.parent().filter(|d| !d.as_os_str().is_empty()) {
+                std::fs::create_dir_all(d).map_err(|e| format!("{}: {}", d.display(), saver::why(&e)))?;
+            }
+            (o, false)
+        }
+        None => (claim_output(Path::new("."), "contact", "jpg")?, true),
     };
-    for p in save_contact_sheets(&files, cols, &out)? {
-        println!("{}", p.display());
+    let written = save_contact_sheets(&files, cols, &out).inspect_err(|_| if new {
+        let _ = std::fs::remove_file(&out); // the empty name claimed above
+    })?;
+    for p in written {
+        say!("{}", p.display());
+    }
+    Ok(())
+}
+
+fn cli_lens(args: &[String]) -> Result<(), Stop> {
+    let files: Vec<PathBuf> = args.iter().map(|a| operand(a, "lens")).collect::<Result<_, _>>()?;
+    if files.is_empty() {
+        return Err(missing("lens", "photos"));
+    }
+    for f in photos_named(&files)? {
+        let Some(shot) = lens::shot(&f).filter(|s| !s.model.is_empty() || !s.lens.is_empty()) else {
+            say!("{}: no camera details", f.display());
+            continue;
+        };
+        let found = lens::find(&shot).map(|l| l.name()).unwrap_or_else(|| "no profile".into());
+        say!("{}: {} {} / {} {:.0} mm f/{:.1} -> {found}", f.display(), shot.make, shot.model, shot.lens, shot.focal, shot.fnum);
     }
     Ok(())
 }
 
 fn main() {
     cpu::start_workers();
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     const COMMANDS: [&str; 12] = ["export", "contact", "pano", "import", "rename", "hdr", "stack", "geotag", "gallery", "lens", "stocks", "ai-setup"];
     // `ferrotype export --help`: that command's part of the help, and nothing done (contact used to write a sheet
     // captioned "--help", gallery to make an empty folder).
     if let Some(cmd) = args.first().filter(|c| COMMANDS.contains(&c.as_str()))
         && args[1..].iter().any(|a| a == "-h" || a == "--help")
     {
-        println!("{}", usage_of(cmd));
+        say!("{}", usage_of(cmd));
         return;
     }
+    let rest = args.get(1..).unwrap_or_default();
+    let nothing_after = |cmd: &str| rest.first().map_or(Ok(()), |a| Err(Stop::Usage(format!("ferrotype {cmd} takes nothing after it, but got {a}"))));
+    let window = |path: Option<PathBuf>| app::run(path).map_err(|e| Stop::Failed(e.to_string()));
     let result = match args.first().map(String::as_str) {
-        Some("export") => cli_export(&args[1..]),
-        Some("contact") => cli_contact(&args[1..]),
-        Some("pano") => cli_pano(&args[1..]),
-        Some("import") => cli_import(&args[1..]),
-        Some("rename") => cli_rename(&args[1..]),
-        Some("hdr") => cli_hdr(&args[1..]),
-        Some("stack") => cli_stack(&args[1..]),
-        Some("geotag") => cli_geotag(&args[1..]),
-        Some("gallery") => cli_gallery(&args[1..]),
-        Some("lens") => {
-            for f in &args[1..] {
-                let shot = lens::shot(Path::new(f)).unwrap_or_default();
-                let found = lens::find(&shot).map(|l| l.name()).unwrap_or_else(|| "no profile".into());
-                println!("{f}: {} {} / {} {:.0} mm f/{:.1} -> {found}", shot.make, shot.model, shot.lens, shot.focal, shot.fnum);
-            }
-            Ok(())
-        }
-        Some("stocks") => {
+        Some("export") => cli_export(rest),
+        Some("contact") => cli_contact(rest),
+        Some("pano") => cli_pano(rest),
+        Some("import") => cli_import(rest),
+        Some("rename") => cli_rename(rest),
+        Some("hdr") => cli_hdr(rest),
+        Some("stack") => cli_stack(rest),
+        Some("geotag") => cli_geotag(rest),
+        Some("gallery") => cli_gallery(rest),
+        Some("lens") => cli_lens(rest),
+        Some("stocks") => nothing_after("stocks").map(|()| {
             // "Generic C-41", not "Generic Generic C-41".
-            negative::STOCKS.iter().for_each(|s| if s.name.starts_with(s.brand) { println!("{:<16} {}", s.id, s.name) } else { println!("{:<16} {} {}", s.id, s.brand, s.name) });
+            negative::STOCKS.iter().for_each(|s| if s.name.starts_with(s.brand) { say!("{:<16} {}", s.id, s.name) } else { say!("{:<16} {} {}", s.id, s.brand, s.name) });
+        }),
+        Some("ai-setup") => nothing_after("ai-setup").and_then(|()| {
+            denoise::install(&|f, what| eprint!("\rDownloading {what}… {:.0}%   ", f * 100.0))?;
+            note!("\nAI denoise installed in {}", denoise::dir().unwrap_or_default().display());
             Ok(())
-        }
-        Some("ai-setup") => denoise::install(&|f, what| eprint!("\rDownloading {what}… {:.0}%   ", f * 100.0)).map(|()| eprintln!("\nAI denoise installed in {}", denoise::dir().unwrap_or_default().display())),
+        }),
         Some("-h" | "--help") => {
-            println!("{USAGE}");
+            say!("{USAGE}");
             Ok(())
         }
         Some("-V" | "--version") => {
-            println!("ferrotype {}", env!("CARGO_PKG_VERSION"));
+            say!("ferrotype {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         // A typo (`ferrotype exprot`) or a missing file says so instead of opening an empty window.
         // (Old macOS launches pass a process serial number, -psn_…: that opens the editor as usual.)
-        Some(other) if other.starts_with("-psn_") => app::run(None).map_err(|e| e.to_string()),
-        Some(other) if !Path::new(other).exists() => Err(if other.starts_with('-') {
-            format!("unknown option {other} (see ferrotype --help)")
-        } else {
-            format!("{other}: no such file, folder or command (see ferrotype --help)")
-        }),
-        other => app::run(other.map(PathBuf::from)).map_err(|e| e.to_string()),
+        Some(other) if other.starts_with("-psn_") => window(None),
+        // The name itself, not the readable form of it: that differs when it isn't text (an old Latin-1 folder).
+        Some(other) => match std::env::args_os().nth(1).map(PathBuf::from).filter(|p| p.exists()) {
+            Some(p) => window(Some(p)),
+            None if other.starts_with('-') => Err(Stop::Usage(format!("unknown option {other} (see ferrotype --help)"))),
+            None => Err(Stop::Usage(format!("{other}: no such file, folder or command (see ferrotype --help)"))),
+        },
+        None => window(None),
     };
-    if let Err(e) = result {
-        eprintln!("{e}");
-        // 2 for a command line that can't be used, as most tools do; 1 when the work itself failed.
-        std::process::exit(if e.starts_with("unknown option") || e.contains("see ferrotype --help") || e == USAGE { 2 } else { 1 });
-    }
+    let (code, text) = match result {
+        Ok(()) => return,
+        Err(Stop::Usage(e)) => (2, e),
+        Err(Stop::Failed(e)) => (1, e),
+    };
+    note!("{text}");
+    std::process::exit(code);
 }
 
 #[cfg(test)]

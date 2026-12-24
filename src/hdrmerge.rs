@@ -170,17 +170,14 @@ pub fn merge_files(files: &[PathBuf], progress: &dyn Fn(&str)) -> Result<PathBuf
     // Two at a time: each decode already uses several cores, and a RAW's decode needs a few copies of the frame.
     let mut imgs: Vec<Rgb32FImage> = Vec::with_capacity(files.len());
     for pair in files.chunks(2) {
-        imgs.extend(pair.par_iter().map(|f| crate::load::load(f)).collect::<Result<Vec<_>, _>>()?);
+        imgs.extend(pair.par_iter().map(|f| crate::load_named(f)).collect::<Result<Vec<_>, _>>()?);
     }
     let shots: Vec<Shot> = files.iter().map(|f| crate::lens::shot(f).unwrap_or_default()).collect();
     let hdr = merge(imgs, &shots, progress)?;
     progress("Saving");
     let dir = files[0].parent().unwrap_or(Path::new("."));
     let out = crate::claim_output(dir, &format!("{}-hdr", crate::export_stem(&files[0])), "exr")?;
-    image::DynamicImage::ImageRgb32F(hdr).save(&out).map_err(|e| {
-        let _ = std::fs::remove_file(&out);
-        e.to_string()
-    })?;
+    crate::output::write_exr(hdr, &out)?;
     // The lens profile and camera details of the first photo carry over, so lens corrections still work.
     if let Some(p) = crate::read_params(&files[0]).filter(|p| !p.lens.is_empty()) {
         let q = crate::develop::Params { lens: p.lens, lens_focal: p.lens_focal, lens_f: p.lens_f, lens_crop: p.lens_crop, ..Default::default() };

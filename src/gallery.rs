@@ -63,18 +63,26 @@ fn caption(path: &Path, p: &crate::develop::Params, o: &Options) -> String {
 }
 
 /// Render `files` with their edits into `dir` (which should be new and empty) and write the page.
-/// `progress(done, total)` is called after each photo. Returns the page's path.
-pub fn make(files: &[PathBuf], dir: &Path, o: &Options, progress: &dyn Fn(usize, usize)) -> Result<PathBuf, String> {
+/// `progress(done, total)` is called after each photo. Returns the page's path, and what was wrong with each photo
+/// left out: one that can't be read doesn't stop the gallery.
+pub fn make(files: &[PathBuf], dir: &Path, o: &Options, progress: &dyn Fn(usize, usize)) -> Result<(PathBuf, Vec<String>), String> {
     if files.is_empty() {
         return Err("no photos to put in the gallery".into());
     }
     let (big_dir, small_dir) = (dir.join("photos"), dir.join("thumbs"));
     std::fs::create_dir_all(&big_dir).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&small_dir).map_err(|e| e.to_string())?;
-    let mut items = vec![];
+    let (mut items, mut failed) = (vec![], vec![]);
     for (i, f) in files.iter().enumerate() {
-        let n = i + 1;
-        let src = crate::export_source(f, |_| {}).map_err(|e| format!("{}: {e}", f.file_name().unwrap_or_default().to_string_lossy()))?;
+        progress(i + 1, files.len());
+        let n = items.len() + 1;
+        let src = match crate::app::caught(|| crate::export_source(f, |_| {})) {
+            Ok(src) => src,
+            Err(e) => {
+                failed.push(format!("{}: {e}", f.file_name().unwrap_or_default().to_string_lossy()));
+                continue;
+            }
+        };
         let big = crate::ExportOpts { ext: "jpg", long_edge: o.size, quality: o.quality, name: "{n}".into(), meta: o.details, ..Default::default() };
         let small = crate::ExportOpts { ext: "jpg", long_edge: 640, quality: 80, name: "{n}".into(), ..Default::default() };
         let b = crate::export_prepared(f, &src, &big_dir, &big, n)?;
@@ -82,11 +90,16 @@ pub fn make(files: &[PathBuf], dir: &Path, o: &Options, progress: &dyn Fn(usize,
         let (w, h) = image::image_dimensions(&s).unwrap_or((3, 2));
         let rel = |p: &Path, sub: &str| format!("{sub}/{}", p.file_name().unwrap_or_default().to_string_lossy());
         items.push((rel(&b, "photos"), rel(&s, "thumbs"), w, h, caption(f, &src.0, o)));
-        progress(n, files.len());
+    }
+    if items.is_empty() {
+        for d in [&big_dir, &small_dir, dir] {
+            let _ = std::fs::remove_dir(d); // only when empty
+        }
+        return Err(format!("none of the photos could be read. {}", failed[0]));
     }
     let page = dir.join("index.html");
     std::fs::write(&page, html(&o.title, &items)).map_err(|e| e.to_string())?;
-    Ok(page)
+    Ok((page, failed))
 }
 
 /// The page: a justified grid of thumbnails, and a full-screen viewer (click, arrows, Escape).
@@ -175,7 +188,8 @@ mod tests {
         let out = new_folder(&dir, "Roll <12>").unwrap();
         assert_eq!(out.file_name().unwrap(), "roll-12-gallery");
         assert_eq!(new_folder(&dir, "Roll <12>").unwrap().file_name().unwrap(), "roll-12-gallery-2");
-        let page = make(&files, &out, &Options { title: "Roll <12>".into(), ..Default::default() }, &|_, _| {}).unwrap();
+        let (page, left_out) = make(&files, &out, &Options { title: "Roll <12>".into(), ..Default::default() }, &|_, _| {}).unwrap();
+        assert!(left_out.is_empty());
         let html = std::fs::read_to_string(&page).unwrap();
         assert!(html.contains("<title>Roll &lt;12&gt;</title>") && html.contains("3 photos"));
         assert_eq!(html.matches("class=\"t\"").count(), 3);

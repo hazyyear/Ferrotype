@@ -219,7 +219,7 @@ impl App {
                 self.hist_pos = self.history.len() - 1;
                 self.params = p;
                 self.thumb_due = true;
-                said.push(format!("The edits to {} were changed by another program and are shown here now (undo brings yours back)", name(&f)));
+                said.insert(0, "Now with the edits another program made (undo brings yours back)".into());
             }
             crate::saver::opened(&f, saver::Seen::of(&std::fs::read(crate::sidecar(&f))));
         }

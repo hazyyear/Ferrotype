@@ -115,7 +115,7 @@ pub fn stack_files(files: &[PathBuf], progress: &dyn Fn(&str)) -> Result<PathBuf
     }
     let r = n / 2;
     progress("Loading the middle frame");
-    let reference = crate::load::load(&files[r])?;
+    let reference = crate::load_named(&files[r])?;
     let (w, h) = reference.dimensions();
     let (ref_s, top) = scale(&reference);
     let mut st = Stack::new(w, h);
@@ -126,7 +126,7 @@ pub fn stack_files(files: &[PathBuf], progress: &dyn Fn(&str)) -> Result<PathBuf
             continue;
         }
         progress(&format!("Frame {} of {n}", i + 1));
-        let img = crate::load::load(f)?;
+        let img = crate::load_named(f)?;
         if img.dimensions() != (w, h) {
             return Err(format!("{} is not the same size as the others", f.file_name().unwrap_or_default().to_string_lossy()));
         }
@@ -137,10 +137,7 @@ pub fn stack_files(files: &[PathBuf], progress: &dyn Fn(&str)) -> Result<PathBuf
     progress("Saving");
     let dir = files[0].parent().unwrap_or(Path::new("."));
     let out = crate::claim_output(dir, &format!("{}-stack", crate::export_stem(&files[0])), "exr")?;
-    image::DynamicImage::ImageRgb32F(out_img).save(&out).map_err(|e| {
-        let _ = std::fs::remove_file(&out);
-        e.to_string()
-    })?;
+    crate::output::write_exr(out_img, &out)?;
     // Keep the lens profile and camera details of the first frame, so lens corrections still work.
     if let Some(p) = crate::read_params(&files[0]).filter(|p| !p.lens.is_empty()) {
         let q = crate::develop::Params { lens: p.lens, lens_focal: p.lens_focal, lens_f: p.lens_f, lens_crop: p.lens_crop, ..Default::default() };

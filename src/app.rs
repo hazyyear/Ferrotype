@@ -317,6 +317,8 @@ pub(crate) struct Opened {
     /// The preview's render stages, already made with the photo's saved settings when it was read ahead: its
     /// first picture is then a matter of showing them.
     warm: Option<Arc<Mutex<develop::Cache>>>,
+    /// A JPEG that ends in the middle of its picture.
+    short: bool,
 }
 
 impl Opened {
@@ -335,7 +337,7 @@ impl Opened {
         develop::apply_cam_curve(&mut shown, &cam);
         let before = to_color_image(&encode(&shown));
         let auto_base = negative::auto_base(&preview);
-        Ok(Opened { full: Arc::new(full), delta: None, preview: Arc::new(preview), draft: Arc::new(draft), before: Arc::new(before), auto_base, cam, warm: None })
+        Ok(Opened { full: Arc::new(full), delta: None, preview: Arc::new(preview), draft: Arc::new(draft), before: Arc::new(before), auto_base, cam, warm: None, short: load::cut_short(path) })
     }
 
     /// The settings `path` opens with: its saved edits, and for a RAW opened the first time its camera's curve.
@@ -761,7 +763,7 @@ pub(crate) fn panic_text(e: &(dyn std::any::Any + Send)) -> String {
 /// A status message that reports something going wrong.
 fn status_is_error(s: &str) -> bool {
     let l = s.to_lowercase();
-    ["fail", "could not", "couldn't", "can't", "cannot", "error", "not saved", "stopped unexpectedly"].iter().any(|w| l.contains(w))
+    ["fail", "could not", "couldn't", "can't", "cannot", "error", "not saved", "stopped unexpectedly", "damaged", "cut short"].iter().any(|w| l.contains(w))
 }
 
 fn user_preset_dir() -> Option<PathBuf> {
@@ -1437,7 +1439,7 @@ impl App {
         self.loading = false;
         match r {
             Ok(o) => {
-                let Opened { full, delta, preview, draft, before, auto_base, cam, warm } = *o;
+                let Opened { full, delta, preview, draft, before, auto_base, cam, warm, short } = *o;
                 // Stages made while the photo before was on screen take the place of the preview's (a render
                 // of that photo still running keeps the old ones to itself).
                 if let Some(w) = warm {
@@ -1457,6 +1459,8 @@ impl App {
                 // the moment the photo opened.
                 self.status = if self.disk.damaged {
                     format!("{} × {}. This photo's edits file was damaged, so it starts fresh. The old file is kept as .damaged", full.width(), full.height())
+                } else if short {
+                    format!("{} × {}. This file is cut short, so part of the picture is missing", full.width(), full.height())
                 } else {
                     format!("{} × {}", full.width(), full.height())
                 };
@@ -3674,7 +3678,10 @@ impl App {
                 })
             }));
             let _ = tx.send(Msg::Status(match r {
-                Ok(page) => format!("Web gallery saved: {}", page.parent().unwrap_or(&page).display()),
+                Ok((page, left_out)) => match left_out.first() {
+                    None => format!("Web gallery saved: {}", page.parent().unwrap_or(&page).display()),
+                    Some(e) => format!("Web gallery saved without {} that could not be read, first: {e}", left_out.len()),
+                },
                 Err(e) => format!("Web gallery failed: {e}"),
             }));
             ctx.request_repaint();
@@ -8078,7 +8085,7 @@ mod kept_tests {
 
     fn photo(px: u32) -> Opened {
         let img = |n: u32| Arc::new(Rgb32FImage::new(n, 1));
-        Opened { full: img(px), delta: Some(Arc::new(vec![0.0; 4])), preview: img(1), draft: img(1), before: Arc::new(ColorImage::filled([1, 1], Color32::BLACK)), auto_base: [1.0; 3], cam: vec![], warm: None }
+        Opened { full: img(px), delta: Some(Arc::new(vec![0.0; 4])), preview: img(1), draft: img(1), before: Arc::new(ColorImage::filled([1, 1], Color32::BLACK)), auto_base: [1.0; 3], cam: vec![], warm: None, short: false }
     }
 
     fn names(k: &Kept) -> Vec<&str> {
