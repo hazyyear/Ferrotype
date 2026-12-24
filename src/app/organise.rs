@@ -332,6 +332,8 @@ impl App {
             self.lib.grid = Grid::default();
             self.lib.anchor = None;
             self.burst_open.clear();
+            // Undo must not change photos that are out of sight.
+            (self.lib.undo, self.lib.redo) = (vec![], vec![]);
         }
         let Some(dir) = dir else { return };
         self.lib.back = Some(dir.to_path_buf());
