@@ -1003,7 +1003,9 @@ impl App {
         if self.lib_multi.len() < 2 && self.lib_sel.is_none() {
             return vec![];
         }
-        self.lib_visible().into_iter().filter(|f| if self.lib_multi.len() >= 2 { self.lib_multi.contains(f) } else { self.lib_sel.as_ref() == Some(f) }).collect()
+        // A set: Select all on a big roll would otherwise compare every frame with every other, each time it's drawn.
+        let on: std::collections::HashSet<&PathBuf> = if self.lib_multi.len() >= 2 { self.lib_multi.iter().collect() } else { self.lib_sel.iter().collect() };
+        self.lib_visible().into_iter().filter(|f| on.contains(f)).collect()
     }
 
     /// The selection when `f` is one of several selected, else `f` alone.
@@ -1016,7 +1018,10 @@ impl App {
         match self.module {
             Module::Library => self.selection(),
             Module::Cull => self.lib_sel.iter().cloned().collect(),
-            Module::Scan if self.scan.page == 2 => self.files.iter().filter(|f| self.scan.sel.contains(f)).cloned().collect(),
+            Module::Scan if self.scan.page == 2 => {
+                let on: std::collections::HashSet<&PathBuf> = self.scan.sel.iter().collect();
+                self.files.iter().filter(|f| on.contains(f)).cloned().collect()
+            }
             _ => self.current.iter().cloned().collect(),
         }
     }
@@ -1071,13 +1076,15 @@ impl App {
             self.status = why.into();
             return;
         }
-        // What can't be undone asks first.
+        // What can't be undone asks first, and so does what is easy to do by accident to a whole roll.
         let (title, text, verb) = match c {
             Cmd::MoveRejects => {
                 let n = self.reject_count();
                 (format!("Move {}?", plural(n, "reject", "rejects")), "They go into a _rejects folder next to this roll, with their settings. Nothing is deleted, but they leave the roll.".to_string(), format!("Move {n}"))
             }
-            Cmd::RemoveCopy => (format!("Remove {}?", plural(on.len(), "virtual copy", "virtual copies")), "The edits made on it are lost. The photo itself stays as it is.".into(), "Remove".into()),
+            Cmd::VirtualCopy if on.len() > 20 => (format!("Make {} virtual copies?", on.len()), "Each is a second set of edits for the same photo. The photo files aren't copied.".into(), format!("Make {}", on.len())),
+            Cmd::RemoveCopy if on.len() > 1 => (format!("Remove {}?", plural(on.len(), "virtual copy", "virtual copies")), "The edits made on them are lost. The photos themselves stay as they are.".into(), "Remove".into()),
+            Cmd::RemoveCopy => ("Remove this virtual copy?".into(), "The edits made on it are lost. The photo itself stays as it is.".into(), "Remove".into()),
             Cmd::DeleteCollection(i) => {
                 let Some(c) = self.collections.get(i) else { return };
                 (format!("Delete {}?", c.name), "Only the collection goes. The photos and their edits stay where they are.".into(), "Delete".into())
@@ -1155,7 +1162,7 @@ impl App {
                     self.photo = None;
                     self.open_path(ctx, &d);
                 }
-                self.status = match r { Ok(n) => format!("Put back {n} names"), Err(e) => format!("Could not undo: {e}") };
+                self.status = match r { Ok(_) => "The old names are back".into(), Err(e) => format!("Could not undo: {e}") };
             }
             Cmd::Folder => {
                 let f = sole.or_else(|| self.folder.clone());
@@ -1256,6 +1263,8 @@ impl App {
                     self.remove_copy(f);
                 }
                 self.lib_multi.clear();
+                // Its photo is next to it: stay there.
+                self.lib_sel = on.first().and_then(|f| load::copy_of(f)).filter(|o| self.files.contains(o)).or(self.lib_sel.take());
                 self.status = format!("Removed {}", plural(on.len(), "virtual copy", "virtual copies"));
             }
             Cmd::AddTo(i) => self.add_to_collection(i, on),
@@ -1435,11 +1444,8 @@ impl App {
     fn add_to_collection(&mut self, i: usize, on: Vec<PathBuf>) {
         let Some(c) = self.collections.get_mut(i).filter(|c| !c.is_smart()) else { return };
         let before = c.files.len();
-        for f in on {
-            if !c.files.contains(&f) {
-                c.files.push(f);
-            }
-        }
+        let has: std::collections::HashSet<PathBuf> = c.files.iter().cloned().collect();
+        c.files.extend(on.into_iter().filter(|f| !has.contains(f)));
         self.status = match c.files.len() - before { 0 => format!("Already in {}", c.name), n => format!("Added {} to {}", frames(n), c.name) };
         self.save_collections();
     }

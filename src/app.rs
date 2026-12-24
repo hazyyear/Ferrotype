@@ -1753,7 +1753,7 @@ impl App {
                 Msg::Renamed(r) => match r {
                     Ok(moved) => {
                         let photos = moved.iter().filter(|(a, _)| load::is_supported(a)).count();
-                        self.status = format!("Renamed {photos} photos. File, Undo last rename puts the names back");
+                        self.status = format!("Renamed {photos} photo{}. Undo last rename, under File, takes it back", if photos == 1 { "" } else { "s" });
                         // A virtual copy moves only as its sidecar: `moved_to` finds its new name too.
                         let map = |p: &mut Option<PathBuf>| if let Some(new) = p.as_deref().and_then(|c| crate::rename::moved_to(&moved, c)) { *p = Some(new) };
                         map(&mut self.current);
