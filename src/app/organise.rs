@@ -348,6 +348,15 @@ impl App {
         }
     }
 
+    /// The collection on screen is gone: back to the folder it was opened from.
+    pub(super) fn leave_collection(&mut self, ctx: &egui::Context) {
+        self.collection = None;
+        match self.lib.back.clone() {
+            Some(d) => self.open_path(ctx, &d),
+            None => self.show_files(ctx, vec![], None),
+        }
+    }
+
     /// The folder has folders of photos in it. (Its rejects aren't part of the roll.)
     pub(super) fn has_folders(&self) -> bool {
         self.subdirs.iter().any(|d| !d.ends_with("_rejects"))

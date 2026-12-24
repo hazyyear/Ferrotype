@@ -1459,7 +1459,7 @@ impl App {
             Cmd::DeleteCollection(i) => {
                 let c = self.collections.remove(i);
                 if self.collection.as_ref() == Some(&c.name) {
-                    self.collection = None;
+                    self.leave_collection(ctx);
                 }
                 self.status = format!("Deleted the collection {}", c.name);
                 self.save_collections();
