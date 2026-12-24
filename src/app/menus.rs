@@ -1087,6 +1087,8 @@ impl App {
     fn targets(&self) -> Vec<PathBuf> {
         match self.module {
             Module::Library => self.selection(),
+            // Past the last frame none is on screen.
+            Module::Cull if self.cull.end => vec![],
             Module::Cull => self.lib_sel.iter().cloned().collect(),
             Module::Scan if self.scan.page == 2 => {
                 let on: std::collections::HashSet<&PathBuf> = self.scan.sel.iter().collect();
@@ -1099,7 +1101,7 @@ impl App {
     /// The frames selected, when there are several, else every frame shown: what contact sheets, galleries and
     /// geotagging work on.
     pub(super) fn selected_or_shown(&self) -> Vec<PathBuf> {
-        if self.lib_multi.len() >= 2 && self.module == Module::Library { self.selection() } else { self.lib_visible() }
+        if self.lib_multi.len() >= 2 && self.module == Module::Library { self.selection() } else { self.cull_listed().unwrap_or_else(|| self.lib_visible()) }
     }
 
     fn reject_count(&self) -> usize {

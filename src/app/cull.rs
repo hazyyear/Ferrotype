@@ -274,6 +274,11 @@ impl App {
 
     // ---------- going through the frames ----------
 
+    /// The frames of the list chosen in Cull (unrated, picks or rejects), when that is the one on screen.
+    pub(super) fn cull_listed(&self) -> Option<Vec<PathBuf>> {
+        (self.module == Module::Cull && self.cull.only > 0).then(|| self.cull.frames.to_vec())
+    }
+
     /// Work out the frames Cull goes through and the one it is on, before its panel, strip and picture are drawn.
     fn cull_frames(&mut self) {
         let generation = self.thumb_gen.load(std::sync::atomic::Ordering::Relaxed);

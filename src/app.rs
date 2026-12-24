@@ -3428,7 +3428,7 @@ impl App {
         } else if self.module == Module::Library && self.lib_multi.len() >= 2 {
             self.in_shown_order(&self.lib_multi)
         } else {
-            self.lib_visible()
+            self.cull_listed().unwrap_or_else(|| self.lib_visible())
         };
         frames.retain(|f| self.meta.get(f).is_none_or(|m| m.flag >= 0));
         frames
