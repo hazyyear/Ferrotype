@@ -72,30 +72,56 @@ struct Saved<'a> {
     edits: &'a Params,
     #[serde(skip_serializing_if = "Option::is_none")]
     xmp_seen: Option<xmp::Meta>,
+    /// Made on a RAW that opened the way the camera was held (see `keep_as_seen`). Only written where it matters.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    raw_upright: bool,
 }
 
-/// `xmp_seen` of a saved sidecar.
-fn xmp_seen(json: &[u8]) -> Option<xmp::Meta> {
-    #[derive(serde::Deserialize, Default)]
-    #[serde(default)]
-    struct Of {
-        xmp_seen: Option<xmp::Meta>,
+/// What a saved sidecar holds besides the edits (see `Saved`).
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct Notes {
+    xmp_seen: Option<xmp::Meta>,
+    raw_upright: bool,
+}
+
+/// The edits in a sidecar of `path`, None when they can't be read.
+fn parse_edits(path: &Path, json: &[u8]) -> Option<(Params, Notes)> {
+    let mut p = serde_json::from_slice::<Params>(json).ok()?;
+    let notes = serde_json::from_slice::<Notes>(json).unwrap_or_default();
+    // Saved before the camera curve: its settings were made on the flat look (see `wants_cam_curve`).
+    if !json.windows(9).any(|w| w == b"\"process\"") {
+        p.process = 1;
     }
-    serde_json::from_slice::<Of>(json).ok()?.xmp_seen
+    if !notes.raw_upright {
+        keep_as_seen(path, &mut p);
+    }
+    Some((p, notes))
+}
+
+/// Older versions opened every RAW but a DNG as the sensor lay, so one taken upright lay on its side. Edits made
+/// then keep the picture as it was left: turned by hand, or lying as it was cropped and masked.
+fn keep_as_seen(path: &Path, p: &mut Params) {
+    if !p.is_edited() && p.snapshots.is_empty() {
+        return;
+    }
+    let turns = load::raw_turns(path);
+    if turns == 0 {
+        return;
+    }
+    let as_seen = |q: &mut Params| if q.is_edited() { q.rot90 = (q.rot90 % 4 + 4 - turns) % 4 };
+    as_seen(p);
+    p.snapshots.iter_mut().for_each(|s| as_seen(&mut s.params));
 }
 
 /// The edits on disk (None: there are none, or they can't be read) and the sidecar file as it was read.
 fn read_edits(path: &Path) -> (Option<Params>, std::io::Result<Vec<u8>>) {
     let file = std::fs::read(sidecar(path));
     let mut p = match &file {
-        Ok(b) => serde_json::from_slice::<Params>(b).ok().map(|mut p| {
-            // Saved before the camera curve: its settings were made on the flat look (see `wants_cam_curve`).
-            if !b.windows(9).any(|w| w == b"\"process\"") {
-                p.process = 1;
-            }
+        Ok(b) => parse_edits(path, b).map(|(mut p, notes)| {
             // Ratings, labels, keywords, titles and captions set in Lightroom, darktable or Bridge since win over ours.
             if let Some(x) = read_lossy(&xmp_path(path)) {
-                xmp::Meta::read(&x).merge(xmp_seen(b).as_ref(), &mut p);
+                xmp::Meta::read(&x).merge(notes.xmp_seen.as_ref(), &mut p);
             }
             p.migrate();
             p
@@ -244,8 +270,8 @@ fn write_sidecar(path: &Path, p: &Params, durable: bool) -> std::io::Result<()> 
     let mut p = std::borrow::Cow::Borrowed(p);
     let mut before = None;
     match file {
-        Ok(b) => match serde_json::from_slice::<Params>(&b) {
-            Ok(old) => {
+        Ok(b) => match parse_edits(path, &b) {
+            Some((old, notes)) => {
                 // Another window or a sync service wrote these since the photo was opened here: keep them too.
                 if saver::known(path).is_some_and(|k| k != at) {
                     let kept = keep_version(p.to_mut(), &old);
@@ -253,11 +279,11 @@ fn write_sidecar(path: &Path, p: &Params, durable: bool) -> std::io::Result<()> 
                         saver::tell(saver::News::Clash(path.to_path_buf(), kept));
                     }
                 }
-                before = Some((xmp::Meta::of(&old), xmp_seen(&b)));
+                before = Some((xmp::Meta::of(&old), notes.xmp_seen));
             }
             // Never write over edits we couldn't read: keep them as `….ferrotype.json.damaged` (or `.damaged-2`…, so
             // an earlier damaged copy isn't replaced) for repair by hand.
-            Err(_) => {
+            None => {
                 let keep = (1..).map(|k| {
                     let mut s = dest.clone().into_os_string();
                     s.push(if k == 1 { ".damaged".to_string() } else { format!(".damaged-{k}") });
@@ -275,7 +301,7 @@ fn write_sidecar(path: &Path, p: &Params, durable: bool) -> std::io::Result<()> 
     }
     // The XMP first: what it says afterwards is noted in the sidecar (`xmp_seen`).
     let xmp_seen = write_xmp(path, &p, before.as_ref());
-    let json = serde_json::to_vec_pretty(&Saved { edits: &p, xmp_seen })?;
+    let json = serde_json::to_vec_pretty(&Saved { edits: &p, xmp_seen, raw_upright: load::raw_turns(path) != 0 })?;
     write_atomic_as(&dest, &json, durable)?;
     saver::wrote(path, &json);
     Ok(())
@@ -1841,6 +1867,42 @@ mod save_tests {
         std::fs::write(d.join("B.jpg"), "photo").unwrap();
         write_params(&d.join("B.jpg"), &p).unwrap();
         assert!(!std::fs::read_to_string(sidecar(&d.join("B.jpg"))).unwrap().contains("xmp_seen"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// The start of a RAW: a TIFF directory with only the camera's orientation in it.
+    fn raw_held(o: u16) -> Vec<u8> {
+        let mut b = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".to_vec();
+        b.extend(o.to_le_bytes());
+        b.extend([0; 12]);
+        b
+    }
+
+    #[test]
+    fn edits_from_before_raws_opened_upright_keep_their_picture() {
+        let d = dir("upright");
+        let raw = |name: &str, o: u16, edits: &str| {
+            let f = d.join(name);
+            std::fs::write(&f, raw_held(o)).unwrap();
+            std::fs::write(sidecar(&f), edits).unwrap();
+            f
+        };
+        let turns = |f: &Path| read_params(f).unwrap().rot90;
+        // Turned by hand to stand upright, as the camera was held: nothing is left to do.
+        let f = raw("a.NEF", 6, r#"{"exposure": 0.5, "rot90": 1, "process": 2, "snapshots": [{"name": "lying", "params": {"contrast": 9.0}}]}"#);
+        let p = read_params(&f).unwrap();
+        assert_eq!((p.rot90, p.snapshots[0].params.rot90), (0, 3));
+        // Saved again and read again, by this version's rules.
+        write_params(&f, &p).unwrap();
+        assert!(std::fs::read_to_string(sidecar(&f)).unwrap().contains("raw_upright") && read_params(&f).unwrap() == p);
+        // Edited but left lying: it stays so. Only rated: upright.
+        assert_eq!(turns(&raw("b.NEF", 8, r#"{"exposure": 0.5, "process": 2}"#)), 1);
+        assert_eq!(turns(&raw("c.NEF", 8, r#"{"rating": 4, "keywords": ["x"], "process": 2}"#)), 0);
+        // A DNG always opened upright, and a RAW held level doesn't need the note.
+        assert_eq!(turns(&raw("d.dng", 6, r#"{"exposure": 0.5, "rot90": 1, "process": 2}"#)), 1);
+        let f = raw("e.NEF", 1, r#"{"exposure": 0.5, "rot90": 1, "process": 2}"#);
+        write_params(&f, &read_params(&f).unwrap()).unwrap();
+        assert!(turns(&f) == 1 && !std::fs::read_to_string(sidecar(&f)).unwrap().contains("raw_upright"));
         std::fs::remove_dir_all(&d).unwrap();
     }
 

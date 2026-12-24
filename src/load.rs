@@ -176,7 +176,7 @@ fn load_raw(path: &Path) -> Result<Rgb32FImage, String> {
     let src = whole_raw(path)?;
     let dec = rawler::get_decoder(&src).map_err(raw_error)?;
     let raw = dec.raw_image(&src, &RawDecodeParams::default(), false).map_err(raw_error)?;
-    let orient = Orientation::from_exif(raw.orientation.to_u16() as u8).unwrap_or(Orientation::NoTransforms);
+    let orient = upright(orientation(path));
     // Our own demosaicing (RCD, X-Trans) and colour where we handle the sensor; rawler's develop otherwise.
     if let Some(img) = crate::demosaic::develop(&raw) {
         let mut img = DynamicImage::ImageRgb32F(img);
@@ -269,33 +269,57 @@ pub fn exif_block(path: &Path) -> Option<Vec<u8>> {
     dec.exif_metadata().ok()?
 }
 
+fn upright(o: u16) -> Orientation {
+    Orientation::from_exif(o as u8).unwrap_or(Orientation::NoTransforms)
+}
+
 /// How the file says the camera was held: the EXIF orientation, 1 to 8 (1 when it doesn't say). Remembered for
-/// each file, since the settings of a photo that only Lightroom has edited need it every time they are read.
+/// each file: opening a photo asks, and so does reading its settings.
 pub fn orientation(path: &Path) -> u16 {
     type Known = std::collections::HashMap<std::path::PathBuf, (Option<crate::app::Stamp>, u16)>;
     static KNOWN: std::sync::LazyLock<std::sync::Mutex<Known>> = std::sync::LazyLock::new(Default::default);
     let known = || KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let real = copy_of(path);
+    let path = real.as_deref().unwrap_or(path);
     let at = crate::app::stamp(path);
     if let Some((_, o)) = known().get(path).filter(|k| k.0 == at) {
         return *o;
     }
+    let raw = is_raw(path);
     let read = || {
-        if is_raw(path) {
+        if raw {
+            // The first directory has it in most formats, a few hundred bytes into the file.
+            if let Some((Some(o), _)) = tiff_tag(path, 274) {
+                return Some(o);
+            }
             let src = raw_source(path).ok()?;
             return rawler::get_decoder(&src).ok()?.raw_metadata(&src, &RawDecodeParams::default()).ok()?.exif.orientation;
         }
         Orientation::from_exif_chunk(&exif_block(path)?).map(|o| o.to_exif() as u16)
     };
-    let o = std::panic::catch_unwind(read).ok().flatten().filter(|o| (1..=8).contains(o)).unwrap_or(1);
+    // No camera mirrors its RAWs.
+    let real = |o: &u16| if raw { matches!(o, 3 | 6 | 8) } else { (1..=8).contains(o) };
+    let o = std::panic::catch_unwind(read).ok().flatten().filter(real).unwrap_or(1);
     known().insert(path.to_path_buf(), (at, o));
     o
 }
 
-/// The XMP packet inside a photo, where Lightroom and Bridge keep a JPEG's, TIFF's or DNG's rating, keywords and
-/// caption. Only the file's start and index are read.
-pub fn embedded_xmp(path: &Path) -> Option<String> {
+/// The quarter turns clockwise a RAW gets when it opens that it did not get in older versions: they passed the
+/// camera's orientation on for DNGs only.
+pub fn raw_turns(path: &Path) -> u8 {
+    let real = copy_of(path);
+    let path = real.as_deref().unwrap_or(path);
+    if !is_raw(path) || matches!(ext(path).as_str(), "dng" | "qtk") {
+        return 0;
+    }
+    match orientation(path) { 3 => 2, 6 => 1, 8 => 3, _ => 0 }
+}
+
+/// A tag of the first directory of a TIFF or a RAW built like one: its value when it is one short number, and its
+/// bytes (none when there are more than 8 MB). Only the file's start and that directory are read.
+fn tiff_tag(path: &Path, tag: u16) -> Option<(Option<u16>, Vec<u8>)> {
     use std::io::{Read, Seek, SeekFrom};
-    /// Far more than any packet there is.
+    /// Far more than any XMP packet there is.
     const MOST: u64 = 8 << 20;
     let mut f = std::io::BufReader::with_capacity(4096, std::fs::File::open(path).ok()?);
     let mut take = |at: SeekFrom, n: u64| {
@@ -305,47 +329,75 @@ pub fn embedded_xmp(path: &Path) -> Option<String> {
         Some(b)
     };
     let head = take(SeekFrom::Start(0), 8)?;
-    let bytes = if head.starts_with(&[0xff, 0xd8]) {
-        const NAME: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
+    // TIFF, then Panasonic's and Olympus's own numbers for it.
+    let le = match &head[..4] { b"II*\0" | b"IIU\0" | b"IIRO" | b"IIRS" => true, b"MM\0*" | b"MMOR" => false, _ => return None };
+    let u16_ = |b: &[u8]| if le { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) };
+    let u32_ = |b: &[u8]| if le { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) } else { u32::from_be_bytes([b[0], b[1], b[2], b[3]]) };
+    let ifd = u32_(&head[4..]) as u64;
+    let n = u16_(&take(SeekFrom::Start(ifd), 2)?) as u64;
+    let entries = take(SeekFrom::Start(ifd + 2), n * 12)?;
+    let e = entries.chunks_exact(12).find(|e| u16_(e) == tag)?;
+    let (kind, len) = (u16_(&e[2..]), u32_(&e[4..]) as u64);
+    if kind == 3 && len == 1 {
+        return Some((Some(u16_(&e[8..])), vec![]));
+    }
+    Some((None, Some(len).filter(|l| (5..=MOST).contains(l)).and_then(|l| take(SeekFrom::Start(u32_(&e[8..]) as u64), l)).unwrap_or_default()))
+}
+
+/// The XMP packet inside a photo, where Lightroom and Bridge keep a JPEG's, TIFF's or DNG's rating, keywords and
+/// caption. Only the file's start and index are read.
+pub fn embedded_xmp(path: &Path) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    const NAME: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
+    let mut f = std::io::BufReader::with_capacity(4096, std::fs::File::open(path).ok()?);
+    let mut take = |at: u64, n: usize| {
+        f.seek(SeekFrom::Start(at)).ok()?;
+        let mut b = vec![0; n];
+        f.read_exact(&mut b).ok().map(|()| b)
+    };
+    let bytes = if take(0, 2)? == [0xff, 0xd8] {
         let mut at = 2u64;
         loop {
-            let m = take(SeekFrom::Start(at), 4)?;
+            let m = take(at, 4)?;
             // The segments before the picture; it starts at SOS.
             if m[0] != 0xff || m[1] == 0xda || m[1] == 0xd9 {
                 return None;
             }
-            let len = u16::from_be_bytes([m[2], m[3]]) as u64;
-            if m[1] == 0xe1 && len > 2 + NAME.len() as u64 {
-                let b = take(SeekFrom::Start(at + 4), len - 2)?;
+            let len = u16::from_be_bytes([m[2], m[3]]) as usize;
+            if m[1] == 0xe1 && len > 2 + NAME.len() {
+                let b = take(at + 4, len - 2)?;
                 if b.starts_with(NAME) {
                     break b[NAME.len()..].to_vec();
                 }
             }
-            at += 2 + len.max(2);
+            at += 2 + len.max(2) as u64;
         }
     } else {
-        let le = match &head[..4] { b"II*\0" => true, b"MM\0*" => false, _ => return None };
-        let u16_ = |b: &[u8]| if le { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) };
-        let u32_ = |b: &[u8]| if le { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) } else { u32::from_be_bytes([b[0], b[1], b[2], b[3]]) };
-        let ifd = u32_(&head[4..]) as u64;
-        let n = u16_(&take(SeekFrom::Start(ifd), 2)?) as u64;
-        let entries = take(SeekFrom::Start(ifd + 2), n * 12)?;
-        let e = entries.chunks_exact(12).find(|e| u16_(e) == 700)?;
-        let len = u32_(&e[4..]) as u64;
-        take(SeekFrom::Start(u32_(&e[8..]) as u64), Some(len).filter(|l| (5..=MOST).contains(l))?)?
+        tiff_tag(path, 700).map(|t| t.1).filter(|b| !b.is_empty())?
     };
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// The JPEG a camera stores inside a RAW file (its own rendering), or a smaller thumbnail.
+/// The JPEG a camera stores inside a RAW file (its own rendering), or a smaller thumbnail, upright.
 fn embedded_preview(path: &Path) -> Option<DynamicImage> {
+    let (mut img, turn) = stored_preview(path)?;
+    img.apply_orientation(turn);
+    Some(img)
+}
+
+/// `embedded_preview` as it is stored, which is as the sensor saw it, and the turn that puts it upright.
+fn stored_preview(path: &Path) -> Option<(DynamicImage, Orientation)> {
     let read = || {
         let src = raw_source(path).ok()?;
         let dec = rawler::get_decoder(&src).ok()?;
         let p = RawDecodeParams::default();
         dec.preview_image(&src, &p).ok().flatten().or_else(|| dec.thumbnail_image(&src, &p).ok().flatten())
     };
-    std::panic::catch_unwind(read).ok().flatten()
+    let img = std::panic::catch_unwind(read).ok().flatten()?;
+    let o = orientation(path);
+    // One that is taller than wide although the camera was turned is upright already.
+    let done = matches!(o, 5..=8) && img.height() > img.width();
+    Some((img, if done { Orientation::NoTransforms } else { upright(o) }))
 }
 
 /// Fast small decode for thumbnails: the embedded JPEG preview for RAW files when there is one.
@@ -359,9 +411,11 @@ pub fn load_quick_toned(path: &Path, size: u32) -> Result<(Rgb32FImage, bool), S
     let real = copy_of(path);
     let path = real.as_deref().unwrap_or(path);
     if is_raw(path)
-        && let Some(img) = embedded_preview(path).filter(|i| i.width() >= size.min(160))
+        && let Some((img, turn)) = stored_preview(path).filter(|i| i.0.width() >= size.min(160))
     {
-        return Ok((linear_small(&img.thumbnail(size, size)), true));
+        let mut img = img.thumbnail(size, size);
+        img.apply_orientation(turn);
+        return Ok((linear_small(&img), true));
     }
     Ok((quick_full(path, size)?, false))
 }

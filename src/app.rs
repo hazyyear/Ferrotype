@@ -966,6 +966,10 @@ fn thumb_cache(f: &Path) -> Option<PathBuf> {
         let data = f.parent().and_then(crate::roll::read).map(|r| r.scan_data).unwrap_or_default();
         key += &format!("|scan2|{data}");
     }
+    // Made since RAWs open the way the camera was held.
+    if load::is_raw_photo(f) {
+        key += "|upright";
+    }
     Some(crate::keys::dirs_cache()?.join("thumbs").join(format!("{}.jpg", crate::keys::cache_name(&key))))
 }
 
