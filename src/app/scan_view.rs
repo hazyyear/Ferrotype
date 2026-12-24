@@ -692,9 +692,7 @@ impl App {
                     Some(2) => self.roll_find_frames(),
                     Some(3) => {
                         let skip = self.scan.sel.iter().any(|f| self.meta.get(f).is_none_or(|m| m.flag >= 0));
-                        for f in self.scan.sel.clone() {
-                            self.rate(&f, None, Some(if skip { -1 } else { 0 }), None);
-                        }
+                        self.mark(self.scan.sel.clone(), None, Some(if skip { -1 } else { 0 }), None);
                     }
                     _ => {}
                 }
