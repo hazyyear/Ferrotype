@@ -615,7 +615,7 @@ impl App {
 
     /// Select all and Clear, at the right of the Roll sheet's toolbar.
     fn scan_select(&mut self, ui: &mut Ui) {
-        if self.scan.page != 2 {
+        if self.scan.page != 2 || self.files.is_empty() {
             return;
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -720,6 +720,14 @@ impl App {
         }
     }
 
+    /// The folder a camera or tether app saves to. It is watched from then on.
+    fn pick_capture_folder(&mut self, ctx: &egui::Context) {
+        if let Some(d) = rfd::FileDialog::new().pick_folder() {
+            self.open_path(ctx, &d);
+            (self.watch, self.watch_open) = (true, true);
+        }
+    }
+
     fn scan_empty(&mut self, ui: &mut Ui, title: &str, line: &str) {
         ui.vertical_centered(|ui| {
             ui.add_space((ui.available_height() / 2.0 - 100.0).max(0.0));
@@ -729,7 +737,12 @@ impl App {
             ui.label(RichText::new(title).family(display()).size(26.0).color(BONE).extra_letter_spacing(-0.3));
             ui.label(RichText::new(line).color(TEXT2));
             ui.add_space(8.0);
-            if primary(ui, "Open roll…", true).clicked()
+            // On the Capture page the same choice as its left panel, which also starts the watch.
+            if self.scan.page == 1 {
+                if primary(ui, "Choose capture folder…", true).clicked() {
+                    self.pick_capture_folder(ui.ctx());
+                }
+            } else if primary(ui, "Open roll…", true).clicked()
                 && let Some(d) = rfd::FileDialog::new().pick_folder()
             {
                 self.open_path(ui.ctx(), &d);
@@ -1620,11 +1633,8 @@ impl App {
         ui.label(RichText::new("Shoot each frame on a light source with your camera, saving or tethering into one folder. ferrotype opens each new frame as it lands.").size(12.0).color(TEXT2));
         let name = self.folder.as_ref().map(|d| d.display().to_string()).unwrap_or_else(|| "No folder".into());
         ui.label(RichText::new(name).monospace().size(11.0).color(TEXT3));
-        if ui.add(egui::Button::new("Choose capture folder…").min_size(vec2(ui.available_width(), 30.0))).clicked()
-            && let Some(d) = rfd::FileDialog::new().pick_folder()
-        {
-            self.open_path(ui.ctx(), &d);
-            (self.watch, self.watch_open) = (true, true);
+        if ui.add(egui::Button::new("Choose capture folder…").min_size(vec2(ui.available_width(), 30.0))).clicked() {
+            self.pick_capture_folder(ui.ctx());
         }
         switch_row(ui, "Watch for new frames", &mut self.watch);
         switch_row(ui, "New frames get this conversion", &mut self.watch_apply).on_hover_text("Each new frame starts with the open frame's film base, stock and look");
@@ -1733,7 +1743,9 @@ impl App {
     }
 
     fn capture_footer(&mut self, ui: &mut Ui) {
-        if ui.add(egui::Button::new(RichText::new("Finish roll · Roll sheet").color(INK).family(semi())).fill(BONE).stroke(Stroke::NONE).min_size(vec2(ui.available_width(), 32.0))).clicked() {
+        let any = !self.files.is_empty();
+        let b = egui::Button::new(RichText::new("Finish roll · Roll sheet").color(INK).family(semi())).fill(BONE).stroke(Stroke::NONE).min_size(vec2(ui.available_width(), 32.0));
+        if ui.add_enabled(any, b).on_hover_text("Stops the watch and shows the whole roll").on_disabled_hover_text("Nothing captured yet").clicked() {
             self.watch = false;
             self.scan.page = 2;
         }
@@ -1995,6 +2007,11 @@ impl App {
         }
         // Every button here and above the grid changes many frames: what the last one did, and the way back.
         self.roll_undo_row(ui);
+        if self.files.is_empty() {
+            ui.add_space(4.0);
+            ui.label(RichText::new("Open a roll to convert, match, clean and rename all its frames at once.").size(12.0).color(TEXT2));
+            return;
+        }
         let idle = self.scan.busy.is_none();
         ui.add_space(4.0);
         ui.label(caps("Convert"));
