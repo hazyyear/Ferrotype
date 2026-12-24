@@ -4302,8 +4302,10 @@ impl App {
                             }
                         });
                     });
-                    if p.lens_focal > 0.0 {
-                        ui.label(RichText::new(format!("{:.0} mm{}", p.lens_focal, if p.lens_f > 0.0 { format!(" · f/{:.1}", p.lens_f) } else { String::new() })).size(11.5).color(TEXT2));
+                    // The photo says both, or there is no f-number and the focal length is yours to set. Going by the
+                    // focal length alone, the slider was gone at its first move.
+                    if p.lens_focal > 0.0 && p.lens_f > 0.0 {
+                        ui.label(RichText::new(format!("{:.0} mm · f/{:.1}", p.lens_focal, p.lens_f)).size(11.5).color(TEXT2));
                     } else {
                         slider(ui, "Focal length", &mut p.lens_focal, 8.0, 300.0, 0.0, None);
                     }
@@ -4823,6 +4825,7 @@ impl App {
         let own = crate::lens::db().lenses.iter().find(|l| l.name() == name).map(|l| l.crop);
         self.params.lens_crop = crate::lens::camera_crop(&shot).or(own).unwrap_or(1.0);
         (self.params.lens_focal, self.params.lens_f) = (shot.focal, shot.fnum);
+        self.status = format!("Lens profile: {name}");
         self.params.lens = name;
     }
 
