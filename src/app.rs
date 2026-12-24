@@ -2414,9 +2414,6 @@ impl App {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
             return;
         }
-        if self.crop_was.is_none() {
-            self.crop_was = Some((self.photo_gen, Box::new(self.params.clone()))); // what Esc goes back to
-        }
         let c = self.params.crop;
         let mut c = [c[0], c[1], 1.0 - c[2], 1.0 - c[3]];
         let frame = |c: [f32; 4]| Rect::from_min_max(r.lerp_inside(vec2(c[0], c[1])), r.lerp_inside(vec2(c[2], c[3])));

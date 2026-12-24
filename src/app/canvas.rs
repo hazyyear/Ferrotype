@@ -601,6 +601,7 @@ impl App {
             }
             let p = &mut self.params;
             (p.crop, p.t_rot, p.t_vert, p.t_hor, p.t_scale, p.flip_h) = (was.crop, was.t_rot, was.t_vert, was.t_hor, was.t_scale, was.flip_h);
+            self.name_step("Crop cancelled");
         }
         self.guides.clear();
         self.tool = Tool::None;
@@ -952,8 +953,11 @@ impl App {
         let ctx = ui.ctx().clone();
         let neg = self.module == Module::Negative;
         let tool = if neg { Tool::None } else { self.tool };
+        // What Esc goes back to: this photo as it was when the tool came on, also when it came on with the photo before.
         if tool != Tool::Crop {
             self.crop_was = None;
+        } else if self.photo.is_some() && self.crop_was.as_ref().is_none_or(|w| w.0 != self.photo_gen) {
+            self.crop_was = Some((self.photo_gen, Box::new(self.params.clone())));
         }
         self.hover_rgb = None;
         if self.photo.is_none() || self.tex.is_none() {
