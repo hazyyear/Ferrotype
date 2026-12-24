@@ -552,8 +552,11 @@ impl App {
                 && let Some(c) = scan::auto_crop(&g, neg)
                 && self.film.cropped.insert(cur)
             {
+                // A step of its own, after the conversion's: undo takes the crop off and leaves the picture positive.
+                self.commit();
                 self.params.crop = c;
                 self.params.neg.levels = None;
+                self.name_step("Crop to picture");
                 self.status = "Cropped to the picture. Undo takes the crop off".into();
             }
         }
