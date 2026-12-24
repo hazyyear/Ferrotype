@@ -1809,17 +1809,7 @@ impl App {
                             0 => "Nothing to rename: the names are like that already".into(),
                             n => format!("Renamed {n} photo{}", if n == 1 { "" } else { "s" }),
                         };
-                        // A virtual copy moves only as its sidecar: `moved_to` finds its new name too.
-                        let map = |p: &mut Option<PathBuf>| if let Some(new) = p.as_deref().and_then(|c| crate::rename::moved_to(&moved, c)) { *p = Some(new) };
-                        map(&mut self.current);
-                        map(&mut self.lib_sel);
-                        self.lib_multi = std::mem::take(&mut self.lib_multi).into_iter().map(|f| crate::rename::moved_to(&moved, &f).unwrap_or(f)).collect();
-                        self.marks_moved(&moved);
-                        // The roll notes on disk now use the new frame names: read them again.
-                        self.roll_dir = None;
-                        if let Some(d) = self.folder.clone() {
-                            self.open_path(ctx, &d);
-                        }
+                        self.photos_renamed(ctx, &moved);
                     }
                     Err(e) => self.status = format!("Rename failed: {e}"),
                 },
@@ -5014,6 +5004,9 @@ impl App {
             let r = crate::rename::undo(&d);
             self.status = match &r { Ok(n) => format!("Put back {n} names"), Err(e) => format!("Could not undo: {e}") };
             if r.is_ok() {
+                // The file of collections has the old names again, and undo knew the photos by the new ones.
+                self.collections = crate::library::load();
+                (self.lib.undo, self.lib.redo) = (vec![], vec![]);
                 self.current = None;
                 self.photo = None;
                 self.open_path(ui.ctx(), &d);

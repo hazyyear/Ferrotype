@@ -63,7 +63,7 @@ impl Marks {
 }
 
 /// One change to undo: what it was ("3 stars"), and each photo's marks before and after.
-struct Step {
+pub(super) struct Step {
     what: String,
     marks: Vec<(PathBuf, Marks, Marks)>,
 }
@@ -124,8 +124,8 @@ pub(super) struct Lib {
     /// Keywords met in the folders opened, by lower case.
     known: BTreeMap<String, String>,
     info: Info,
-    undo: Vec<Step>,
-    redo: Vec<Step>,
+    pub(super) undo: Vec<Step>,
+    pub(super) redo: Vec<Step>,
     /// Changes being made now have an undo of their own (Pick the sharpest of each burst).
     pub(super) own_undo: bool,
     /// Whether a field had the keyboard when this frame began, and the one before: the Enter or Esc that leaves a
@@ -697,12 +697,35 @@ impl App {
         if back { self.lib.redo.push(step) } else { self.lib.undo.push(step) }
     }
 
-    /// Photos were renamed: undo finds them under their new names.
-    pub(super) fn marks_moved(&mut self, moved: &[(PathBuf, PathBuf)]) {
-        for (f, ..) in self.lib.undo.iter_mut().chain(&mut self.lib.redo).flat_map(|s| &mut s.marks) {
-            if let Some(new) = crate::rename::moved_to(moved, f) {
-                *f = new;
+    /// Photos were renamed (from, to): everything here that knows them by name follows. A name left behind would
+    /// send the next rating to a file that isn't there, and the next save of the collections would lose the photo.
+    pub(super) fn photos_renamed(&mut self, ctx: &egui::Context, moved: &[(PathBuf, PathBuf)]) {
+        let new: HashMap<&Path, &Path> = moved.iter().map(|(a, b)| (a.as_path(), b.as_path())).collect();
+        let follow = |f: &mut PathBuf| {
+            if let Some(n) = new.get(f.as_path()) {
+                *f = n.to_path_buf();
+            } else if load::copy_of(f).is_some_and(|o| new.contains_key(o.as_path()))
+                // A virtual copy moves only as its sidecar.
+                && let Some(n) = crate::rename::moved_to(moved, f)
+            {
+                *f = n;
             }
+        };
+        self.current.iter_mut().chain(&mut self.lib_sel).chain(&mut self.lib.anchor).for_each(follow);
+        self.lib_multi.iter_mut().chain(&mut self.files).chain(&mut self.lib.info.files).for_each(follow);
+        self.lib.undo.iter_mut().chain(&mut self.lib.redo).flat_map(|s| &mut s.marks).for_each(|(f, ..)| follow(f));
+        self.collections.iter_mut().flat_map(|c| &mut c.files).for_each(follow);
+        // The roll notes on disk now use the new frame names: read them again.
+        self.roll_dir = None;
+        if let Some(d) = self.folder.clone() {
+            self.open_path(ctx, &d);
+        } else if !self.files.is_empty() {
+            // A collection, or the photos just imported: the same ones again, where they were.
+            let (sel, multi, name) = (self.lib_sel.take(), std::mem::take(&mut self.lib_multi), self.collection.take());
+            let (undo, redo, grid) = (std::mem::take(&mut self.lib.undo), std::mem::take(&mut self.lib.redo), std::mem::take(&mut self.lib.grid));
+            self.show_files(ctx, self.files.clone(), None);
+            (self.lib_sel, self.lib_multi, self.collection) = (sel, multi, name);
+            (self.lib.undo, self.lib.redo, self.lib.grid) = (undo, redo, grid);
         }
     }
 
@@ -1427,6 +1450,32 @@ mod tests {
         app.undo_marks(false);
         app.undo_marks(false);
         assert!(files[..10].iter().all(|f| state(f) == (4, 1)));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_rename_is_followed_everywhere() {
+        let (mut app, files, d) = roll("renamed", 3);
+        let new = |f: &Path| PathBuf::from(f.to_string_lossy().replace("/a", "/trip-").replace("\\a", "\\trip-"));
+        let copy = |f: &Path| PathBuf::from(format!("{}.copy2", f.display()));
+        app.rate(&files[1], Some(3), None, None);
+        // A collection is open: it has no folder to read again.
+        app.files.push(copy(&files[1]));
+        app.collection = Some("Best".into());
+        app.collections = vec![crate::library::Collection { name: "Best".into(), files: app.files.clone(), query: String::new(), folder: PathBuf::new() }];
+        app.lib_sel = Some(files[1].clone());
+        app.lib_multi = files[1..].to_vec();
+        // The last one keeps its name.
+        let moved: Vec<_> = files[..2].iter().map(|f| (f.clone(), new(f))).collect();
+        assert_eq!(crate::rename::moved_to(&moved, &copy(&files[1])), Some(copy(&new(&files[1]))));
+        app.photos_renamed(&egui::Context::default(), &moved);
+        let want = vec![new(&files[0]), new(&files[1]), files[2].clone(), copy(&new(&files[1]))];
+        let sorted = |v: &[PathBuf]| v.iter().cloned().collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(sorted(&app.files), sorted(&want));
+        assert_eq!(app.collections[0].files, want);
+        assert_eq!((app.collection.as_deref(), app.lib_sel.clone()), (Some("Best"), Some(want[1].clone())));
+        assert_eq!(app.lib_multi, want[1..3]);
+        assert_eq!(app.lib.undo[0].marks[0].0, want[1]);
         let _ = std::fs::remove_dir_all(&d);
     }
 
