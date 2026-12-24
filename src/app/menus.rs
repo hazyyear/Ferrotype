@@ -1935,6 +1935,10 @@ impl App {
             self.binding = None;
             return;
         }
+        // Shift, Ctrl, Alt and Cmd arrive as keys of their own, before the one they are held for.
+        if matches!(key, Key::ShiftLeft | Key::ShiftRight | Key::ControlLeft | Key::ControlRight | Key::AltLeft | Key::AltRight | Key::SuperLeft | Key::SuperRight) {
+            return;
+        }
         if held.command || held.ctrl || held.alt {
             // Still waiting: the next key can be a good one.
             self.menu.keys_note = "Use a key on its own, or with Shift. Ctrl, Cmd and Alt shortcuts are fixed.".into();
