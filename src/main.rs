@@ -743,9 +743,14 @@ pub fn make_pano(files: &[PathBuf], proj: pano::Projection, warp: bool, progress
     // budget and each is shrunk as soon as it is loaded; two load at a time so full-size copies don't pile up.
     let per_frame = PANO_INPUT_MP * 1e6 / files.len().max(1) as f64;
     let mut imgs: Vec<Rgb32FImage> = Vec::with_capacity(files.len());
+    // The camera's tone curve, from the first photo: with it a panorama of RAWs looks like the RAWs.
+    let curve = std::sync::OnceLock::new();
     for pair in files.chunks(2) {
         let done: Vec<Rgb32FImage> = pair.par_iter().map(|f| {
             let img = load::load(f)?;
+            if *f == files[0] {
+                curve.get_or_init(|| hdrmerge::curve_of(f, &img));
+            }
             let prof = read_params(f).filter(|p| !p.lens.is_empty()).map(|p| (p.lens, p.lens_focal, p.lens_f, p.lens_crop)).or_else(|| lens::detect(f));
             let img = match prof {
                 Some((lens, lens_focal, lens_f, lens_crop)) => develop::geometry(&img, &Params { lens, lens_focal, lens_f, lens_crop, ..Default::default() }),
@@ -766,7 +771,7 @@ pub fn make_pano(files: &[PathBuf], proj: pano::Projection, warp: bool, progress
     let mut enc = pano;
     enc.par_iter_mut().for_each(|v| *v = load::linear_to_srgb(*v));
     save_output(enc, &out, 100).inspect_err(|_| { let _ = std::fs::remove_file(&out); })?;
-    write_params(&out, &Params { crop, ..Default::default() }).map_err(|e| e.to_string())?;
+    write_params(&out, &Params { crop, cam_curve: curve.into_inner().unwrap_or_default(), ..Default::default() }).map_err(|e| e.to_string())?;
     Ok(out)
 }
 
