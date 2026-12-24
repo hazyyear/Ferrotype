@@ -265,11 +265,13 @@ fn describe_masks(a: &Params, b: &Params) -> (String, String) {
             return plain(format!("{name}: Reset"));
         }
         let (what, val) = describe_change(&x.adj, &y.adj);
-        // Sharpness and colour noise are kept as an offset from the photo's defaults.
+        // As on the mask's own sliders: Temp runs from −100 to 100 there, and Sharpness and Colour noise are kept
+        // as an offset from the photo's defaults.
         let d = Params::default();
         let val = match what.as_str() {
             "Sharpening" => value((y.adj.sh_amt - d.sh_amt) as f64, Signed),
             "Colour noise" => value((y.adj.nr_col - d.nr_col) as f64, Signed),
+            "Temp" => value(((y.adj.temp - d.temp) / 30.0) as f64, Signed),
             _ => val,
         };
         return (format!("{name}: {what}"), val);
@@ -514,6 +516,7 @@ mod tests {
         let a = Params { masks: vec![mask("Sky"), mask("Face")], ..Default::default() };
         let with = |f: &dyn Fn(&mut Params)| { let mut b = a.clone(); f(&mut b); words(describe_change(&a, &b)) };
         assert_eq!(with(&|p| p.masks[0].adj.exposure = -0.5), "Sky: Exposure \u{2212}0.50");
+        assert_eq!(with(&|p| p.masks[0].adj.temp = 5500.0 + 30.0 * 12.0), "Sky: Temp +12");
         assert_eq!(with(&|p| p.masks[1].hidden = true), "Hid Face");
         assert_eq!(with(&|p| { p.masks.remove(0); }), "Deleted Sky");
         assert_eq!(with(&|p| p.masks.insert(1, mask("Sky copy"))), "Added Sky copy");

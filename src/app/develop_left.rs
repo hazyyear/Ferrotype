@@ -41,6 +41,9 @@ pub(super) struct LeftUi {
     /// The row being renamed, the text so far, and whether its field has had the keyboard yet.
     rename: Option<(Named, String, bool)>,
     save: Option<SaveDlg>,
+    /// A group just opened, or a preset just saved, to bring into view.
+    show_group: Option<&'static str>,
+    show_preset: Option<String>,
     /// The last change to the preset files: what it was, and each file as it was before (None: not there).
     undo: Option<(String, Vec<(PathBuf, Option<Vec<u8>>)>)>,
     /// The photo whose snapshot was deleted last, its name, and the snapshots before.
@@ -235,10 +238,16 @@ impl App {
             ui.painter().text(pos2(r.right() - 4.0, r.center().y), Align2::RIGHT_CENTER, if open { "−" } else { "+" }, FontId::proportional(14.0), TEXT3);
             if resp.clicked() {
                 self.sections.set_group(title, !open);
+                self.left.show_group = (!open).then_some(title);
             }
             resp.on_hover_cursor(egui::CursorIcon::PointingHand).widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, open, title));
             if open {
                 range.for_each(|i| self.preset_row(ui, i));
+                // Opened low in the list, a group used to show nothing but a changed sign.
+                if self.left.show_group == Some(title) {
+                    self.left.show_group = None;
+                    ui.scroll_to_rect(r, Some(Align::Min));
+                }
             }
         }
         // Film stocks you saved in Negative live in the same list: picking one converts this frame with it.
@@ -274,6 +283,10 @@ impl App {
         }
         let on = self.applied.as_ref().is_some_and(|a| a.name == name);
         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
+        if self.left.show_preset.as_ref() == Some(&name) {
+            self.left.show_preset = None;
+            resp.scroll_to_me(None);
+        }
         if !ui.is_rect_visible(r) {
             return;
         }
@@ -434,6 +447,7 @@ impl App {
             let p = Preset { name: name.clone(), params: self.params.clone(), keys: Some(keys) };
             self.write_presets(format!("{} {name}", if taken.is_some() { "Replaced" } else { "Saved" }), vec![(name.clone(), Some(p))]);
             self.sections.set_group("Yours", true);
+            self.left.show_preset = Some(name);
         }
         if go || !open {
             self.left.save = None;

@@ -254,6 +254,7 @@ impl App {
             }
         }
         if go || !open {
+            self.sync_all = false; // the selection first, next time: the whole folder is a choice to make each time
             self.paste_dlg = None;
         }
     }
