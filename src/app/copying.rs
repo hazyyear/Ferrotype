@@ -69,7 +69,7 @@ impl App {
             self.guides.clear();
         }
         self.params = presets::with_keys(&self.params, &start, sections::SECTION_KEYS[i]);
-        self.name_step(format!("Reset {}", sections::TITLES[i].to_lowercase()));
+        self.name_step(if i == sections::MIXER && self.params.bw { "Reset B&W mixer".into() } else { format!("Reset {}", sections::TITLES[i].to_lowercase()) });
     }
 
     /// Turn the photo over, left to right or top to bottom, as you see it.
