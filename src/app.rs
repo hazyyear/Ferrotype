@@ -1582,8 +1582,9 @@ impl App {
                             && out.parent() == Some(d.as_path())
                             && !self.files.contains(&out)
                         {
-                            self.files.push(out);
+                            self.files.push(out.clone());
                             load::sort_photos(&mut self.files);
+                            self.spawn_thumbs(ctx, vec![out], self.thumb_gen.load(std::sync::atomic::Ordering::Relaxed));
                         }
                     }
                     Err(e) => self.status = format!("Edit in: {e}"),
@@ -6472,11 +6473,16 @@ impl App {
 
     /// Every two seconds: an edit copy saved in its program gets a fresh thumbnail (and reloads if it is open).
     fn watch_edits(&mut self, ctx: &egui::Context) {
-        let now = ctx.input(|i| i.time);
-        if self.edit_watch.is_empty() || now - self.edit_watch_at < 2.0 {
-            if !self.edit_watch.is_empty() {
-                ctx.request_repaint_after(std::time::Duration::from_secs(2));
-            }
+        if self.edit_watch.is_empty() {
+            return;
+        }
+        // While you are in the other program the window wakes up to look. While you work here the frames drawn
+        // anyway are enough.
+        let (now, focused) = ctx.input(|i| (i.time, i.focused));
+        if !focused {
+            ctx.request_repaint_after(std::time::Duration::from_secs(2));
+        }
+        if now - self.edit_watch_at < 1.9 {
             return;
         }
         self.edit_watch_at = now;
@@ -6489,8 +6495,9 @@ impl App {
             }
         }
         for f in changed {
-            self.thumbs.remove(&f);
+            // The old thumbnail stays until the new one is there.
             self.thumb_pending.remove(&f);
+            self.spawn_thumbs(ctx, vec![f.clone()], self.thumb_gen.load(std::sync::atomic::Ordering::Relaxed));
             self.status = format!("{} was updated", f.file_name().unwrap_or_default().to_string_lossy());
             if self.current.as_ref() == Some(&f) {
                 self.select(ctx, f);
