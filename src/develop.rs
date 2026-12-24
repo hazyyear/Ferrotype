@@ -1269,14 +1269,62 @@ fn calibration_matrix(p: &Params) -> M3 {
 
 // ---------- blur helpers (3x box ≈ gaussian, O(n) in radius) ----------
 
-/// One horizontal box pass of radius `r` over a row, edges clamped (running sum, O(1) per pixel).
-fn box_row(s: &[f32], o: &mut [f32], r: usize) {
+/// The width of a blur's box: `r` whole pixels either side of the middle one, and `edge` (0 up to 1) of the next
+/// pixel out on each side. Three passes with whole pixels only come in steps (a sigma of 0, 1.4, 2.4, 3.5…), so a
+/// small blur was either not there at all or far too wide: Sharpening's Radius did nothing below 0.87 and the same
+/// from there to 1.93, Luminance noise reduction nothing below 16, and neither showed in the preview or in an
+/// export made smaller, where their radii shrink with the picture.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct BoxWidth {
+    r: usize,
+    edge: f32,
+}
+
+impl BoxWidth {
+    /// The box that, passed three times, spreads as far as a gaussian of `sigma`: each pass adds a third of its
+    /// variance.
+    fn new(sigma: f32) -> BoxWidth {
+        // (A quarter of a pixel or less shows nowhere: not worth its passes.)
+        if sigma < 0.25 {
+            return BoxWidth { r: 0, edge: 0.0 };
+        }
+        let v = (sigma as f64).powi(2) / 3.0;
+        // Of the boxes with whole pixels only: the radius, with its fraction, whose variance is v.
+        let whole = ((1.0 + 12.0 * v).sqrt() - 1.0) / 2.0;
+        if (whole - whole.round()).abs() < 1e-4 {
+            return BoxWidth { r: whole.round() as usize, edge: 0.0 };
+        }
+        let r = whole.floor();
+        let n = 2.0 * r + 1.0;
+        let edge = (v * n - r * (r + 1.0) * n / 3.0) / (2.0 * ((r + 1.0) * (r + 1.0) - v));
+        BoxWidth { r: r as usize, edge: edge.clamp(0.0, 1.0) as f32 }
+    }
+
+    /// True when it changes nothing.
+    fn is_none(self) -> bool {
+        self.r == 0 && self.edge == 0.0
+    }
+
+    /// How far out a pass reads.
+    fn reach(self) -> usize {
+        self.r + (self.edge > 0.0) as usize
+    }
+
+    /// One over the box's width.
+    fn inv(self) -> f32 {
+        1.0 / ((2 * self.r + 1) as f32 + 2.0 * self.edge)
+    }
+}
+
+/// One horizontal box pass over a row, edges clamped (running sum, O(1) per pixel).
+fn box_row(s: &[f32], o: &mut [f32], b: BoxWidth) {
     let w = s.len();
-    let inv = 1.0 / (2 * r + 1) as f32;
+    let (r, edge, inv) = (b.r, b.edge, b.inv());
     let mut acc: f32 = (0..=2 * r).map(|i| s[i.saturating_sub(r).min(w - 1)]).sum();
     for x in 0..w {
-        o[x] = acc * inv;
-        acc += s[(x + r + 1).min(w - 1)] - s[x.saturating_sub(r)];
+        let next = s[(x + r + 1).min(w - 1)];
+        o[x] = if edge > 0.0 { (acc + edge * (s[x.saturating_sub(r + 1)] + next)) * inv } else { acc * inv };
+        acc += next - s[x.saturating_sub(r)];
     }
 }
 
@@ -1284,16 +1332,16 @@ fn box_row(s: &[f32], o: &mut [f32], r: usize) {
 const ROWS: usize = 4;
 
 /// `box_row` on `ROWS` rows of width `w` at once (`s` and `o` hold them one after another), interleaved.
-fn box_rows(s: &[f32], o: &mut [f32], w: usize, r: usize) {
-    let inv = 1.0 / (2 * r + 1) as f32;
+fn box_rows(s: &[f32], o: &mut [f32], w: usize, b: BoxWidth) {
+    let (r, edge, inv) = (b.r, b.edge, b.inv());
     let s: [&[f32]; ROWS] = std::array::from_fn(|j| &s[j * w..(j + 1) * w]);
     let mut acc: [f32; ROWS] = std::array::from_fn(|j| (0..=2 * r).map(|i| s[j][i.saturating_sub(r).min(w - 1)]).sum());
     let mut outs = o.chunks_exact_mut(w);
     let o: [&mut [f32]; ROWS] = std::array::from_fn(|_| outs.next().unwrap());
     for x in 0..w {
-        let (add, sub) = ((x + r + 1).min(w - 1), x.saturating_sub(r));
+        let (add, sub, out) = ((x + r + 1).min(w - 1), x.saturating_sub(r), x.saturating_sub(r + 1));
         for j in 0..ROWS {
-            o[j][x] = acc[j] * inv;
+            o[j][x] = if edge > 0.0 { (acc[j] + edge * (s[j][out] + s[j][add])) * inv } else { acc[j] * inv };
             acc[j] += s[j][add] - s[j][sub];
         }
     }
@@ -1303,12 +1351,12 @@ fn box_rows(s: &[f32], o: &mut [f32], w: usize, r: usize) {
 /// `detail_rows`, which makes the same sums a row at a time, starts them at the same rows.
 const COL_BAND: usize = 64;
 
-/// One vertical box pass of radius `r`, edges clamped. Works on whole rows, so it reads memory in order and
+/// One vertical box pass, edges clamped. Works on whole rows, so it reads memory in order and
 /// vectorises. Each band of rows keeps a running sum of the rows in its window: one row in and one out per
 /// output row, instead of adding up all 2r + 1 again.
-fn box_cols(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize) {
+fn box_cols(src: &[f32], dst: &mut [f32], w: usize, h: usize, b: BoxWidth) {
     const BAND: usize = COL_BAND;
-    let inv = 1.0 / (2 * r + 1) as f32;
+    let (r, edge, inv) = (b.r, b.edge, b.inv());
     let row = |y: usize| &src[y.min(h - 1) * w..][..w];
     dst.par_chunks_mut(w * BAND).enumerate().for_each(|(band, out)| {
         let y0 = band * BAND;
@@ -1318,8 +1366,13 @@ fn box_cols(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize) {
         }
         for (j, o) in out.chunks_mut(w).enumerate() {
             let y = y0 + j;
-            o.iter_mut().zip(&acc).for_each(|(o, a)| *o = *a * inv);
             let (gone, next) = (row(y.saturating_sub(r)), row(y + r + 1));
+            if edge > 0.0 {
+                let out = row(y.saturating_sub(r + 1));
+                o.iter_mut().zip(&acc).zip(out.iter().zip(next)).for_each(|((o, a), (p, n))| *o = (*a + edge * (*p + *n)) * inv);
+            } else {
+                o.iter_mut().zip(&acc).for_each(|(o, a)| *o = *a * inv);
+            }
             acc.iter_mut().zip(next.iter().zip(gone)).for_each(|(a, (n, g))| *a += *n - *g);
         }
     });
@@ -1329,11 +1382,6 @@ fn box_cols(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize) {
 fn blur_is_wide(sigma: f32, w: usize, h: usize) -> bool {
     let f = (sigma / 4.0) as usize;
     f >= 2 && w > 2 * f && h > 2 * f
-}
-
-/// The radius of the box that, passed three times, is nearest a gaussian of `sigma`.
-fn blur_radius(sigma: f32) -> usize {
-    (((4.0 * sigma * sigma + 1.0).sqrt() - 1.0) / 2.0).round() as usize
 }
 
 pub fn blur(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
@@ -1361,36 +1409,36 @@ fn blur_from_small(small: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
 }
 
 fn blur_full(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
-    let r = blur_radius(sigma);
-    if r == 0 || w == 0 || h == 0 {
+    let b = BoxWidth::new(sigma);
+    if b.is_none() || w == 0 || h == 0 {
         return src.to_vec();
     }
     // A large plane a row at a time, so that it is read and written once (the same sums, the same results).
-    detail_rows::blur(src, w, h, r).unwrap_or_else(|| blur_planes(src, w, h, r))
+    detail_rows::blur(src, w, h, b).unwrap_or_else(|| blur_planes(src, w, h, b))
 }
 
 /// `blur_full` as six passes over the whole plane.
-fn blur_planes(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
+fn blur_planes(src: &[f32], w: usize, h: usize, width: BoxWidth) -> Vec<f32> {
     // Three box passes each way ≈ a gaussian. Rows go four at a time: each row's running sum waits on its last
     // add, and four independent sums keep the core busy in the meantime (same sums, same order, same results).
     let mut a = vec![0f32; w * h];
     a.par_chunks_mut(w * ROWS).zip(src.par_chunks(w * ROWS)).for_each_init(|| (vec![0f32; w * ROWS], vec![0f32; w * ROWS]), |(t1, t2), (o, s)| {
         if s.len() == w * ROWS {
-            box_rows(s, t1, w, r);
-            box_rows(t1, t2, w, r);
-            box_rows(t2, o, w, r);
+            box_rows(s, t1, w, width);
+            box_rows(t1, t2, w, width);
+            box_rows(t2, o, w, width);
         } else {
             for (o, s) in o.chunks_mut(w).zip(s.chunks(w)) {
-                box_row(s, &mut t1[..w], r);
-                box_row(&t1[..w], &mut t2[..w], r);
-                box_row(&t2[..w], o, r);
+                box_row(s, &mut t1[..w], width);
+                box_row(&t1[..w], &mut t2[..w], width);
+                box_row(&t2[..w], o, width);
             }
         }
     });
     let mut b = vec![0f32; w * h];
-    box_cols(&a, &mut b, w, h, r);
-    box_cols(&b, &mut a, w, h, r);
-    box_cols(&a, &mut b, w, h, r);
+    box_cols(&a, &mut b, w, h, width);
+    box_cols(&b, &mut a, w, h, width);
+    box_cols(&a, &mut b, w, h, width);
     b
 }
 
@@ -2679,6 +2727,29 @@ pub fn load_cube(path: &str) -> Option<std::sync::Arc<Lut>> {
     c.entry(key).or_insert_with(|| std::fs::read_to_string(path).ok().and_then(|t| Lut::parse(&t).ok()).map(Arc::new)).clone()
 }
 
+/// How wide the detail stage's blurs are, in pixels of the picture being rendered. Each setting stands for a box of
+/// so many pixels either side in the full-size photo (Sharpening's Radius is that number itself), and `scale`
+/// shrinks its spread with the picture, so a preview or a smaller export shows what is left of the effect at its
+/// size.
+struct DetailSigmas {
+    /// The edge measure's (noise reduction's Detail, sharpening's Masking, defringe). It shrinks more slowly than
+    /// the others: a hard edge is as steep from one pixel to the next in a small copy as in the photo, fine
+    /// texture is not, and this finds about as much of either as the photo has.
+    edge: f32,
+    colour: f32,
+    noise: f32,
+    sharpen: f32,
+}
+
+impl DetailSigmas {
+    fn new(p: &Params, scale: f32) -> DetailSigmas {
+        let of = |radius: f32| (radius * (radius + 1.0)).sqrt() * scale;
+        // Only worked out for what uses it: no blur is none.
+        let edge = if p.nr_lum > 0.0 || p.sh_mask > 0.0 || p.o_fringe > 0.0 { of(1.0) / scale.sqrt() } else { 0.0 };
+        DetailSigmas { edge, colour: of((p.nr_col + 11.0) / 12.0), noise: of((p.nr_lum / 50.0).max(1.0)), sharpen: of(p.sh_rad) }
+    }
+}
+
 /// Noise reduction, defringe and sharpening, on the display-encoded image.
 fn detail(img: &mut Rgb32FImage, p: &Params, scale: f32) {
     let (w, h) = (img.width() as usize, img.height() as usize);
@@ -2696,12 +2767,12 @@ fn detail(img: &mut Rgb32FImage, p: &Params, scale: f32) {
             (y[k], cb[k], cr[k]) = (l, c[2] - l, c[0] - l);
         }
     });
-    let edge_src = blur(&y, w, h, 1.0 * scale.max(0.5));
-    let col_sigma = (1.0 + p.nr_col / 12.0) * scale.max(0.25);
-    let blurred = (p.nr_col > 0.0 || p.o_fringe > 0.0).then(|| (blur(&cb, w, h, col_sigma), blur(&cr, w, h, col_sigma)));
+    let sig = DetailSigmas::new(p, scale);
+    let edge_src = blur(&y, w, h, sig.edge);
+    let blurred = (p.nr_col > 0.0 || p.o_fringe > 0.0).then(|| (blur(&cb, w, h, sig.colour), blur(&cr, w, h, sig.colour)));
     let (cb_b, cr_b) = blurred.as_ref().map_or((&cb, &cr), |(b, r)| (b, r));
-    let y_nr = (p.nr_lum > 0.0).then(|| blur(&y, w, h, (0.6 + p.nr_lum / 60.0) * scale.max(0.25)));
-    let y_sh = sharpen.then(|| blur(&y, w, h, p.sh_rad * scale));
+    let y_nr = (p.nr_lum > 0.0).then(|| blur(&y, w, h, sig.noise));
+    let y_sh = sharpen.then(|| blur(&y, w, h, sig.sharpen));
     img.par_chunks_mut(w * 3).enumerate().for_each(|(row_i, row)| {
         for (x, px) in px3_mut(row).iter_mut().enumerate() {
             let i = row_i * w + x;
@@ -3204,16 +3275,109 @@ mod tests {
     fn box_blur_matches_the_direct_sum() {
         let (w, h) = (37, 150);
         let src: Vec<f32> = (0..w * h).map(|i| ((i * 7919) % 101) as f32 / 101.0).collect();
-        for r in [1, 3, 9, 40] {
+        for (r, edge) in [(0, 0.3), (1, 0.0), (3, 0.0), (3, 0.6), (9, 0.0), (40, 0.0)] {
             let mut fast = vec![0f32; w * h];
-            box_cols(&src, &mut fast, w, h, r);
+            let mut rows = vec![0f32; w * ROWS];
+            box_cols(&src, &mut fast, w, h, BoxWidth { r, edge });
+            box_rows(&src[..w * ROWS], &mut rows, w, BoxWidth { r, edge });
+            let at = |i: usize, k: usize, n: usize| (i + k).saturating_sub(r).min(n - 1);
+            let mean = |v: &dyn Fn(usize) -> f32, i: usize, n: usize| {
+                let ends = v(i.saturating_sub(r + 1)) + v((i + r + 1).min(n - 1));
+                ((0..=2 * r).map(|k| v(at(i, k, n))).sum::<f32>() + edge * ends) / ((2 * r + 1) as f32 + 2.0 * edge)
+            };
             for y in 0..h {
                 for x in 0..w {
-                    let want: f32 = (0..=2 * r).map(|k| src[(y + k).saturating_sub(r).min(h - 1) * w + x]).sum::<f32>() / (2 * r + 1) as f32;
+                    let want = mean(&|q| src[q * w + x], y, h);
                     assert!((fast[y * w + x] - want).abs() < 1e-4, "r {r} at {x},{y}: {} vs {want}", fast[y * w + x]);
+                    if y < ROWS {
+                        let want = mean(&|q| src[y * w + q], x, w);
+                        assert!((rows[y * w + x] - want).abs() < 1e-4, "across, r {r} at {x},{y}: {} vs {want}", rows[y * w + x]);
+                    }
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_blur_is_as_wide_as_it_is_asked_to_be() {
+        // A point, blurred: how far it has spread is the sigma, with no steps between one width and the next.
+        let (w, h) = (61, 61);
+        let mut src = vec![0f32; w * h];
+        src[30 * w + 30] = 1.0;
+        for i in 3..40 {
+            let sigma = i as f32 * 0.1;
+            let out = blur(&src, w, h, sigma);
+            let (mut sum, mut spread) = (0f32, 0f32);
+            for (k, v) in out.iter().enumerate() {
+                sum += v;
+                spread += v * ((k % w) as f32 - 30.0).powi(2);
+            }
+            assert!((sum - 1.0).abs() < 1e-3, "{sigma}: {sum}");
+            assert!((spread.sqrt() / sigma - 1.0).abs() < 0.01, "{sigma}: {}", spread.sqrt());
+        }
+        // A whole number of pixels is the plain box it always was.
+        for r in 1..9 {
+            assert_eq!(BoxWidth::new(((r * (r + 1)) as f32).sqrt()), BoxWidth { r, edge: 0.0 });
+        }
+        assert!(BoxWidth::new(0.0).is_none());
+    }
+
+    /// A made-up scene with edges and texture of every size, for comparing sizes.
+    fn scene(w: u32, h: u32) -> Rgb32FImage {
+        let mut n = 1u32;
+        let mut noise = move || {
+            n = n.wrapping_mul(1664525).wrapping_add(1013904223);
+            (n >> 8) as f32 / 16777216.0 - 0.5
+        };
+        Rgb32FImage::from_fn(w, h, |x, y| {
+            let (u, v) = (x as f32 / 24.0, y as f32 / 17.0);
+            let edge = if (u.floor() + v.floor()) as i32 % 2 == 0 { 0.35 } else { 0.12 };
+            image::Rgb([0, 1, 2].map(|_| (edge + 0.05 * noise()).max(0.0)))
+        })
+    }
+
+    #[test]
+    fn detail_settings_show_in_a_smaller_picture_as_in_a_big_one_made_smaller() {
+        let full = scene(1200, 800);
+        let small = image::imageops::resize(&full, 480, 320, image::imageops::FilterType::Triangle);
+        let off = Params { sh_amt: 0.0, nr_col: 0.0, nr_lum: 0.0, ..Default::default() };
+        for (name, p, least) in [
+            ("sharpening", Params { sh_amt: 100.0, sh_rad: 1.0, ..off.clone() }, 0.5),
+            ("noise reduction", Params { nr_lum: 80.0, ..off.clone() }, 0.5),
+        ] {
+            let shrink = |i: &Rgb32FImage| image::imageops::resize(i, 480, 320, image::imageops::FilterType::Triangle);
+            let (a0, a1) = (shrink(&render(&full, &off, 1.0)), shrink(&render(&full, &p, 1.0)));
+            let (b0, b1) = (render(&small, &off, 0.4), render(&small, &p, 0.4));
+            // How much of the change made to the big picture is there in the small one.
+            let (mut ab, mut aa) = (0f64, 0f64);
+            for ((a0, a1), (b0, b1)) in a0.iter().zip(a1.iter()).zip(b0.iter().zip(b1.iter())) {
+                let (a, b) = ((a1 - a0) as f64, (b1 - b0) as f64);
+                ab += a * b;
+                aa += a * a;
+            }
+            let share = ab / aa;
+            assert!(share > least && share < 1.6, "{name}: {share}");
+        }
+    }
+
+    #[test]
+    fn small_steps_of_the_detail_sliders_make_small_changes_and_none_does_nothing() {
+        let src = scene(300, 200);
+        let change = |a: &Params, b: &Params| {
+            let (a, b) = (render(&src, a, 1.0), render(&src, b, 1.0));
+            (a.iter().zip(b.iter()).map(|(a, b)| ((a - b) as f64).powi(2)).sum::<f64>() / a.len() as f64).sqrt()
+        };
+        let off = Params { sh_amt: 0.0, nr_col: 0.0, nr_lum: 0.0, ..Default::default() };
+        let radius = |r: f32| Params { sh_amt: 60.0, sh_rad: r, ..off.clone() };
+        let steps: Vec<f64> = (5..30).map(|i| change(&radius(i as f32 / 10.0), &radius((i + 1) as f32 / 10.0))).collect();
+        let whole = change(&radius(0.5), &radius(3.0));
+        assert!(steps.iter().all(|s| *s > whole / 400.0 && *s < whole / 5.0), "radius: {whole} {steps:?}");
+        let noise = |v: f32| Params { nr_lum: v, ..off.clone() };
+        assert!(change(&noise(0.0), &noise(10.0)) > 1e-3, "Luminance at 10 does something");
+        let steps: Vec<f64> = (0..20).map(|i| change(&noise(i as f32 * 5.0), &noise(i as f32 * 5.0 + 5.0))).collect();
+        let whole = change(&noise(0.0), &noise(100.0));
+        assert!(steps.iter().all(|s| *s < whole / 4.0), "luminance: {whole} {steps:?}");
+    }
     }
 
     #[test]
