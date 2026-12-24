@@ -59,9 +59,9 @@ pub const GESTURES: &[(&str, &str)] = &[
     ("Right-click", "What you can do with a frame"),
     ("Hold on the photo", "Show before"),
     ("Double-click a slider", "Back to its default"),
-    ("Shift+drag a slider", "Fine steps"),
+    ("Shift-drag a slider", "Fine steps"),
     ("Click a slider's value", "Type a value"),
-    (if cfg!(target_os = "macos") { "⌘-click" } else { "Ctrl-click" }, "Add or remove a frame"),
+    (if cfg!(target_os = "macos") { "Cmd-click" } else { "Ctrl-click" }, "Add or remove a frame"),
     ("Shift-click", "Select up to this frame"),
 ];
 

@@ -208,19 +208,18 @@ impl Held {
         }
     }
 
-    /// The shortcut as the menus show it: ⇧⌘E on a Mac (in Apple's order), Ctrl+Shift+E elsewhere.
+    /// The shortcut in words: Ctrl+Shift+E, or Shift+Cmd+E on a Mac (in Apple's order; `paint_key` draws ⇧⌘E).
     fn text(self, key: Key, mac: bool) -> String {
         let key = keys::display(key.name());
         let held = match (self, mac) {
             (Held::None, _) => "",
-            (Held::Cmd, true) => "⌘",
-            (Held::CmdShift, true) => "⇧⌘",
-            (Held::CmdAlt, true) => "⌥⌘",
-            (Held::CtrlCmd, true) => "⌃⌘",
+            (Held::Cmd, true) => "Cmd+",
+            (Held::CmdShift, true) => "Shift+Cmd+",
+            (Held::CmdAlt, true) => "Option+Cmd+",
+            (Held::CtrlCmd, _) => "Ctrl+Cmd+",
             (Held::Cmd, false) => "Ctrl+",
             (Held::CmdShift, false) => "Ctrl+Shift+",
             (Held::CmdAlt, false) => "Ctrl+Alt+",
-            (Held::CtrlCmd, false) => "Ctrl+Cmd+",
         };
         format!("{held}{key}")
     }
@@ -777,7 +776,6 @@ impl App {
         const H: f32 = 26.0;
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
         let font = FontId::proportional(12.5);
-        let key_font = FontId::monospace(11.0);
         let wide = |t: String, f: &FontId| ui.painter().layout_no_wrap(t, f.clone(), TEXT).size().x;
         // Ticks and colour dots get a column of their own, only in menus that have any.
         let marks = rows.iter().any(|r| matches!(r, Row::Do(c) if self.ticked(*c, on).is_some()));
@@ -786,7 +784,7 @@ impl App {
             Row::Do(c) => {
                 let k = self.key_text(*c);
                 let dot = if matches!(c, Cmd::Label(_)) { 18.0 } else { 0.0 };
-                left + dot + wide(self.label(*c, on), &font) + if k.is_empty() { 10.0 } else { 34.0 + wide(k, &key_font) }
+                left + dot + wide(self.label(*c, on), &font) + if k.is_empty() { 10.0 } else { 34.0 + key_width(ui.painter(), &k) }
             }
             Row::Sub(t, _) => left + wide(t.clone(), &font) + 34.0,
             Row::Head(t) => (wide(t.clone(), &font) + 20.0).min(320.0),
@@ -1597,11 +1595,13 @@ impl App {
 
     /// The change to frames that Undo (or Redo) is about, or None when it is about the open photo's edits. While
     /// browsing it is always the frames: it used to undo the last Develop edit of the photo last open, out of sight.
-    /// With a photo open, only a change made since its last edit (Sync, or a frame marked in the filmstrip).
+    /// With a photo open, only a change to other frames made since its last edit (Sync, or a frame marked in the
+    /// filmstrip): a change to the photo itself is in its own history.
     fn step_for(&self, back: bool) -> Option<usize> {
         let i = if back { self.menu.step_at.checked_sub(1)? } else { self.menu.step_at };
         let s = self.menu.steps.get(i)?;
-        (self.browsing() || self.on_sheet() || s.at == self.history_at()).then_some(i)
+        let others = s.at == self.history_at() && !s.photos.iter().any(|p| Some(&p.0) == self.current.as_ref());
+        (self.browsing() || self.on_sheet() || others).then_some(i)
     }
 
     pub(super) fn add_step(&mut self, what: &'static str, photos: Vec<(PathBuf, Params, Params)>) {
@@ -1936,13 +1936,15 @@ impl App {
                         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), if id.is_some() { 26.0 } else { 22.0 }), Sense::hover());
                         ui.painter().text(pos2(r.left(), r.center().y), Align2::LEFT_CENTER, name, FontId::proportional(12.5), TEXT);
                         let Some(id) = id else {
-                            ui.painter().text(pos2(r.right(), r.center().y), Align2::RIGHT_CENTER, key, FontId::monospace(11.0), TEXT2);
+                            paint_key(ui.painter(), pos2(r.right(), r.center().y), Align::Max, key, TEXT2);
                             continue;
                         };
                         let waiting = self.binding == Some(*id);
                         let text = if waiting { "Press a key…" } else { key };
                         let b = Rect::from_min_max(pos2(r.right() - 96.0, r.top() + 1.0), pos2(r.right(), r.bottom() - 1.0));
-                        let resp = ui.put(b, egui::Button::new(RichText::new(text).monospace().size(11.0).color(if waiting { INK } else { TEXT })).min_size(b.size()).fill(if waiting { BONE } else { CARD }));
+                        let resp = ui.put(b, egui::Button::new("").min_size(b.size()).fill(if waiting { BONE } else { CARD }));
+                        paint_key(ui.painter(), b.center(), Align::Center, text, if waiting { INK } else { TEXT });
+                        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{name}: {text}")));
                         let default = keys::ACTIONS.iter().find(|a| a.0 == *id).map_or("", |a| a.1);
                         if resp.on_hover_text(format!("Click, then press the new key. It starts as {}", keys::display(default))).clicked() {
                             self.binding = Some(id);
@@ -2046,6 +2048,71 @@ fn sorted(mut files: Vec<PathBuf>) -> Vec<PathBuf> {
     files
 }
 
+/// Whether shortcuts are drawn with the Mac's signs for its keys.
+const SIGNS: bool = cfg!(target_os = "macos");
+
+/// A shortcut in words, split where a sign goes: "Shift+Cmd+E" is ⇧, ⌘, "E".
+fn key_pieces(mut t: &str) -> Vec<Result<char, &str>> {
+    let mut v = vec![];
+    while !t.is_empty() {
+        if let Some((rest, sign)) = [("Ctrl+", '⌃'), ("Option+", '⌥'), ("Shift+", '⇧'), ("Cmd+", '⌘')].into_iter().find_map(|(w, s)| Some((t.strip_prefix(w)?, s))) {
+            v.push(Ok(sign));
+            t = rest;
+        } else {
+            let (word, rest) = t.split_at(t.find(' ').map_or(t.len(), |i| i + 1));
+            v.push(Err(word));
+            t = rest;
+        }
+    }
+    v
+}
+
+const SIGN_W: f32 = 12.0;
+
+fn key_width(p: &egui::Painter, text: &str) -> f32 {
+    let wide = |t: &str| p.layout_no_wrap(t.into(), FontId::monospace(11.0), TEXT).size().x;
+    if SIGNS { key_pieces(text).into_iter().map(|k| k.map_or_else(wide, |_| SIGN_W)).sum() } else { wide(text) }
+}
+
+/// Paint a shortcut, centred on `at` or ending there (`Align::Max`). The Mac's key signs are drawn, not typed: the
+/// app's fonts don't have them.
+fn paint_key(p: &egui::Painter, at: Pos2, align: Align, text: &str, color: Color32) {
+    let w = key_width(p, text);
+    let mut x = if align == Align::Max { at.x - w } else { at.x - w / 2.0 };
+    let font = FontId::monospace(11.0);
+    if !SIGNS {
+        p.text(pos2(x, at.y), Align2::LEFT_CENTER, text, font, color);
+        return;
+    }
+    let pen = Stroke::new(1.1, color);
+    for k in key_pieces(text) {
+        let c = pos2(x + SIGN_W / 2.0 - 0.5, at.y);
+        let line = |v: &[[f32; 2]]| { p.line(v.iter().map(|[x, y]| c + vec2(*x, *y)).collect(), pen); };
+        match k {
+            Err(t) => x = p.text(pos2(x, at.y), Align2::LEFT_CENTER, t, font.clone(), color).right(),
+            Ok(sign) => {
+                x += SIGN_W;
+                match sign {
+                    '⌘' => {
+                        // A square whose sides run on into a loop at each corner.
+                        let (a, r) = (1.6, 1.5);
+                        for (sx, sy) in [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)] {
+                            let arc = (0..=12).map(|i| std::f32::consts::PI * (1.0 - 1.5 * i as f32 / 12.0)).map(|t| [sx * (a + r + r * t.cos()), sy * (a + r + r * t.sin())]);
+                            line(&[[sx * a, 0.0]].into_iter().chain(arc).chain([[0.0, sy * a]]).collect::<Vec<_>>());
+                        }
+                    }
+                    '⇧' => line(&[[0.0, -4.5], [4.5, 0.0], [2.0, 0.0], [2.0, 4.0], [-2.0, 4.0], [-2.0, 0.0], [-4.5, 0.0], [0.0, -4.5]]),
+                    '⌥' => {
+                        line(&[[-4.5, -3.0], [-1.5, -3.0], [1.5, 3.5], [4.5, 3.5]]);
+                        line(&[[1.5, -3.0], [4.5, -3.0]]);
+                    }
+                    _ => line(&[[-3.5, 1.0], [0.0, -2.5], [3.5, 1.0]]),
+                }
+            }
+        }
+    }
+}
+
 /// One row of a menu: tick or colour dot, name, and its shortcut (or a submenu's arrow) at the right.
 #[allow(clippy::too_many_arguments)]
 fn menu_row(ui: &mut Ui, size: Vec2, enabled: bool, text: &str, key: &str, left: f32, tick: Option<bool>, dot: Option<Color32>) -> egui::Response {
@@ -2067,7 +2134,7 @@ fn menu_row(ui: &mut Ui, size: Vec2, enabled: bool, text: &str, key: &str, left:
             x += 18.0;
         }
         p.text(pos2(x, y), Align2::LEFT_CENTER, text, FontId::proportional(12.5), TEXT);
-        p.text(pos2(r.right() - 10.0, y), Align2::RIGHT_CENTER, key, FontId::monospace(11.0), TEXT3);
+        paint_key(p, pos2(r.right() - 10.0, y), Align::Max, key, TEXT3);
         resp.widget_info(|| match tick {
             Some(t) => egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, t, text),
             None => egui::WidgetInfo::labeled(egui::Role::Button, enabled, text),
@@ -2148,7 +2215,9 @@ mod tests {
 
     #[test]
     fn shortcuts_read_the_way_each_system_writes_them() {
-        assert_eq!(Held::CmdShift.text(Key::E, true), "⇧⌘E");
+        assert_eq!(Held::CmdShift.text(Key::E, true), "Shift+Cmd+E");
+        assert_eq!(key_pieces("Shift+Cmd+Z or Cmd+Y"), [Ok('⇧'), Ok('⌘'), Err("Z "), Err("or "), Ok('⌘'), Err("Y")]);
+        assert_eq!(key_pieces("Press a key…"), [Err("Press "), Err("a "), Err("key…")]);
         assert_eq!(Held::CmdShift.text(Key::E, false), "Ctrl+Shift+E");
         assert_eq!(Held::Cmd.text(Key::Comma, false), "Ctrl+,");
         assert_eq!(Held::None.text(Key::Questionmark, true), "?");
@@ -2157,6 +2226,17 @@ mod tests {
         assert!(Held::CmdAlt.matches(&m(true, false, true)) && !Held::CtrlCmd.matches(&m(true, false, false)));
         // Ctrl alone on a Mac is no shortcut of ours.
         assert!(!Held::None.matches(&egui::Modifiers { ctrl: true, ..Default::default() }));
+    }
+
+    #[test]
+    fn the_fonts_have_every_sign_the_menus_use() {
+        let ctx = egui::Context::default();
+        install_style(&ctx);
+        let _ = ctx.run_ui(Default::default(), |_| {});
+        for c in "→←↑↓\\[]›…".chars() {
+            let c = c.to_string();
+            assert!(ctx.fonts_mut(|f| f.has_glyphs(&FontId::monospace(11.0), &c)), "no {c} in the shortcut font");
+        }
     }
 
     #[test]
@@ -2204,6 +2284,27 @@ mod tests {
             settle(&mut app);
             assert!(files[..3].iter().all(|f| params_for(f).label == want && app.meta[f].label == want));
         }
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn undo_in_develop_is_about_the_open_photo() {
+        let (mut app, files, d) = roll("open", 3);
+        app.current = Some(files[0].clone());
+        app.mark(files.clone(), Some(4), None, None);
+        settle(&mut app);
+        // The open photo has it on screen and in its history too.
+        assert_eq!((app.params.rating, app.history.len()), (4, 2));
+        app.module = Module::Develop;
+        assert!(app.step_for(true).is_none());
+        app.undo(-1);
+        assert_eq!((app.params.rating, params_for(&files[1]).rating), (0, 4));
+        // A sync to the other frames is the last thing done: undo takes that back.
+        app.sync_files(files[1..].to_vec(), |p| Params { exposure: 1.0, ..p.clone() });
+        settle(&mut app);
+        assert_eq!(params_for(&files[2]).exposure, 1.0);
+        undo(&mut app, true);
+        assert_eq!((params_for(&files[2]).exposure, params_for(&files[2]).rating), (0.0, 4));
         let _ = std::fs::remove_dir_all(d);
     }
 

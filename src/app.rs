@@ -1136,7 +1136,7 @@ impl App {
         self.subdirs = entries.into_iter().filter(|p| p.is_dir() && !p.file_name().unwrap_or_default().to_string_lossy().starts_with('.')).collect();
         self.subdirs.sort();
         self.collection = None;
-        if dir.is_dir() {
+        if !files.is_empty() {
             self.remember_roll(&dir);
         }
         // Ratings and edit marks arrive with each thumbnail: reading every sidecar here froze the window on cloud folders.
