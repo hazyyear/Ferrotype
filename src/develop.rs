@@ -3378,6 +3378,21 @@ mod tests {
         let whole = change(&noise(0.0), &noise(100.0));
         assert!(steps.iter().all(|s| *s < whole / 4.0), "luminance: {whole} {steps:?}");
     }
+    /// One colour, developed.
+    fn one(c: [f32; 3], p: Params) -> [f32; 3] {
+        render(&Rgb32FImage::from_pixel(16, 16, image::Rgb(c)), &Params { sh_amt: 0.0, nr_col: 0.0, ..p }, 1.0).get_pixel(8, 8).0
+    }
+
+    #[test]
+    fn dehaze_leaves_what_is_brighter_than_white_white() {
+        for dehaze in [20.0, 50.0, 100.0] {
+            for v in [1.0, 1.2, 2.0, 8.0] {
+                let out = one([v; 3], Params { dehaze, ..Default::default() });
+                assert!(out.iter().all(|o| *o > 0.99), "{v} at {dehaze}: {out:?}");
+            }
+        }
+    }
+
     }
 
     #[test]

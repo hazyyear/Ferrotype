@@ -135,7 +135,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     var c = vec3f(px[i * 3u], px[i * 3u + 1u], px[i * 3u + 2u]);
 
     if on(8u) {
-        let hz = aux[3u * n + i];
+        let hz = min(aux[3u * n + i], 1.0);
         let s = clamp(P[9] / 100.0 * 0.9, -0.9, 0.9);
         if s > 0.0 { c = max((c - vec3f(s * hz)) / (1.0 - s * hz), vec3f(0.0)); }
         else { c = c + (-s) * 0.25 * max(vec3f(0.6) - c, vec3f(0.0)); }

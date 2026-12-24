@@ -1,5 +1,5 @@
-//! The tone stage as it was before `tone_block`: the plain code, kept word for word, only for the tests, which
-//! check that `tone_block` gives the same bits.
+//! The tone stage as plain per-pixel code (what it was before `tone_block`, with later corrections made in both),
+//! only for the tests, which check that `tone_block` gives the same bits.
 
 use super::*;
 
@@ -99,7 +99,11 @@ pub(super) fn run(img: &mut [f32], a: &ToneArgs) {
                 let s = s_haze;
                 for ch in [&mut *cr, &mut *cg, &mut *cb] {
                     if s > 0.0 {
-                        ch.iter_mut().zip(hz).for_each(|(v, h)| *v = ((*v - s * h) / (1.0 - s * h)).max(0.0));
+                        // (Haze is never brighter than white: past that, taking it away left black.)
+                        ch.iter_mut().zip(hz).for_each(|(v, h)| {
+                            let h = h.min(1.0);
+                            *v = ((*v - s * h) / (1.0 - s * h)).max(0.0)
+                        });
                     } else {
                         ch.iter_mut().for_each(|v| *v = *v + (-s) * 0.25 * (0.6 - *v).max(0.0));
                     }

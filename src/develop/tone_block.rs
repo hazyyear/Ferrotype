@@ -217,7 +217,10 @@ impl<'a> Tone<'a> {
                 for ch in [&mut r, &mut g, &mut b] {
                     if s > 0.0 {
                         for k in 0..B {
-                            ch[k] = ((ch[k] - s * hz[k]) / (1.0 - s * hz[k])).max(0.0);
+                            ch[k] = {
+                                let h = hz[k].min(1.0);
+                                ((ch[k] - s * h) / (1.0 - s * h)).max(0.0)
+                            };
                         }
                     } else {
                         for v in ch.iter_mut() {
