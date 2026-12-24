@@ -454,6 +454,15 @@ fn show_in_folder(f: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// "undo" or "redo", when that is what this key press asks for.
+pub(super) fn undo_key(key: Key, held: &egui::Modifiers) -> Option<&'static str> {
+    match CHORDS.iter().find(|(_, h, k)| *k == key && h.matches(held))?.0 {
+        Cmd::Undo => Some("undo"),
+        Cmd::Redo => Some("redo"),
+        _ => None,
+    }
+}
+
 impl App {
     // ---------- what a command is called, and whether it can run ----------
 
@@ -1217,13 +1226,7 @@ impl App {
                 }
             }
             Cmd::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-            Cmd::Undo | Cmd::Redo => {
-                let back = c == Cmd::Undo;
-                match self.step_for(back) {
-                    Some(i) => self.undo_step(i, back),
-                    None => self.undo(if back { -1 } else { 1 }),
-                }
-            }
+            Cmd::Undo | Cmd::Redo => self.undo_or_redo(c == Cmd::Undo),
             Cmd::Copy => {
                 // The frame last clicked, when several are selected.
                 let Some(f) = self.lib_sel.clone().filter(|f| on.contains(f)).or(sole) else { return };
@@ -1741,6 +1744,16 @@ impl App {
         // "Undo exposure", but "Undo AI denoise".
         let mut it = what.chars();
         Some(match (it.next(), it.next()) { (Some(x), Some(y)) if y.is_lowercase() => x.to_lowercase().to_string() + &what[x.len_utf8()..], _ => what })
+    }
+
+    pub(super) fn undo_or_redo(&mut self, back: bool) {
+        if let Some(why) = self.why(if back { Cmd::Undo } else { Cmd::Redo }, &[]) {
+            self.status = why.into();
+        } else if let Some(i) = self.step_for(back) {
+            self.undo_step(i, back);
+        } else {
+            self.undo(if back { -1 } else { 1 });
+        }
     }
 
     pub(super) fn undo_step(&mut self, i: usize, back: bool) {

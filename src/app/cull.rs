@@ -380,18 +380,22 @@ impl App {
         }
     }
 
-    /// Marks and steps, one press at a time and in the order they were typed. Culling fast, several land in one frame:
-    /// taken all at once, a second press was lost and "next, pick" picked the frame before it.
+    /// Marks, steps and undo, one press at a time and in the order they were typed. Culling fast, several land in one
+    /// frame: taken all at once, a second press was lost and "next, pick" picked the frame before it.
     fn cull_typed(&mut self, ctx: &egui::Context) {
         let map: Vec<((Key, bool), &str)> = keys::ACTIONS.iter().filter(|a| matches!(a.0, "next" | "prev") || mark_of(a.0).is_some()).filter_map(|a| Some((self.key_of(a.0)?, a.0))).collect();
         let mut typed = vec![];
         ctx.input_mut(|i| i.events.retain(|e| {
             let egui::Event::Key { key, pressed: true, modifiers: m, .. } = e else { return true };
-            let hit = if m.command || m.alt { None } else { map.iter().find(|a| a.0 == (*key, m.shift)) };
-            typed.extend(hit.map(|a| a.1));
+            let hit = if m.command || m.alt { menus::undo_key(*key, m) } else { map.iter().find(|a| a.0 == (*key, m.shift)).map(|a| a.1) };
+            typed.extend(hit);
             hit.is_none()
         }));
         for id in typed {
+            if matches!(id, "undo" | "redo") {
+                self.undo_or_redo(id == "undo");
+                continue;
+            }
             match mark_of(id) {
                 Some((rating, flag, label)) => {
                     if let Some(f) = self.lib_sel.clone().filter(|_| !self.cull.frames.is_empty()) {
@@ -1240,6 +1244,24 @@ mod tests {
         assert_eq!(step_over(5, 4, 1, |_| false), None);
         assert_eq!(step_over(5, 0, -1, |_| false), None);
         assert_eq!(step_over(5, 4, -1, |j| j == 3), Some(2));
+    }
+
+    #[test]
+    fn undo_keeps_its_place_among_the_keys_typed() {
+        let d = std::env::temp_dir().join(format!("ferrotype-cull-order-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let files: Vec<PathBuf> = (0..2).map(|i| d.join(format!("a{i}.jpg"))).collect();
+        files.iter().for_each(|f| std::fs::write(f, b"").unwrap());
+        let mut app = App::new();
+        (app.files, app.lib_sel, app.module) = (files.clone(), Some(files[0].clone()), Module::Cull);
+        app.cull.frames = Arc::new(files.clone());
+        // Reject, no: pick, and the next one. All in one slow frame.
+        let press = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+        let events = vec![press(Key::X, Modifiers::NONE), press(Key::Z, Modifiers::CTRL | Modifiers::COMMAND), press(Key::P, Modifiers::NONE), press(Key::ArrowRight, Modifiers::NONE)];
+        let _ = egui::Context::default().run_ui(egui::RawInput { events, ..Default::default() }, |ui| app.cull_typed(ui.ctx()));
+        app.settle();
+        assert_eq!((params_for(&files[0]).flag, app.lib_sel.as_ref()), (1, Some(&files[1])));
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]
