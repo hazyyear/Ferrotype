@@ -885,7 +885,9 @@ fn heal(img: &mut Rgb32FImage, p: &Params, frame: (u32, u32), off: (u32, u32)) {
             crate::fill::fill_avoiding(img, &pts, r, seed, &avoid);
             continue;
         }
-        let (tx, ty, sx, sy) = (pts[0][0], pts[0][1], s.sx * fw - ox, s.sy * fh - oy);
+        // Whole pixels away: a patch from between pixels is mixed from several, and shows as a soft spot in the grain.
+        let (tx, ty) = (pts[0][0], pts[0][1]);
+        let (sx, sy) = (tx + ((s.sx - s.x) * fw).round(), ty + ((s.sy - s.y) * fh).round());
         let (sin, cos) = s.angle.to_radians().sin_cos();
         let source = |x: f32, y: f32| {
             let (dx, dy) = (x - tx, y - ty);
@@ -933,7 +935,12 @@ fn heal(img: &mut Rgb32FImage, p: &Params, frame: (u32, u32), off: (u32, u32)) {
                     continue;
                 }
                 let (qx, qy) = source(xf, yf);
-                let v = bilinear_clamped(&src, qx, qy);
+                let (qx, qy) = (qx.clamp(0.0, (w - 1) as f32), qy.clamp(0.0, (h - 1) as f32));
+                let v = if s.angle == 0.0 {
+                    src.get_pixel(qx.round() as u32, qy.round() as u32).0
+                } else {
+                    cubic(&src, qx, qy)
+                };
                 *px = [0, 1, 2].map(|k| px[k] + ((v[k] + fix[near][k]).max(0.0) - px[k]) * a);
             }
         });
@@ -3408,6 +3415,23 @@ mod tests {
         for (x, y) in [(150, 50), (180, 50), (120, 10)] {
             let (a, b) = (full.get_pixel(x, y).0, part.get_pixel(x - 100, y).0);
             assert!((0..3).all(|k| (a[k] - b[k]).abs() < 0.03), "({x},{y}) {a:?} vs {b:?}");
+        }
+    }
+
+    #[test]
+    fn healed_spots_keep_the_grain() {
+        let img = Rgb32FImage::from_fn(300, 200, |x, y| image::Rgb([0.3 + 0.1 * (hash(x as i32, y as i32)); 3]));
+        let spread = |img: &Rgb32FImage, x0: u32| {
+            let v: Vec<f32> = (90..110).flat_map(|y| (x0..x0 + 20).map(move |x| (x, y))).map(|(x, y)| img.get_pixel(x, y)[0]).collect();
+            let mean = v.iter().sum::<f32>() / v.len() as f32;
+            (v.iter().map(|a| (a - mean).powi(2)).sum::<f32>() / v.len() as f32).sqrt()
+        };
+        for (angle, least) in [(0.0, 0.9), (25.0, 0.7)] {
+            let mut healed = img.clone();
+            // The source is half a pixel off both ways.
+            heal(&mut healed, &Params { spots: vec![Spot { x: 0.5, y: 0.5, r: 0.08, sx: 0.2 + 0.5 / 300.0, sy: 0.5 + 0.5 / 200.0, angle, ..Default::default() }], ..Default::default() }, (300, 200), (0, 0));
+            let (was, now) = (spread(&img, 140), spread(&healed, 140));
+            assert!((least..1.2).contains(&(now / was)), "turned {angle}: {was} became {now}");
         }
     }
 
