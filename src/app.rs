@@ -3,9 +3,11 @@ use crate::develop::{self, HUE_CENTERS, Params, hue_rotate, luma, wb_gains};
 
 mod masks;
 mod organise;
+mod organise_dialogs;
 mod scan_view;
 mod scanner_view;
 use masks::{Draw, MaskUi};
+use organise_dialogs::{GeoDlg, ImportDlg};
 use scan_view::ScanUi;
 use crate::load::{self, linear_to_srgb};
 use crate::negative::{self, Kind, Look, STOCKS};
@@ -284,22 +286,13 @@ enum HealDrag {
     Source(usize, [f32; 2]),
 }
 
-/// The batch rename window: which photos, the pattern, and a preview of the first few new names.
+/// The batch rename window: which photos, the pattern, and the new names it makes.
 struct RenameDlg {
     files: Vec<PathBuf>,
     pattern: String,
     roll: String,
     preview: Vec<(String, String)>,
-    previewed: (String, String),
-}
-
-/// The geotag window: a GPX track, the photos to place (with their camera-clock capture times) and the camera
-/// clock's offset from UTC in minutes.
-struct GeoDlg {
-    name: String,
-    track: Vec<crate::geotag::Point>,
-    files: Vec<(PathBuf, Option<i64>)>,
-    offset: i32,
+    previewed: organise_dialogs::Naming,
 }
 
 /// A photo read on the loader thread, with its preview sizes already made, so opening doesn't stall the UI.
@@ -1765,17 +1758,7 @@ impl App {
                         z.busy = false;
                     }
                 }
-                Msg::Imported(done, errs) => {
-                    self.import_busy = false;
-                    self.status = match (done.len(), errs.first()) {
-                        (n, None) => format!("Imported {n} files"),
-                        (n, Some(e)) => format!("Imported {n} files; {} could not be copied ({e})", errs.len()),
-                    };
-                    // Open the folder the last photo went into.
-                    if let Some(d) = done.last().and_then(|f| f.parent()).map(Path::to_path_buf) {
-                        self.open_path(ctx, &d);
-                    }
-                }
+                Msg::Imported(done, errs) => self.imported(ctx, done, &errs),
                 Msg::Pano(r) => {
                     self.pano_busy = false;
                     match r {
@@ -1824,13 +1807,14 @@ impl App {
                         let photos = moved.iter().filter(|(a, _)| load::is_supported(a)).count();
                         self.status = match photos {
                             0 => "Nothing to rename: the names are like that already".into(),
-                            n => format!("Renamed {n} photo{}. Undo last rename is in the right-click menu", if n == 1 { "" } else { "s" }),
+                            n => format!("Renamed {n} photo{}", if n == 1 { "" } else { "s" }),
                         };
                         // A virtual copy moves only as its sidecar: `moved_to` finds its new name too.
                         let map = |p: &mut Option<PathBuf>| if let Some(new) = p.as_deref().and_then(|c| crate::rename::moved_to(&moved, c)) { *p = Some(new) };
                         map(&mut self.current);
                         map(&mut self.lib_sel);
                         self.lib_multi = std::mem::take(&mut self.lib_multi).into_iter().map(|f| crate::rename::moved_to(&moved, &f).unwrap_or(f)).collect();
+                        self.marks_moved(&moved);
                         // The roll notes on disk now use the new frame names: read them again.
                         self.roll_dir = None;
                         if let Some(d) = self.folder.clone() {
@@ -2343,151 +2327,6 @@ impl App {
         }
     }
 
-    fn open_import(&mut self) {
-        // The source is filled in with the first card found, when the window first looks.
-        self.import_dlg = Some(ImportDlg { src: String::new(), opts: crate::import::ImportOpts::load(), plan: None, shots: Default::default(), planning: None, seen: Default::default(), changed: 0.0, cards: (f64::NEG_INFINITY, vec![]) });
-    }
-
-    /// Import from a card: where from, where to, folders and names, a backup copy, then copy on a thread.
-    fn import_window(&mut self, ctx: &egui::Context) {
-        let Some(d) = &mut self.import_dlg else { return };
-        // Plan again when the source or settings change. It reads each photo's date, so it runs on a thread, once
-        // typing has paused: a half-typed path such as "/" must not scan the whole disk on the UI thread.
-        let want = (d.src.clone(), d.opts.clone());
-        let now = ctx.input(|i| i.time);
-        if d.seen != want {
-            d.seen = want.clone();
-            d.changed = now;
-        }
-        // Cards come and go: look every two seconds, not every frame (on Windows that probes every drive
-        // letter, and an empty card reader or a sleeping network drive can take a while to answer).
-        if now - d.cards.0 > 2.0 {
-            let first = d.cards.0 == f64::NEG_INFINITY;
-            d.cards = (now, crate::import::cards());
-            if first && d.src.is_empty() && let Some(c) = d.cards.1.first() {
-                d.src = c.display().to_string();
-            }
-        }
-        ctx.request_repaint_after(std::time::Duration::from_secs(2));
-        if let Some((k, rx)) = &d.planning
-            && let Ok(jobs) = rx.try_recv()
-        {
-            d.plan = Some((k.clone(), jobs));
-            d.planning = None;
-        }
-        let usable = !d.src.trim().is_empty() && Path::new(&d.src).is_dir();
-        let stale = d.plan.as_ref().is_none_or(|p| p.0 != want);
-        if stale && usable && d.planning.is_none() {
-            let wait = 0.4 - (now - d.changed);
-            if wait > 0.0 {
-                ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
-            } else {
-                let (tx, rx) = std::sync::mpsc::channel();
-                let (src, o, shots, c2) = (PathBuf::from(&d.src), d.opts.clone(), d.shots.clone(), ctx.clone());
-                std::thread::spawn(move || {
-                    let mut cache = std::mem::take(&mut *shots.lock().unwrap());
-                    let jobs = crate::import::plan_cached(&src, &o, &mut cache);
-                    *shots.lock().unwrap() = cache;
-                    let _ = tx.send(jobs);
-                    c2.request_repaint();
-                });
-                d.planning = Some((want.clone(), rx));
-            }
-        }
-        let looking = stale && usable;
-        let mut go = false;
-        let open = dialog(ctx, "import", "Import photos", 420.0, |ui| {
-            ui.spacing_mut().item_spacing.y = 8.0;
-            ui.label(caps("From"));
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut d.src).hint_text("A memory card's DCIM folder, or any folder").desired_width(ui.available_width() - 80.0));
-                if ui.button("Choose…").clicked()
-                    && let Some(f) = rfd::FileDialog::new().pick_folder()
-                {
-                    d.src = f.display().to_string();
-                }
-            });
-            let cards = d.cards.1.clone();
-            if !cards.is_empty() {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Cards").size(12.0).color(LABEL));
-                    for c in cards {
-                        let s = c.display().to_string();
-                        if chip(ui, &s, d.src == s).clicked() {
-                            d.src = s;
-                        }
-                    }
-                });
-            }
-            ui.label(caps("To"));
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut d.opts.dest).hint_text("Your photo folder").desired_width(ui.available_width() - 80.0));
-                if ui.button("Choose…").clicked()
-                    && let Some(f) = rfd::FileDialog::new().pick_folder()
-                {
-                    d.opts.dest = f.display().to_string();
-                }
-            });
-            let mut li = crate::import::LAYOUTS.iter().position(|l| l.0 == d.opts.folders).unwrap_or(0);
-            egui::ComboBox::from_id_salt("import_layout").width(ui.available_width()).selected_text(format!("Folders: {}", crate::import::LAYOUTS[li].1)).show_ui(ui, |ui| {
-                for (k, l) in crate::import::LAYOUTS.iter().enumerate() {
-                    pick(ui, &mut li, k, l.1);
-                }
-            });
-            d.opts.folders = crate::import::LAYOUTS[li].0.to_string();
-            let name_box = ui.add(egui::TextEdit::singleline(&mut d.opts.name).hint_text("New names (optional), for example {date}-{n}").desired_width(f32::INFINITY));
-            // The name tokens only while naming: most imports keep the camera's names.
-            if name_box.has_focus() || !d.opts.name.trim().is_empty() {
-                token_chips(ui, &mut d.opts.name);
-            }
-            ui.horizontal(|ui| {
-                let mut on = !d.opts.backup.is_empty();
-                ui.label(RichText::new("Second copy to").size(12.0).color(LABEL)).on_hover_text("A backup of every imported photo, for example on an external drive");
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if switch(ui, &mut on).changed() && on
-                        && let Some(f) = rfd::FileDialog::new().pick_folder()
-                    {
-                        d.opts.backup = f.display().to_string();
-                    }
-                    if !on {
-                        d.opts.backup.clear();
-                    } else {
-                        ui.add(egui::Label::new(RichText::new(&d.opts.backup).size(11.5).color(TEXT2)).truncate());
-                    }
-                });
-            });
-            switch_row(ui, "Leave out photos imported before", &mut d.opts.skip_known);
-            let (n, new) = d.plan.as_ref().map_or((0, 0), |p| (p.1.len(), p.1.iter().filter(|j| !(d.opts.skip_known && j.known)).count()));
-            let first = d.plan.as_ref().and_then(|p| p.1.iter().find(|j| !(d.opts.skip_known && j.known)));
-            ui.label(RichText::new(if looking { "Looking for photos…".to_string() } else if d.src.trim().is_empty() { "Choose a card or folder to import from.".to_string() } else if n == 0 { "No photos found there yet.".to_string() } else {
-                format!("{new} of {n} photos to import{}", first.map(|j| format!(", for example to {}", j.to.strip_prefix(&d.opts.dest).unwrap_or(&j.to).display())).unwrap_or_default())
-            }).size(11.5).color(TEXT2));
-            ui.label(RichText::new("Nothing on the card is changed or deleted.").size(11.5).color(TEXT3));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let verb = if new > 0 && !looking { format!("Import {new} photo{}", if new == 1 { "" } else { "s" }) } else { "Import".into() };
-                go = primary(ui, &verb, !looking && new > 0 && !d.opts.dest.trim().is_empty()).clicked();
-            });
-        });
-        if go && let Some(d) = self.import_dlg.take() {
-            d.opts.save();
-            let jobs = d.plan.map(|p| p.1).unwrap_or_default();
-            self.import_busy = true;
-            let (tx, ctx2, o) = (self.tx.clone(), ctx.clone(), d.opts);
-            std::thread::spawn(move || {
-                let tx2 = tx.clone();
-                let c3 = ctx2.clone();
-                let (done, errs) = crate::import::run(&jobs, &o, &move |i, n| {
-                    let _ = tx2.send(Msg::Status(format!("Importing {i} of {n}…")));
-                    c3.request_repaint();
-                });
-                let _ = tx.send(Msg::Imported(done, errs));
-                ctx2.request_repaint();
-            });
-        } else if !open {
-            self.import_dlg = None;
-        }
-    }
-
     /// Choose what Paste or Sync copies, then do it.
     fn paste_window(&mut self, ctx: &egui::Context) {
         let Some(sync) = self.paste_dlg else { return };
@@ -2533,125 +2372,6 @@ impl App {
         }
         if go || !open {
             self.paste_dlg = None;
-        }
-    }
-
-    /// Batch rename: pattern with tokens, a live preview, then rename on a background thread.
-    fn rename_window(&mut self, ctx: &egui::Context) {
-        let Some(d) = &mut self.rename_dlg else { return };
-        if d.previewed != (d.pattern.clone(), d.roll.clone()) {
-            d.previewed = (d.pattern.clone(), d.roll.clone());
-            let first: Vec<PathBuf> = d.files.iter().take(4).cloned().collect();
-            let name = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().to_string();
-            d.preview = crate::rename::plan(&first, &d.pattern, &d.roll).into_iter().filter(|(a, _)| first.contains(a)).map(|(a, b)| (name(&a), name(&b))).collect();
-        }
-        let mut go = false;
-        let title = format!("Rename {} photo{}", d.files.len(), if d.files.len() == 1 { "" } else { "s" });
-        let open = dialog(ctx, "rename", &title, 380.0, |ui| {
-            ui.add(egui::TextEdit::singleline(&mut d.pattern).desired_width(f32::INFINITY));
-            token_chips(ui, &mut d.pattern);
-            ui.add(egui::TextEdit::singleline(&mut d.roll).hint_text("Roll number (for {roll})").desired_width(f32::INFINITY));
-            ui.add_space(6.0);
-            for (a, b) in &d.preview {
-                ui.label(RichText::new(format!("{a}  →  {b}")).monospace().size(11.0).color(TEXT2));
-            }
-            if d.files.len() > 4 {
-                ui.label(RichText::new("…").color(TEXT3));
-            }
-            ui.label(RichText::new("Edits, Lightroom .xmp files and virtual copies are renamed too, and RAW+JPEG pairs keep matching names. Undo from the right-click menu.").size(11.5).color(TEXT2));
-            go = primary(ui, "Rename", !d.pattern.trim().is_empty()).clicked();
-        });
-        if go {
-            let (files, pattern, roll) = (d.files.clone(), d.pattern.clone(), d.roll.clone());
-            self.commit();
-            let (tx, ctx2) = (self.tx.clone(), ctx.clone());
-            self.status = "Renaming…".into();
-            std::thread::spawn(move || {
-                let plan = crate::rename::plan(&files, &pattern, &roll);
-                let _ = tx.send(Msg::Renamed(crate::rename::apply(&plan).map(|_| plan)));
-                ctx2.request_repaint();
-            });
-        }
-        if go || !open {
-            self.rename_dlg = None;
-        }
-    }
-
-    /// Pick a GPX track, then read it and the capture times of `files` off the UI thread.
-    fn start_geotag(&mut self, ctx: &egui::Context, files: Vec<PathBuf>) {
-        let Some(gpx) = rfd::FileDialog::new().set_title("Choose a GPX track").add_filter("GPX track", &["gpx"]).pick_file() else { return };
-        self.status = "Reading the track…".into();
-        let (tx, ctx) = (self.tx.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            let r = crate::geotag::read_gpx(&gpx).map(|track| {
-                let files: Vec<(PathBuf, Option<i64>)> = files.par_iter().filter(|f| load::copy_of(f).is_none())
-                    .map(|f| (f.clone(), crate::lens::shot(f).and_then(|s| crate::geotag::camera_seconds(&s.taken)))).collect();
-                let times: Vec<i64> = files.iter().filter_map(|f| f.1).collect();
-                let offset = crate::geotag::guess_offset(&track, &times);
-                GeoDlg { name: gpx.file_name().unwrap_or_default().to_string_lossy().to_string(), track, files, offset }
-            });
-            let _ = tx.send(Msg::Geo(r));
-            ctx.request_repaint();
-        });
-    }
-
-    fn geotag_window(&mut self, ctx: &egui::Context) {
-        let Some(d) = &mut self.geo_dlg else { return };
-        let placed: Vec<(PathBuf, crate::geotag::Gps)> = d.files.iter()
-            .filter_map(|(f, t)| Some((f.clone(), crate::geotag::locate(&d.track, (*t)? - d.offset as i64 * 60)?))).collect();
-        let mut go = false;
-        let open = dialog(ctx, "geotag", "Geotag from a GPX track", 380.0, |ui| {
-            let (a, b) = (d.track.first().map(|p| p.t).unwrap_or(0), d.track.last().map(|p| p.t).unwrap_or(0));
-            ui.label(RichText::new(format!("{} has {} points over {:.1} hours.", d.name, d.track.len(), (b - a) as f32 / 3600.0)).size(12.0).color(TEXT2));
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Camera clock").size(12.0).color(LABEL));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Guess").on_hover_text("Finds the time zone that puts the most photos on the track").clicked() {
-                        let times: Vec<i64> = d.files.iter().filter_map(|f| f.1).collect();
-                        d.offset = crate::geotag::guess_offset(&d.track, &times);
-                    }
-                    if ui.button("+").clicked() {
-                        d.offset = (d.offset + 15).min(14 * 60);
-                    }
-                    ui.label(RichText::new(format!("UTC{:+}:{:02}", d.offset / 60, (d.offset % 60).abs())).monospace().size(12.0));
-                    if ui.button("−").clicked() {
-                        d.offset = (d.offset - 15).max(-14 * 60);
-                    }
-                });
-            });
-            ui.label(RichText::new("The time zone the camera's clock was set to. A camera an hour fast in UTC+1 is UTC+2.").size(11.5).color(TEXT2));
-            ui.add_space(6.0);
-            let no_time = d.files.iter().filter(|f| f.1.is_none()).count();
-            let mut msg = format!("{} of {} photos fall on the track.", placed.len(), d.files.len());
-            if no_time > 0 {
-                msg += &format!(" {no_time} have no capture time.");
-            }
-            ui.label(RichText::new(msg).size(12.0));
-            ui.label(RichText::new("Locations are saved with the edits. Exports include them only when you switch on Location in Print.").size(11.5).color(TEXT2));
-            go = primary(ui, &format!("Place {} photos", placed.len()), !placed.is_empty()).clicked();
-        });
-        if go {
-            self.commit();
-            let mut n = 0;
-            for (f, g) in &placed {
-                let mut p = if self.current.as_ref() == Some(f) { self.params.clone() } else { params_for(f) };
-                p.gps = Some((*g).into());
-                if write_params(f, &p).is_ok() {
-                    n += 1;
-                    self.meta.insert(f.clone(), Meta::of(&p));
-                    if self.current.as_ref() == Some(f) {
-                        self.params.gps = p.gps;
-                        for h in &mut self.history {
-                            h.gps = p.gps;
-                        }
-                    }
-                }
-            }
-            self.status = format!("Placed {n} photos on the map");
-        }
-        if go || !open {
-            self.geo_dlg = None;
         }
     }
 
@@ -5052,8 +4772,11 @@ impl App {
         if let Some(y) = self.grid_scroll(&visible, cols, pitch) {
             scroll = scroll.vertical_scroll_offset(y);
         }
+        // The selection's outline is drawn just outside the thumbnail: the first row's was cut off at the top.
+        let clip = ui.clip_rect().expand(5.0);
         // Only the rows on screen are laid out, so folders of thousands of photos scroll smoothly.
         let drawn = scroll.show_rows(ui, row_h, rows.len(), |ui, range| {
+            ui.set_clip_rect(clip);
             for row in &rows[range] {
                 ui.horizontal(|ui| {
                     for f in row.iter() {
@@ -7510,21 +7233,6 @@ impl App {
 }
 
 const ASPECTS: [(&str, Option<f32>); 7] = [("Free", None), ("1:1", Some(1.0)), ("4:5", Some(0.8)), ("2:3", Some(2.0 / 3.0)), ("3:2", Some(1.5)), ("16:9", Some(16.0 / 9.0)), ("Custom", None)];
-struct ImportDlg {
-    src: String,
-    opts: crate::import::ImportOpts,
-    /// The plan, and the source and settings it was made for.
-    plan: Option<((String, crate::import::ImportOpts), Vec<crate::import::Job>)>,
-    /// Camera details of the photos on the card, read once (shared with the planning thread).
-    shots: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, crate::lens::Shot>>>,
-    /// A plan being made on a thread, and what it is for.
-    planning: Option<((String, crate::import::ImportOpts), std::sync::mpsc::Receiver<Vec<crate::import::Job>>)>,
-    /// The source and settings last seen, and when they changed, so planning waits for typing to pause.
-    seen: (String, crate::import::ImportOpts),
-    changed: f64,
-    /// Cards plugged in, and when that was last looked at.
-    cards: (f64, Vec<PathBuf>),
-}
 
 /// How far to turn the photo (degrees, positive = clockwise on screen) so the line a→b becomes level, or upright
 /// when it is steeper than 45°. None for a line too short to mean anything.

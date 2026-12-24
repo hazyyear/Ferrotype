@@ -37,11 +37,12 @@ struct Marks {
     flag: i8,
     label: u8,
     texts: Texts,
+    place: Option<crate::geotag::Location>,
 }
 
 impl Marks {
     fn of(p: &Params) -> Self {
-        Marks { rating: p.rating, flag: p.flag, label: p.label, texts: Texts::of(p) }
+        Marks { rating: p.rating, flag: p.flag, label: p.label, texts: Texts::of(p), place: p.gps }
     }
 
     /// Put into `p` what changed between `self` and `to`, and leave the rest as it is now.
@@ -57,6 +58,7 @@ impl Marks {
         set(&self.texts.title, &to.texts.title, &mut p.title);
         set(&self.texts.caption, &to.texts.caption, &mut p.caption);
         set(&self.texts.keywords, &to.texts.keywords, &mut p.keywords);
+        set(&self.place, &to.place, &mut p.gps);
     }
 }
 
@@ -584,12 +586,17 @@ impl App {
 
     /// Change the marks of `files` (ratings, flags, labels, words), save each photo's, and keep how they were for
     /// undo. The open photo's edits in memory follow. Returns how many changed.
-    pub(super) fn organise(&mut self, what: &str, files: &[PathBuf], change: impl Fn(&mut Params) + Sync) -> usize {
-        let marks = self.write_marks(files, |_, p| change(p));
-        let n = marks.len();
+    pub(super) fn organise(&mut self, what: impl Into<String>, files: &[PathBuf], change: impl Fn(&mut Params) + Sync) -> usize {
+        self.organise_each(what, files, |_, p| change(p))
+    }
+
+    /// `organise` with a change that depends on the photo.
+    pub(super) fn organise_each(&mut self, what: impl Into<String>, files: &[PathBuf], change: impl Fn(&Path, &mut Params) + Sync) -> usize {
+        let done = self.write_marks(files, change);
+        let n = done.len();
         if n > 0 && !self.lib.own_undo {
             self.lib.redo.clear();
-            self.lib.undo.push(Step { what: what.to_string(), marks });
+            self.lib.undo.push(Step { what: what.into(), marks: done.into_iter().map(|(f, was, now)| (f, Marks::of(&was), Marks::of(&now))).collect() });
             if self.lib.undo.len() > MARKS_UNDO_MAX {
                 self.lib.undo.remove(0);
             }
@@ -597,50 +604,61 @@ impl App {
         n
     }
 
-    fn write_marks(&mut self, files: &[PathBuf], change: impl Fn(&Path, &mut Params) + Sync) -> Vec<(PathBuf, Marks, Marks)> {
+    /// Change the marks of `files` and save them. Returns the photos that changed, with their settings before and
+    /// after; what could not be saved is said, and stays as it was.
+    fn write_marks(&mut self, files: &[PathBuf], change: impl Fn(&Path, &mut Params) + Sync) -> Vec<(PathBuf, Params, Params)> {
         self.commit(); // an edit still being made comes first
         let open = self.current.clone().map(|c| (c, self.params.clone()));
-        let done = side_by_side(files, |f| {
-            let mut p = match &open {
+        let results = side_by_side(files, |f| {
+            let was = match &open {
                 Some((c, p)) if c == f => p.clone(),
                 _ => params_for(f),
             };
-            let before = Marks::of(&p);
-            change(f, &mut p);
-            let after = Marks::of(&p);
-            (before != after).then(|| write_params(f, &p).map(|()| (Meta::of(&p), before, after)).map_err(|e| e.to_string()))
+            let mut now = was.clone();
+            change(f, &mut now);
+            (Marks::of(&was) != Marks::of(&now)).then(|| write_params(f, &now).map(|()| (was, now)).map_err(|e| e.to_string()))
         });
-        let (mut marks, mut failed, mut words) = (vec![], vec![], vec![]);
-        for (f, r) in files.iter().zip(done) {
+        let (mut done, mut failed) = (vec![], vec![]);
+        for (f, r) in files.iter().zip(results) {
             match r {
                 None => {}
                 Some(Err(e)) => failed.push(e),
-                Some(Ok((meta, before, after))) => {
-                    self.meta.insert(f.clone(), meta);
+                Some(Ok((was, now))) => {
+                    self.meta.insert(f.clone(), Meta::of(&now));
                     // The open photo's settings in memory (and its whole history) must not write the old ones back.
                     if self.current.as_ref() == Some(f) {
-                        before.step(&after, &mut self.params);
-                        self.history.iter_mut().for_each(|h| before.step(&after, h));
+                        let (was, now) = (Marks::of(&was), Marks::of(&now));
+                        was.step(&now, &mut self.params);
+                        self.history.iter_mut().for_each(|h| was.step(&now, h));
                     }
-                    if let Some(e) = self.search.get_mut(f) {
-                        e.rating = after.rating;
-                    }
-                    if before.texts != after.texts {
-                        self.lib.texts.insert(f.clone(), after.texts.clone());
-                    }
-                    if before.texts != after.texts || before.label != after.label {
-                        words.push(f.clone());
-                    }
-                    marks.push((f.clone(), before, after));
+                    done.push((f.clone(), was, now));
                 }
             }
         }
-        self.lib.info.stale = true;
         if let Some(e) = failed.first() {
             self.lib.say = Some(format!("Could not save {}: {e}", photos(failed.len())));
         }
+        self.marks_saved(&done);
+        done
+    }
+
+    /// These photos' saved settings changed (before, after): the info panel, the search and the keyword list follow.
+    pub(super) fn marks_saved(&mut self, done: &[(PathBuf, Params, Params)]) {
+        self.lib.info.stale = true;
+        let mut words = vec![];
+        for (f, was, now) in done {
+            let (was, now) = (Marks::of(was), Marks::of(now));
+            if let Some(e) = self.search.get_mut(f) {
+                e.rating = now.rating;
+            }
+            if was.texts != now.texts || was.label != now.label {
+                words.push(f.clone());
+            }
+            if was.texts != now.texts {
+                self.lib.texts.insert(f.clone(), now.texts);
+            }
+        }
         self.search_again(words);
-        marks
     }
 
     /// Bring these photos' search details up to date, off the UI thread (it reads their camera details).
@@ -668,8 +686,17 @@ impl App {
         let there: Vec<PathBuf> = step.marks.iter().map(|m| m.0.clone()).filter(|f| load::copy_of(f).map_or_else(|| f.exists(), |_| crate::sidecar(f).exists())).collect();
         let by: HashMap<&Path, (&Marks, &Marks)> = step.marks.iter().map(|(f, b, a)| (f.as_path(), if back { (a, b) } else { (b, a) })).collect();
         let n = self.write_marks(&there, |f, p| if let Some((from, to)) = by.get(f) { from.step(to, p) }).len();
-        self.status = format!("{}: {} on {}", if back { "Undone" } else { "Done again" }, step.what, photos(n));
+        self.status = format!("{} {} on {}", if back { "Undid" } else { "Redid" }, step.what.to_lowercase(), photos(n));
         if back { self.lib.redo.push(step) } else { self.lib.undo.push(step) }
+    }
+
+    /// Photos were renamed: undo finds them under their new names.
+    pub(super) fn marks_moved(&mut self, moved: &[(PathBuf, PathBuf)]) {
+        for (f, ..) in self.lib.undo.iter_mut().chain(&mut self.lib.redo).flat_map(|s| &mut s.marks) {
+            if let Some(new) = crate::rename::moved_to(moved, f) {
+                *f = new;
+            }
+        }
     }
 
     /// Rate, flag or label `f` in Library or Cull, and with it every photo selected in the Library.
@@ -697,7 +724,7 @@ impl App {
             (.., Some(l)) => format!("{} label", LABEL_NAMES[(l as usize - 1).min(4)]),
             _ => return,
         };
-        let n = self.organise(&what, &files, |p| {
+        let n = self.organise(what.as_str(), &files, |p| {
             p.rating = rating.unwrap_or(p.rating);
             p.flag = flag.unwrap_or(p.flag);
             p.label = label.unwrap_or(p.label);
@@ -716,11 +743,14 @@ impl App {
         if files.is_empty() {
             return;
         }
-        for (k, name) in ["Title", "Caption"].into_iter().enumerate() {
+        for (k, name) in ["title", "caption"].into_iter().enumerate() {
             if typed[k] != self.lib.info.was[k] {
                 let t = &typed[k];
                 self.organise(name, &files, |p| *(if k == 0 { &mut p.title } else { &mut p.caption }) = t.clone());
-                self.lib.info.was[k] = t.clone();
+                // Not saved (a full disk): it stays in the field, and is tried again.
+                if self.lib.say.is_none() {
+                    self.lib.info.was[k] = t.clone();
+                }
             }
         }
     }
@@ -735,7 +765,7 @@ impl App {
             self.lib.known.entry(k.to_lowercase()).or_insert_with(|| k.clone());
         }
         let files = self.lib.info.files.clone();
-        self.organise(&format!("Keyword {}", new.join(", ")), &files, |p| {
+        self.organise("keywords", &files, |p| {
             for k in &new {
                 if !p.keywords.iter().any(|o| o.eq_ignore_ascii_case(k)) {
                     p.keywords.push(k.clone());
@@ -943,7 +973,7 @@ impl App {
         }
         if let Some(r) = remove {
             let files = self.lib.info.files.clone();
-            self.organise(&format!("Remove keyword {r}"), &files, |p| p.keywords.retain(|o| !o.eq_ignore_ascii_case(&r)));
+            self.organise("keywords", &files, |p| p.keywords.retain(|o| !o.eq_ignore_ascii_case(&r)));
         }
     }
 
