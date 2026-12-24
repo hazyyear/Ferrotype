@@ -583,6 +583,8 @@ impl Params {
             n.levels = None;
         }
         n.greys.retain(fine);
+        n.kept_off &= !n.enabled;
+        n.push = if n.push.is_finite() { n.push.clamp(-100.0, 100.0) } else { 0.0 };
         // Marks: positions are frame fractions, sizes fractions of the long side.
         let pos = |v: &mut f32| *v = if v.is_finite() { v.clamp(-4.0, 5.0) } else { 0.5 };
         let size = |v: &mut f32| *v = if v.is_finite() { v.clamp(0.0, 2.0) } else { 0.05 };
@@ -662,7 +664,7 @@ impl Params {
 
     /// True when the photo has edits, ignoring its rating, flag, label and snapshots.
     pub fn is_edited(&self) -> bool {
-        let bare = Params { rating: 0, flag: 0, label: 0, snapshots: vec![], cam_curve: vec![], process: 2, keywords: vec![], title: String::new(), caption: String::new(), gps: None, strip_frame: false, ..self.clone() };
+        let bare = Params { rating: 0, flag: 0, label: 0, snapshots: vec![], cam_curve: vec![], process: 2, keywords: vec![], title: String::new(), caption: String::new(), gps: None, strip_frame: false, neg: NegParams { kept_off: false, ..self.neg.clone() }, ..self.clone() };
         bare != Params::default() && bare != Params::rendered_default()
     }
 
