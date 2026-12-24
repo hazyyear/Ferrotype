@@ -1191,15 +1191,14 @@ impl App {
             Cmd::EditOther => if let Some(f) = sole { self.edit_in(ctx, f, None) }
             Cmd::ContactSheet => self.make_contact_sheet(),
             Cmd::Gallery => self.make_gallery(ctx),
-            Cmd::Rename => {
-                self.finish_jobs();
+            Cmd::Rename => if self.ready_to_move() {
                 self.rename_dlg = Some(RenameDlg { files: on, pattern: String::new(), roll: self.export.roll.clone(), preview: vec![], previewed: Default::default() });
             }
             Cmd::UndoRename => {
                 let Some(d) = self.folder.clone() else { return };
-                self.flush_info();
-                self.commit();
-                self.finish_jobs();
+                if !self.ready_to_move() {
+                    return;
+                }
                 let r = crate::rename::undo(&d);
                 if r.is_ok() {
                     // The undo steps know the frames by the names just taken back.
@@ -1417,12 +1416,7 @@ impl App {
             Cmd::PanoWarp => self.pano_warp = !self.pano_warp,
             Cmd::FocusStack => self.focus_stack(ctx, sorted(on)),
             Cmd::PickSharpest => self.pick_sharpest(ctx),
-            Cmd::MoveRejects => {
-                self.flush_info();
-                self.commit();
-                self.finish_jobs();
-                self.move_rejects(ctx);
-            }
+            Cmd::MoveRejects => if self.ready_to_move() { self.move_rejects(ctx) }
             Cmd::OpenCollection(i) => self.open_collection(i),
             Cmd::RenameCollection(i) => self.menu.rename = self.collections.get(i).map(|c| (i, c.name.clone())),
             Cmd::DeleteCollection(i) => {

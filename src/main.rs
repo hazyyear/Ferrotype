@@ -2115,11 +2115,13 @@ mod save_tests {
 
         // Photos renamed while edits wait: they go to the new name.
         saver::pause(&d);
-        saver::save(&photo, &p(2.5));
+        saver::save(&photo, &p(2.0));
+        write_params(&photo, &p(2.5)).unwrap();
+        assert!(saver::change(&photo, |p| Ok(Params { rating: 1, ..p.clone() })).is_err_and(|e| e.contains("renamed")));
         let new = d.join("roll-001.jpg");
         std::fs::rename(&photo, &new).unwrap();
         std::fs::rename(sidecar(&photo), sidecar(&new)).unwrap_or(());
-        saver::renamed(|f| (f == photo).then(|| new.clone()));
+        saver::renamed(std::slice::from_ref(&d), |f| (f == photo).then(|| new.clone()));
         saver::settle(&new);
         assert_eq!(read_params(&new).unwrap().exposure, 2.5);
         assert!(!sidecar(&photo).exists(), "nothing under the old name");

@@ -178,7 +178,8 @@ enum Msg {
     /// A GPX track read, with the photos' capture times, ready for the geotag window.
     Geo(Result<GeoDlg, String>),
     /// A batch rename finished: what moved where.
-    Renamed(Result<Vec<(PathBuf, PathBuf)>, String>),
+    /// The folders photos were renamed in, and what moved where.
+    Renamed(Vec<PathBuf>, Result<Vec<(PathBuf, PathBuf)>, String>),
     /// What other programs changed in the folder while the window was in the background.
     Away(Box<disk::Away>),
     /// A change to several frames' saved settings finished.
@@ -1199,7 +1200,8 @@ impl App {
     /// saving there). A file counts once its size stops changing. Optionally open it with the current photo's settings.
     fn watch_folder(&mut self, ctx: &egui::Context) {
         let now = ctx.input(|i| i.time);
-        if !self.watch || now - self.watch_at < 2.0 {
+        // (Photos on their way to a new name would pass for new ones.)
+        if !self.watch || self.renaming() || now - self.watch_at < 2.0 {
             if self.watch {
                 ctx.request_repaint_after(std::time::Duration::from_secs(2));
             }
@@ -1675,22 +1677,20 @@ impl App {
                     }
                 }
                 Msg::Away(a) => self.catch_up(ctx, *a),
-                Msg::Renamed(r) => match r {
-                    Ok(moved) => {
-                        // Edits made while the files moved follow them.
-                        crate::saver::renamed(|f| crate::rename::moved_to(&moved, f));
-                        let photos = moved.iter().filter(|(a, _)| load::is_supported(a)).count();
-                        self.status = match photos {
-                            0 => "Nothing to rename: the names are like that already".into(),
-                            n => format!("Renamed {n} photo{}. Undo last rename, under File, takes it back", if n == 1 { "" } else { "s" }),
-                        };
-                        self.photos_renamed(ctx, &moved);
+                Msg::Renamed(dirs, r) => {
+                    self.renamed(&dirs, &r);
+                    match r {
+                        Ok(moved) => {
+                            let photos = moved.iter().filter(|(a, _)| load::is_supported(a)).count();
+                            self.status = match photos {
+                                0 => "Nothing to rename: the names are like that already".into(),
+                                n => format!("Renamed {n} photo{}. Undo last rename, under File, takes it back", if n == 1 { "" } else { "s" }),
+                            };
+                            self.photos_renamed(ctx, &moved);
+                        }
+                        Err(e) => self.status = format!("Rename failed: {e}"),
                     }
-                    Err(e) => {
-                        crate::saver::renamed(|_| None);
-                        self.status = format!("Rename failed: {e}");
-                    }
-                },
+                }
                 Msg::AiInstalled(r) => {
                     self.ai_busy = false;
                     self.status = match r { Ok(()) => "AI denoise installed".into(), Err(e) => format!("AI denoise download failed: {e}") };
@@ -5414,6 +5414,7 @@ impl eframe::App for App {
         self.commit();
         self.close_library();
         self.finish_jobs();
+        self.finish_rename();
         crate::saver::at_exit();
     }
 

@@ -357,10 +357,11 @@ pub fn pause(dir: &Path) {
     }
 }
 
-/// The rename is over: `to` gives a photo's new path, if it has one. Edits still waiting go to the new names.
-pub fn renamed(to: impl Fn(&Path) -> Option<PathBuf>) {
+/// The rename in these folders is over: `to` gives a photo's new path, if it has one. Edits still waiting go to the
+/// new names.
+pub fn renamed(dirs: &[PathBuf], to: impl Fn(&Path) -> Option<PathBuf>) {
     let mut q = queue();
-    q.paused.clear();
+    q.paused.retain(|d| !dirs.contains(d));
     let q2 = &mut *q;
     for p in q2.waiting.iter_mut().map(|e| &mut e.path).chain(q2.refused.iter_mut().map(|r| &mut r.0.path)).chain(q2.open.iter_mut().map(|o| &mut o.0)) {
         if let Some(new) = to(p) {

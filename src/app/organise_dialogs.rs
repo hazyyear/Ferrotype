@@ -351,6 +351,8 @@ fn import_result(n: usize, folders: &BTreeSet<PathBuf>, errs: &[String]) -> Stri
 #[derive(Default)]
 pub(super) struct Naming {
     ready: bool,
+    /// The files are moving. The window stays until they have their new names.
+    running: bool,
     /// Virtual copies chosen: they have no file to rename.
     copies: usize,
     seen: (String, String),
@@ -363,6 +365,18 @@ impl App {
     /// Batch rename: pattern with tokens, a live preview, then rename on a background thread.
     pub(super) fn rename_window(&mut self, ctx: &egui::Context) {
         let Some(mut d) = self.rename_dlg.take() else { return };
+        if d.previewed.running {
+            // Over the page, so that nothing is done to the photos meanwhile: a star given to one now would be saved
+            // as all the edits it has, since its own are on their way to another name.
+            dialog(ctx, "rename", "Renaming…", 380.0, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    note(ui, "The photos and their edits are getting their new names.", TEXT2);
+                });
+            });
+            self.rename_dlg = Some(d);
+            return;
+        }
         let first = !d.previewed.ready;
         if first {
             d.previewed.ready = true;
@@ -373,7 +387,9 @@ impl App {
             files.retain(|f| load::copy_of(f).is_none());
             d.previewed.copies = all - files.len();
             d.files = files;
-            d.pattern = self.lib.prefs.rename.clone();
+            if d.pattern.is_empty() {
+                d.pattern = self.lib.prefs.rename.clone();
+            }
         }
         let key = (d.pattern.clone(), d.roll.clone());
         let now = ctx.input(|i| i.time);
@@ -465,27 +481,49 @@ impl App {
             });
             go |= ok && field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         });
-        if go && let Some((_, plan)) = d.previewed.plan.take() {
-            // Words still being typed belong to the old name: saved first, they move with it.
-            self.flush_info();
-            self.commit();
-            self.finish_jobs();
+        if go && self.ready_to_move() && let Some((_, plan)) = d.previewed.plan.take() {
             self.lib.prefs.rename = d.pattern.clone();
             self.lib.prefs.save();
-            let (tx, ctx2) = (self.tx.clone(), ctx.clone());
-            self.status = "Renaming…".into();
-            std::thread::spawn(move || {
-                let _job = crate::saver::job("Renaming");
-                // Until `Msg::Renamed` is taken in: an edit saved while the files move would land under an old name.
-                for d in plan.iter().filter_map(|(f, _)| f.parent()).collect::<BTreeSet<_>>() {
-                    crate::saver::pause(d);
-                }
-                let r = caught(|| crate::rename::apply(&plan).map(|_| plan));
-                let _ = tx.send(Msg::Renamed(r));
-                ctx2.request_repaint();
-            });
+            d.previewed.running = true;
+            self.rename_dlg = Some(d);
+            self.start_rename(ctx, plan);
         } else if open {
             self.rename_dlg = Some(d);
+        }
+    }
+
+    /// Rename on a thread; `Msg::Renamed` ends it.
+    fn start_rename(&mut self, ctx: &egui::Context, plan: Vec<(PathBuf, PathBuf)>) {
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        self.status = "Renaming…".into();
+        std::thread::spawn(move || {
+            let _job = crate::saver::job("Renaming");
+            // Until `Msg::Renamed` is taken in: an edit saved while the files move would land under an old name.
+            let dirs: Vec<PathBuf> = plan.iter().filter_map(|(f, _)| f.parent()).collect::<BTreeSet<_>>().into_iter().map(Path::to_path_buf).collect();
+            dirs.iter().for_each(|d| crate::saver::pause(d));
+            let r = caught(|| crate::rename::apply(&plan).map(|_| plan));
+            let _ = tx.send(Msg::Renamed(dirs, r));
+            ctx.request_repaint();
+        });
+    }
+
+    pub(super) fn renaming(&self) -> bool {
+        self.rename_dlg.as_ref().is_some_and(|d| d.previewed.running)
+    }
+
+    /// The files have moved, or not: edits that waited go to the names the photos have now.
+    pub(super) fn renamed(&mut self, dirs: &[PathBuf], r: &Result<Vec<(PathBuf, PathBuf)>, String>) {
+        crate::saver::renamed(dirs, |f| crate::rename::moved_to(r.as_ref().ok()?, f));
+        self.rename_dlg = None;
+    }
+
+    /// Closing the window: a rename under way ends first, or photos would be left without either name.
+    pub(super) fn finish_rename(&mut self) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while self.renaming() && let Ok(m) = self.rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now())) {
+            if let Msg::Renamed(dirs, r) = m {
+                self.renamed(&dirs, &r);
+            }
         }
     }
 }
@@ -637,6 +675,31 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_page_is_covered_until_renamed_photos_have_their_names() {
+        let d = std::env::temp_dir().join(format!("ferrotype-dialogs-rename-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let (a, b) = (d.join("a.jpg"), d.join("b.jpg"));
+        std::fs::write(&a, b"").unwrap();
+        crate::write_params(&a, &Params { exposure: 1.0, ..Default::default() }).unwrap();
+        let (mut app, ctx) = (App::new(), egui::Context::default());
+        app.files = vec![a.clone()];
+        app.rename_dlg = Some(RenameDlg { files: vec![a.clone()], pattern: "b".into(), roll: String::new(), preview: vec![], previewed: Naming { running: true, ..Default::default() } });
+        app.start_rename(&ctx, crate::rename::plan(std::slice::from_ref(&a), "b", ""));
+        let esc = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        for events in [vec![], vec![], vec![esc], vec![]] {
+            let _ = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| app.rename_window(ui.ctx()));
+            assert!(app.renaming());
+        }
+        assert!(ctx.memory(|m| m.top_modal_layer().is_some()), "no star or edit can be given meanwhile");
+        app.finish_rename();
+        assert!(!app.renaming());
+        assert_eq!(crate::params_for(&b).exposure, 1.0);
+        assert!(!a.exists() && !crate::sidecar(&a).exists());
+        let _ = std::fs::remove_dir_all(d);
+    }
 
     #[test]
     fn times_and_zones_read_well() {
