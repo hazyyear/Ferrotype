@@ -55,8 +55,17 @@ pub const GROUPS: &[(&str, &str)] = &[("rate0", "Rate and flag"), ("next", "Move
 /// What the mouse and a few keys do inside a view, for the shortcuts dialog: (what you do, what happens).
 pub const GESTURES: &[(&str, &str)] = &[
     ("Esc", "Step out of a tool, the zoom or hidden panels"),
-    ("Enter", "Finish a crop"),
+    ("Enter", "Open the frame, or finish a crop"),
     ("Right-click", "What you can do with a frame"),
+    ("Arrows, Home, End, Page Up", "Move in the grid"),
+    ("Shift with those", "Select on the way"),
+    ("Up", "Comparing: keep the one on the right"),
+    ("Space", "100% in Cull"),
+    (if cfg!(target_os = "macos") { "Cmd+1" } else { "Ctrl+1" }, "100%"),
+    ("Mouse wheel", "Zoom at the pointer"),
+    ("Space and drag", "Move the photo with a tool on"),
+    ("[ and ]", "Size a brush in hand"),
+    ("Delete", "Remove a heal spot or mask shape"),
     ("Hold on the photo", "Show before"),
     ("Double-click a slider", "Back to its default"),
     ("Shift-drag a slider", "Fine steps"),

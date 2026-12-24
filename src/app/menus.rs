@@ -482,6 +482,7 @@ impl App {
             Cmd::Show(View::Before) => "Before and after".into(),
             Cmd::Show(View::Split) => "Before and after, side by side".into(),
             Cmd::Mask(_) => format!("{} mask", self.label(c, &[])),
+            Cmd::ZoomFit => "Zoom to fit".into(),
             Cmd::Compare => "Compare two frames (Cull)".into(),
             Cmd::FocusCheck => "Focus check (Cull)".into(),
             _ => self.label(c, &[]).trim_end_matches('…').to_string(),
@@ -2045,7 +2046,7 @@ impl App {
             }
             fixed.retain(|(n, k, _)| fits(n, k));
             groups.push(("Always the same", 2, fixed));
-            groups.push(("Mouse and other keys", 2, keys::GESTURES.iter().filter(|(k, n)| fits(n, k)).map(|(k, n)| (n.to_string(), k.to_string(), None)).collect()));
+            groups.push(("Mouse and other keys", 1, keys::GESTURES.iter().filter(|(k, n)| fits(n, k)).map(|(k, n)| (n.to_string(), k.to_string(), None)).collect()));
             if groups.iter().all(|g| g.2.is_empty()) {
                 ui.label(RichText::new("No shortcut matches that.").color(TEXT3));
             }
