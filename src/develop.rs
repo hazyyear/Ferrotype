@@ -687,6 +687,8 @@ impl Params {
         let f = |x: f32, y: f32| if cw { (1.0 - y, x) } else { (y, 1.0 - x) };
         let [l, t, r, b] = self.crop;
         self.crop = if cw { [b, l, t, r] } else { [t, r, b, l] };
+        // What was corrected from top to bottom is now corrected from side to side.
+        (self.t_vert, self.t_hor) = if cw { (self.t_hor, 0.0 - self.t_vert) } else { (0.0 - self.t_hor, self.t_vert) };
         for s in &mut self.spots {
             (s.x, s.y) = f(s.x, s.y);
             (s.sx, s.sy) = f(s.sx, s.sy);
@@ -1706,7 +1708,13 @@ impl Mapper {
 
 /// After a geometry change from `old` to `new`, move heal spots, graduated filters and brush strokes so they stay
 /// on the same part of the photo. `w`×`h` is any size with the photo's shape (before quarter turns).
+/// A flip mirrors the picture as it was, so it takes the straightening and the crop along too.
 pub fn remap_marks(old: &Params, new: &mut Params, w: u32, h: u32) {
+    if old.flip_h != new.flip_h && (old.t_rot, old.t_hor, old.crop, old.rot90) == (new.t_rot, new.t_hor, new.crop, new.rot90) {
+        let [l, t, r, b] = new.crop;
+        // (`0.0 - v`, so that none stays 0 and not -0.)
+        (new.t_rot, new.t_hor, new.crop) = (0.0 - new.t_rot, 0.0 - new.t_hor, [r, t, l, b]);
+    }
     if old.geometry_key() == new.geometry_key() || old.rot90 != new.rot90 || (new.spots.is_empty() && new.grads.is_empty() && new.brushes.is_empty() && new.masks.is_empty()) {
         return;
     }
@@ -3851,6 +3859,34 @@ mod tests {
         let p1 = b.map(s1.x * w as f32, s1.y * h as f32);
         assert!((p0.0 - p1.0).abs() < 0.05 && (p0.1 - p1.1).abs() < 0.05, "{p0:?} {p1:?}");
         assert!(s1.x != s0.x && s1.r != s0.r);
+    }
+
+    #[test]
+    fn a_flip_or_a_quarter_turn_changes_nothing_else() {
+        // The picture flipped or turned is the picture that was on screen, flipped or turned: still straight,
+        // still upright, cropped to the same part.
+        let img = Rgb32FImage::from_fn(240, 160, |x, y| image::Rgb([0.5 + 0.4 * (x as f32 * 0.06).sin(), 0.5 + 0.4 * (y as f32 * 0.09).cos(), (x + y) as f32 / 400.0]));
+        let crop = [0.25, 0.125, 0.0625, 0.0];
+        for old in [Params { t_rot: 6.0, crop, ..Default::default() }, Params { t_rot: -3.0, t_hor: 30.0, t_vert: 40.0, crop, ..Default::default() }, Params { t_vert: -50.0, flip_h: true, crop, ..Default::default() }, Params { t_hor: 50.0, t_rot: 4.0, ..Default::default() }] {
+            let was = geometry(&img, &old);
+            let mut new = Params { flip_h: !old.flip_h, ..old.clone() };
+            remap_marks(&old, &mut new, 240, 160);
+            let mut checks = vec![("flipped", image::imageops::flip_horizontal(&was), new)];
+            // (With both kinds of perspective at once the order they are applied in shows a little.)
+            if old.t_vert == 0.0 || old.t_hor == 0.0 {
+                for cw in [true, false] {
+                    let mut new = old.clone();
+                    new.rotate(cw);
+                    checks.push(if cw { ("right", image::imageops::rotate90(&was), new) } else { ("left", image::imageops::rotate270(&was), new) });
+                }
+            }
+            for (what, want, p) in checks {
+                let got = geometry(&img, &p);
+                assert_eq!(got.dimensions(), want.dimensions());
+                let worst = got.iter().zip(want.iter()).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                assert!(worst < 0.01, "{what}: off by {worst}, turn {}, vertical {}, horizontal {}", old.t_rot, old.t_vert, old.t_hor);
+            }
+        }
     }
 
     #[test]
