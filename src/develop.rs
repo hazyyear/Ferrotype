@@ -608,7 +608,8 @@ impl Params {
                     Shape::Brush { dabs } => {
                         for d in dabs {
                             (pos(&mut d[0]), pos(&mut d[1]), size(&mut d[2]));
-                            d[3] = if d[3] < 0.0 { -1.0 } else { 1.0 };
+                            // ±2 is Auto mask: read back as ±1, its strokes ran over the edges they stopped at.
+                            d[3] = if d[3].abs() > 1.5 { 2f32 } else { 1.0 }.copysign(d[3]);
                         }
                     }
                     Shape::Luminance { lo, hi, soft } => {
