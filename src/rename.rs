@@ -21,39 +21,45 @@ pub fn plan(files: &[PathBuf], pattern: &str, roll: &str) -> Vec<(PathBuf, PathB
     let moving: HashSet<PathBuf> = groups.iter().flat_map(|g| g.2.iter().cloned()).collect();
     let mut out = vec![];
     // Each folder is listed once: listing it again for every photo made big rolls (and network folders) slow.
-    let mut listings: std::collections::HashMap<PathBuf, Vec<(String, PathBuf)>> = Default::default();
+    // With it go the stems of the photos in it that stay.
+    let mut listings: std::collections::HashMap<PathBuf, (Vec<(String, PathBuf)>, HashSet<String>)> = Default::default();
     for (n, (dir, stem, members)) in groups.iter().enumerate() {
         let first = &members[0];
         let p = crate::params_for(first);
         let shot = crate::lens::shot(first).unwrap_or_default();
         let base = crate::output::file_name(pattern, first, n + 1, roll, &p, &shot);
-        // A free stem: no member's new name may clash with a file that stays, or with another new name.
+        // A free stem: no member's new name may clash with a file that stays, or with another new name. Two photos that
+        // only differ in their ending may not get the same stem either: they would pass for a RAW+JPEG pair, and
+        // two RAWs would share one Lightroom XMP file.
+        let (listing, staying) = listings.entry(dir.clone()).or_insert_with(|| {
+            let all: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| (e.file_name().to_string_lossy().to_string(), e.path())).collect();
+            let staying = all.iter().filter(|(_, f)| crate::load::is_supported(f) && !moving.contains(f)).filter_map(|(_, f)| Some(f.file_stem()?.to_string_lossy().into_owned())).collect();
+            (all, staying)
+        });
         let mut new_stem = base.clone();
         for k in 2.. {
-            let clash = members.iter().any(|m| {
-                let t = dir.join(with_stem(m, &new_stem));
-                taken.contains(&t) || (t.exists() && !moving.contains(&t))
-            });
+            let clash = taken.contains(&dir.join(&new_stem))
+                || members.iter().any(|m| {
+                    let t = dir.join(with_stem(m, &new_stem));
+                    t.exists() && !moving.contains(&t)
+                })
+                || (new_stem != *stem && staying.contains(&new_stem));
             if !clash {
                 break;
             }
             new_stem = format!("{base}-{k}");
         }
+        taken.insert(dir.join(&new_stem));
         if new_stem == *stem {
-            members.iter().for_each(|m| { taken.insert(m.clone()); });
             continue;
         }
         let mut xmp_done = false;
         for m in members {
             let to = dir.join(with_stem(m, &new_stem));
-            taken.insert(to.clone());
             out.push((m.clone(), to.clone()));
             // Companions named after the whole file name: sidecar, damaged sidecar, virtual copies.
             let name = m.file_name().unwrap_or_default().to_string_lossy().to_string();
             let new_name = to.file_name().unwrap_or_default().to_string_lossy().to_string();
-            let listing = listings.entry(dir.clone()).or_insert_with(|| {
-                std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| (e.file_name().to_string_lossy().to_string(), e.path())).collect()
-            });
             let prefix = format!("{name}.");
             for (n, path) in listing.iter() {
                 if let Some(rest) = n.strip_prefix(&prefix) {
@@ -84,13 +90,31 @@ pub fn apply(plan: &[(PathBuf, PathBuf)]) -> Result<usize, String> {
         return Ok(0);
     }
     refuse_clash(plan)?;
-    let log: Vec<(String, String)> = plan.iter().map(|(a, b)| (a.to_string_lossy().into(), b.to_string_lossy().into())).collect();
-    let text = serde_json::to_string_pretty(&log).map_err(|e| e.to_string())?;
-    // Every folder involved gets the whole list, so undo works from any of them.
-    for dir in folders(plan.iter().map(|(a, _)| a.as_path())) {
-        crate::write_atomic(&dir.join(LOG), text.as_bytes()).map_err(|e| format!("could not save the undo list: {e}"))?;
+    if let Some((a, _)) = plan.iter().find(|(a, _)| !a.exists()) {
+        return Err(format!("{} is not there any more", a.display()));
     }
-    let n = move_all(plan)?;
+    // Full paths: the undo may be asked for from another folder.
+    let full = |p: &Path| std::path::absolute(p).unwrap_or(p.to_path_buf()).to_string_lossy().into_owned();
+    let log: Vec<(String, String)> = plan.iter().map(|(a, b)| (full(a), full(b))).collect();
+    let text = serde_json::to_string_pretty(&log).map_err(|e| e.to_string())?;
+    // Every folder involved gets the whole list, so undo works from any of them. It is there before anything moves,
+    // and if the rename fails the list of the one before comes back.
+    let mut lists: Vec<(PathBuf, Option<Vec<u8>>)> = vec![];
+    let put_back = |lists: &[(PathBuf, Option<Vec<u8>>)]| for (log, old) in lists {
+        let _ = match old {
+            Some(old) => crate::write_atomic(log, old),
+            None => std::fs::remove_file(log),
+        };
+    };
+    for dir in folders(plan.iter().map(|(a, _)| a.as_path())) {
+        let log = dir.join(LOG);
+        lists.push((log.clone(), std::fs::read(&log).ok()));
+        if let Err(e) = crate::write_atomic(&log, text.as_bytes()) {
+            put_back(&lists);
+            return Err(format!("could not save the undo list: {}", crate::saver::why(&e)));
+        }
+    }
+    let n = move_all(plan).inspect_err(|_| put_back(&lists))?;
     follow(plan);
     Ok(n)
 }
@@ -150,6 +174,11 @@ fn follow(plan: &[(PathBuf, PathBuf)]) {
 
 /// Err when a move would land on a file that exists and isn't itself moving out of the way.
 fn refuse_clash(plan: &[(PathBuf, PathBuf)]) -> Result<(), String> {
+    // Two files can't both have one name: the second would replace the first.
+    let mut names = HashSet::new();
+    if let Some((_, to)) = plan.iter().find(|(_, to)| !names.insert(to)) {
+        return Err(format!("two files would both be called {}", to.display()));
+    }
     // On Windows and macOS `img.jpg` → `IMG.jpg` names the same file: that is a rename, not a clash.
     let same = |a: &Path, b: &Path| a == b || std::fs::canonicalize(a).ok().is_some_and(|x| std::fs::canonicalize(b).ok() == Some(x));
     match plan.iter().find(|(from, to)| to.exists() && !plan.iter().any(|(f, _)| f == to) && !same(from, to)) {
@@ -190,9 +219,19 @@ pub fn can_undo(dir: &Path) -> bool {
 
 /// Put back the names from the last rename in `dir`.
 pub fn undo(dir: &Path) -> Result<usize, String> {
+    crate::saver::settle_folder(dir)?;
     let text = std::fs::read_to_string(dir.join(LOG)).map_err(|_| "nothing to undo".to_string())?;
     let log: Vec<(String, String)> = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-    let back: Vec<(PathBuf, PathBuf)> = log.into_iter().rev().map(|(a, b)| (PathBuf::from(b), PathBuf::from(a))).filter(|(from, _)| from.exists()).collect();
+    let log: Vec<(PathBuf, PathBuf)> = log.into_iter().rev().map(|(a, b)| (PathBuf::from(b), PathBuf::from(a))).collect();
+    let mut back: Vec<(PathBuf, PathBuf)> = log.iter().filter(|(from, _)| from.exists()).cloned().collect();
+    // The folder itself was moved or renamed since (or its drive has another letter): look for the files in it.
+    if back.is_empty() && folders(log.iter().map(|l| l.0.as_path())).len() == 1 {
+        let here = |p: &Path| dir.join(p.file_name().unwrap_or_default());
+        back = log.iter().map(|(from, to)| (here(from), here(to))).filter(|(from, _)| from.exists()).collect();
+    }
+    if back.is_empty() {
+        return Err("none of the renamed files are here any more".into());
+    }
     // A new photo may have taken an old name since (cameras restart numbering): never rename over it.
     refuse_clash(&back).map_err(|e| format!("{e}, so the rename can't be undone"))?;
     let n = move_all(&back)?;
@@ -272,6 +311,24 @@ mod tests {
         // The open virtual copy of a renamed photo follows it too.
         let copy = moved_to(&[(dir.join("A.NEF"), dir.join("B.NEF"))], &dir.join("A.NEF.copy3"));
         assert_eq!(copy, Some(dir.join("B.NEF.copy3")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn photos_that_differ_only_in_their_ending_do_not_become_a_pair() {
+        let dir = std::env::temp_dir().join(format!("ferrotype-rename5-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["a.NEF", "a.xmp", "b.DNG", "b.xmp", "c.jpg", "trip-2.png"] {
+            std::fs::write(dir.join(f), f).unwrap();
+        }
+        // Everything asks for the name "trip"; the photo "trip-2" stays where it is.
+        let plan = plan(&["a.NEF", "b.DNG", "c.jpg"].map(|f| dir.join(f)), "trip", "");
+        apply(&plan).unwrap();
+        for (f, was) in [("trip.NEF", "a.NEF"), ("trip.xmp", "a.xmp"), ("trip-3.DNG", "b.DNG"), ("trip-3.xmp", "b.xmp"), ("trip-4.jpg", "c.jpg"), ("trip-2.png", "trip-2.png")] {
+            assert_eq!(std::fs::read_to_string(dir.join(f)).unwrap(), was, "{f}");
+        }
+        assert!(refuse_clash(&[(dir.join("1.xmp"), dir.join("x.xmp")), (dir.join("2.xmp"), dir.join("x.xmp"))]).unwrap_err().contains("both"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

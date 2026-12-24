@@ -272,7 +272,7 @@ pub fn merge_files(files: &[PathBuf], progress: &dyn Fn(&str)) -> Result<PathBuf
     // Two at a time: each decode already uses several cores, and a RAW's decode needs a few copies of the frame.
     let mut imgs: Vec<Rgb32FImage> = Vec::with_capacity(files.len());
     for pair in files.chunks(2) {
-        imgs.extend(pair.par_iter().map(|f| crate::load::load(f)).collect::<Result<Vec<_>, _>>()?);
+        imgs.extend(pair.par_iter().map(|f| crate::load_named(f)).collect::<Result<Vec<_>, _>>()?);
     }
     let shots: Vec<Shot> = files.iter().map(|f| crate::lens::shot(f).unwrap_or_default()).collect();
     if imgs.iter().all(|i| i.dimensions() == imgs[0].dimensions()) {
@@ -291,10 +291,7 @@ pub fn merge_files(files: &[PathBuf], progress: &dyn Fn(&str)) -> Result<PathBuf
     progress("Saving");
     let dir = files[0].parent().unwrap_or(Path::new("."));
     let out = crate::claim_output(dir, &format!("{}-hdr", crate::export_stem(&files[0])), "exr")?;
-    image::DynamicImage::ImageRgb32F(hdr).save(&out).map_err(|e| {
-        let _ = std::fs::remove_file(&out);
-        e.to_string()
-    })?;
+    crate::output::write_exr(hdr, &out)?;
     if let Some(q) = starting_edits(&files[0], curve) {
         let _ = crate::write_params(&out, &q);
     }

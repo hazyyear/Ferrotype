@@ -152,8 +152,14 @@ pub fn open(path: &Path) -> Option<Decoder<Patched<std::io::BufReader<std::fs::F
     let mut f = std::fs::File::open(path).ok()?;
     let patches = unspecified_extra_samples(&mut f).unwrap_or_default();
     f.seek(SeekFrom::Start(0)).ok()?;
+    // Room for any real scan. A damaged file that claims more than it can hold, or than we open, is refused: with
+    // no limit it ended the app reserving the memory.
+    let len = f.metadata().map_or(0, |m| m.len());
+    let most = len.saturating_mul(4096).clamp(256 << 20, crate::load::MAX_DECODE_BYTES) as usize;
+    let mut limits = tiff::decoder::Limits::default();
+    (limits.decoding_buffer_size, limits.intermediate_buffer_size, limits.ifd_value_size) = (most, most, most);
     let r = Patched { inner: std::io::BufReader::new(f), pos: 0, patches };
-    Decoder::new(r).ok().map(|d| d.with_limits(tiff::decoder::Limits::unlimited()))
+    Decoder::new(r).ok().map(|d| d.with_limits(limits))
 }
 
 /// A reader that replaces a few bytes of the file as they are read: (offset, bytes).
@@ -302,8 +308,8 @@ pub fn split_pages(path: &Path) -> Result<Vec<PathBuf>, String> {
 #[allow(clippy::too_many_arguments)]
 pub fn write_tiff(dest: &Path, w: u32, h: u32, samples: usize, bits: u16, px: &[u16], icc: Option<&[u8]>, info: &Info) -> Result<(), String> {
     use tiff::encoder::{Rational, TiffEncoder, colortype};
-    let f = std::io::BufWriter::new(std::fs::File::create(dest).map_err(|e| e.to_string())?);
-    let mut enc = TiffEncoder::new(f).map_err(|e| e.to_string())?;
+    let mut f = std::io::BufWriter::new(std::fs::File::create(dest).map_err(|e| e.to_string())?);
+    let mut enc = TiffEncoder::new(&mut f).map_err(|e| e.to_string())?;
     let px8: Vec<u8> = if bits == 8 { px.iter().map(|&v| (v >> 8) as u8).collect() } else { vec![] };
     macro_rules! write {
         ($ct:ty, $extra:expr, $data:expr) => {{
@@ -337,7 +343,9 @@ pub fn write_tiff(dest: &Path, w: u32, h: u32, samples: usize, bits: u16, px: &[
         (3, false) => write!(colortype::RGB16, false, px),
         (4, _) => write!(colortype::RGBA16, true, px),
         (n, _) => Err(format!("{n} samples per pixel")),
-    }
+    }?;
+    // The last of it may be what a full disk has no room for.
+    std::io::Write::flush(&mut f).map_err(|e| e.to_string())
 }
 
 /// Grey plus an infrared sample, 16 bits each.

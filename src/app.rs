@@ -1,6 +1,7 @@
 //! The editor window: Library, Develop and Negative modules.
 use crate::develop::{self, HUE_CENTERS, Params, hue_rotate, luma, wb_gains};
 
+mod disk;
 mod masks;
 mod scan_view;
 mod scanner_view;
@@ -272,6 +273,8 @@ enum Msg {
     Renamed(Result<Vec<(PathBuf, PathBuf)>, String>),
     /// Settings synced to these frames (with their new summaries), and the change itself, for the open photo.
     Synced(Vec<(PathBuf, Meta)>, Arc<dyn Fn(&Params) -> Params + Send + Sync>),
+    /// What other programs changed in the folder while the window was in the background.
+    Away(Box<disk::Away>),
 }
 
 /// A drag with the heal tool: painting a new stroke, or moving a spot's source (with the grab offset).
@@ -314,6 +317,8 @@ pub(crate) struct Opened {
     /// The preview's render stages, already made with the photo's saved settings when it was read ahead: its
     /// first picture is then a matter of showing them.
     warm: Option<Arc<Mutex<develop::Cache>>>,
+    /// A JPEG that ends in the middle of its picture.
+    short: bool,
 }
 
 impl Opened {
@@ -332,7 +337,7 @@ impl Opened {
         develop::apply_cam_curve(&mut shown, &cam);
         let before = to_color_image(&encode(&shown));
         let auto_base = negative::auto_base(&preview);
-        Ok(Opened { full: Arc::new(full), delta: None, preview: Arc::new(preview), draft: Arc::new(draft), before: Arc::new(before), auto_base, cam, warm: None })
+        Ok(Opened { full: Arc::new(full), delta: None, preview: Arc::new(preview), draft: Arc::new(draft), before: Arc::new(before), auto_base, cam, warm: None, short: load::cut_short(path) })
     }
 
     /// The settings `path` opens with: its saved edits, and for a RAW opened the first time its camera's curve.
@@ -379,7 +384,7 @@ impl Opened {
 }
 
 /// When a file was last written and how long it is: what tells it from the one a kept photo was read from.
-type Stamp = (Option<std::time::SystemTime>, u64);
+pub(crate) type Stamp = (Option<std::time::SystemTime>, u64);
 
 pub(crate) fn stamp(path: &Path) -> Option<Stamp> {
     let real = load::copy_of(path);
@@ -390,6 +395,9 @@ pub(crate) fn stamp(path: &Path) -> Option<Stamp> {
 /// Most memory for photos kept decoded besides the one on screen: seven 12 MP photos, three of 24 MP, one of
 /// 45 or 61 MP. A photo that alone takes more is not kept, nor read ahead.
 const KEPT_BYTES: usize = 1 << 30;
+/// Most photos kept, however small they are: a hundred scans for the web filled the gigabyte with pictures nobody
+/// goes that far back for.
+const KEPT_MOST: usize = 12;
 
 /// Photos kept decoded, newest first: the ones opened lately, and the next one in the folder, read while the
 /// one on screen is looked at. Opening one of them takes no decode. Decoding is most of the time it takes to
@@ -427,14 +435,15 @@ impl Kept {
     fn put_within(&mut self, path: PathBuf, stamp: Stamp, o: Opened, on_screen: Option<&Path>, most: usize) {
         self.items.retain(|(p, ..)| *p != path);
         self.items.insert(0, (path, stamp, Opened { delta: None, ..o }));
-        let mut held = 0;
+        let (mut held, mut n) = (0, 0);
         self.items.retain(|(p, _, o)| {
             if Some(p.as_path()) == on_screen {
                 return true;
             }
-            let fits = held + o.bytes() <= most;
+            let fits = held + o.bytes() <= most && n < KEPT_MOST;
             if fits {
                 held += o.bytes();
+                n += 1;
             }
             fits
         });
@@ -701,6 +710,7 @@ pub struct App {
     ai_busy: bool,
     tx: mpsc::Sender<Msg>,
     rx: mpsc::Receiver<Msg>,
+    disk: disk::DiskUi,
 }
 
 pub fn run(start: Option<PathBuf>) -> eframe::Result {
@@ -708,6 +718,7 @@ pub fn run(start: Option<PathBuf>) -> eframe::Result {
         viewport: egui::ViewportBuilder::default().with_inner_size([1440.0, 900.0]).with_min_inner_size([1100.0, 640.0]).with_title("ferrotype").with_icon(app_icon()),
         ..Default::default()
     };
+    let _saved = crate::saver::AtExit;
     crate::gpu::warm_up();
     std::thread::spawn(|| {
         if let Some(d) = crate::keys::dirs_cache() {
@@ -716,6 +727,7 @@ pub fn run(start: Option<PathBuf>) -> eframe::Result {
     });
     eframe::run_native("Ferrotype", opts, Box::new(move |cc| {
         install_style(&cc.egui_ctx);
+        crate::saver::set_window(&cc.egui_ctx);
         let mut app = App::new();
         crate::colour::set_screen(&app.colour.screen);
         if !app.colour.printer.is_empty() {
@@ -751,7 +763,7 @@ pub(crate) fn panic_text(e: &(dyn std::any::Any + Send)) -> String {
 /// A status message that reports something going wrong.
 fn status_is_error(s: &str) -> bool {
     let l = s.to_lowercase();
-    ["fail", "could not", "couldn't", "can't", "cannot", "error", "not saved", "stopped unexpectedly"].iter().any(|w| l.contains(w))
+    ["fail", "could not", "couldn't", "can't", "cannot", "error", "not saved", "stopped unexpectedly", "damaged", "cut short"].iter().any(|w| l.contains(w))
 }
 
 fn user_preset_dir() -> Option<PathBuf> {
@@ -954,6 +966,10 @@ fn thumb_cache(f: &Path) -> Option<PathBuf> {
         let data = f.parent().and_then(crate::roll::read).map(|r| r.scan_data).unwrap_or_default();
         key += &format!("|scan2|{data}");
     }
+    // Made since RAWs open the way the camera was held.
+    if load::is_raw_photo(f) {
+        key += "|upright";
+    }
     Some(crate::keys::dirs_cache()?.join("thumbs").join(format!("{}.jpg", crate::keys::cache_name(&key))))
 }
 
@@ -1120,6 +1136,7 @@ impl App {
             watch: false, watch_open: true, watch_apply: false, watch_at: 0.0, watch_sizes: Default::default(), wipe: 0.5, wipe_tex: None,
             cull: Default::default(), scan: ScanUi::default(), ai_busy: false, tx, rx, roll: Default::default(), roll_dir: None,
             search: Default::default(), search_gen: 0, search_busy: false, collections: crate::library::load(), collection: None, new_coll: None, kw_text: String::new(),
+            disk: Default::default(),
         }
     }
 
@@ -1218,10 +1235,14 @@ impl App {
                 if gen_.load(Relaxed) != gen_now {
                     return; // another folder was opened: stop decoding this one
                 }
-                let params = read_params(f);
-                let meta = params.as_ref().map(Meta::of);
+                // The cache goes by the edits file, so that is written first, and looked at before the edits are
+                // read: a change made in between gives a thumbnail nobody asks for again, not a wrong one.
+                crate::saver::settle(f);
+                let cache = thumb_cache(f).filter(|_| crate::saver::held(f).is_none());
                 // One bad file loses only its own thumbnail, not the rest of the batch.
-                let made = caught(|| Ok(Self::thumb_of(f, &params))).ok().flatten();
+                let params = caught(|| Ok(read_params(f))).ok().flatten();
+                let meta = params.as_ref().map(Meta::of);
+                let made = caught(|| Ok(Self::thumb_of(f, &params, cache.as_deref()))).ok().flatten();
                 // Sent even without a picture, so the rating still arrives.
                 let _ = tx.send(Msg::Thumb(gen_now, f.clone(), made.unwrap_or_default(), meta));
                 ctx2.request_repaint();
@@ -1230,11 +1251,11 @@ impl App {
     }
 
     /// A thumbnail from the cache, or decoded and rendered (and then cached).
-    fn thumb_of(f: &Path, params: &Option<Params>) -> Option<ColorImage> {
-        let cached = thumb_cache(f).and_then(|c| {
-            let i = image::open(&c).ok()?;
+    fn thumb_of(f: &Path, params: &Option<Params>, cache: Option<&Path>) -> Option<ColorImage> {
+        let cached = cache.and_then(|c| {
+            let i = image::open(c).ok()?;
             // A hit counts as a use, so start-up trimming drops thumbnails nobody looks at, not old ones.
-            let _ = std::fs::File::options().append(true).open(&c).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+            let _ = std::fs::File::options().append(true).open(c).and_then(|f| f.set_modified(std::time::SystemTime::now()));
             Some(i)
         }).map(|i| {
             let i = i.to_rgb8();
@@ -1248,10 +1269,10 @@ impl App {
             }
             let out = develop::render(&img, &p, 0.05);
             // The cache keeps sRGB; the screen's profile is applied when it's shown.
-            if let Some(c) = thumb_cache(f) {
+            if let Some(c) = cache {
                 let _ = std::fs::create_dir_all(c.parent().unwrap());
                 let rgb: Vec<u8> = out.iter().map(|v| (v * 255.0 + 0.5) as u8).collect();
-                let _ = image::save_buffer(&c, &rgb, out.width(), out.height(), image::ExtendedColorType::Rgb8);
+                let _ = image::save_buffer(c, &rgb, out.width(), out.height(), image::ExtendedColorType::Rgb8);
             }
             Some(to_color_image(&out))
         })
@@ -1300,7 +1321,7 @@ impl App {
                 let mut p = Params::default().with_look_of(&self.params);
                 p.neg = self.params.neg.clone();
                 p.profile = self.params.profile.clone();
-                let _ = write_params(f, &p);
+                crate::saver::save(f, &p);
                 self.meta.insert(f.clone(), Meta::of(&p));
             }
         }
@@ -1319,8 +1340,8 @@ impl App {
         if self.current.is_some() {
             self.prev_params = Some(self.params.clone());
         }
-        self.params = params_for(&path);
-        if crate::sidecar_damaged(&path) {
+        (self.params, self.disk.damaged) = crate::open_params(&path);
+        if self.disk.damaged {
             self.status = "This photo's edits file was damaged, so it starts fresh. The old file is kept as .damaged".into();
         }
         self.history = vec![self.params.clone()];
@@ -1349,7 +1370,7 @@ impl App {
         let at = stamp(&path);
         let kept = |k: &Arc<Mutex<Kept>>| at.and_then(|at| k.lock().ok()?.get(&path, at));
         if !nr && let Some(o) = kept(&self.kept) {
-            self.show_opened(ctx, &path, Ok(Box::new(o)));
+            self.show_opened(ctx, Ok(Box::new(o)));
             return;
         }
         let k = self.kept.clone();
@@ -1418,11 +1439,11 @@ impl App {
     }
 
     /// A photo finished opening (or could not be read): take it as the one on screen.
-    fn show_opened(&mut self, ctx: &egui::Context, p: &Path, r: Result<Box<Opened>, String>) {
+    fn show_opened(&mut self, ctx: &egui::Context, r: Result<Box<Opened>, String>) {
         self.loading = false;
         match r {
             Ok(o) => {
-                let Opened { full, delta, preview, draft, before, auto_base, cam, warm } = *o;
+                let Opened { full, delta, preview, draft, before, auto_base, cam, warm, short } = *o;
                 // Stages made while the photo before was on screen take the place of the preview's (a render
                 // of that photo still running keeps the old ones to itself).
                 if let Some(w) = warm {
@@ -1440,8 +1461,10 @@ impl App {
                 self.before_tex = Some(ctx.load_texture("before", before, TextureOptions::LINEAR));
                 // Keep the damaged-edits warning from `select` visible: the size alone used to replace it
                 // the moment the photo opened.
-                self.status = if crate::sidecar_damaged(p) {
-                    format!("{} × {}. This photo's edits file was damaged, so it starts fresh. The old file is kept as .damaged", full.width(), full.height())
+                self.status = if self.disk.damaged {
+                    "This photo's edits file was damaged, so it starts fresh. The old file is kept as .damaged".into()
+                } else if short {
+                    "File cut short, so part of the picture is missing".into()
                 } else {
                     format!("{} × {}", full.width(), full.height())
                 };
@@ -1455,6 +1478,8 @@ impl App {
             Err(e) => {
                 self.status = format!("Could not open: {e}");
                 self.open_error = Some(e);
+                // Or the spinner went on for ever where the last photo's picture was.
+                self.tex = None;
             }
         }
     }
@@ -1536,7 +1561,7 @@ impl App {
                         }
                     }
                 }
-                Msg::Loaded(p, r) if Some(&p) == self.current.as_ref() => self.show_opened(ctx, &p, r),
+                Msg::Loaded(p, r) if Some(&p) == self.current.as_ref() => self.show_opened(ctx, r),
                 Msg::Loaded(..) => {}
                 Msg::RenderFailed(e) => {
                     self.render_busy = false;
@@ -1691,7 +1716,10 @@ impl App {
                         }
                         Err(e) => {
                             self.status = format!("AI denoise failed: {e}");
-                            self.params.ai_nr = 0.0;
+                            // Another photo may be open by now, with its own denoise.
+                            if Some(&p) == self.current.as_ref() {
+                                self.params.ai_nr = 0.0;
+                            }
                         }
                     }
                 }
@@ -1761,8 +1789,11 @@ impl App {
                         Err(e) => self.status = format!("Focus stack failed: {e}"),
                     }
                 }
+                Msg::Away(a) => self.catch_up(ctx, *a),
                 Msg::Renamed(r) => match r {
                     Ok(moved) => {
+                        // Edits made while the files moved follow them.
+                        crate::saver::renamed(|f| crate::rename::moved_to(&moved, f));
                         let photos = moved.iter().filter(|(a, _)| load::is_supported(a)).count();
                         self.status = format!("Renamed {photos} photos. Right-click a photo to undo.");
                         // A virtual copy moves only as its sidecar: `moved_to` finds its new name too.
@@ -1776,7 +1807,10 @@ impl App {
                             self.open_path(ctx, &d);
                         }
                     }
-                    Err(e) => self.status = format!("Rename failed: {e}"),
+                    Err(e) => {
+                        crate::saver::renamed(|_| None);
+                        self.status = format!("Rename failed: {e}");
+                    }
                 },
                 Msg::AiInstalled(r) => {
                     self.ai_busy = false;
@@ -1881,12 +1915,9 @@ impl App {
     /// Write the current settings to the sidecar and refresh this photo's thumbnail from the last render.
     fn save(&mut self) {
         let Some(cur) = self.current.clone() else { return };
-        match write_params(&cur, &self.params) {
-            Ok(()) => {
-                self.meta.insert(cur.clone(), Meta::of(&self.params));
-            }
-            Err(e) => self.status = format!("Could not save edits: {e}"),
-        }
+        // On a thread, so a slow disk doesn't hold up the window (`saver`). `disk_poll` tells when it fails.
+        crate::saver::save(&cur, &self.params);
+        self.meta.insert(cur, Meta::of(&self.params));
         // The thumbnail follows from the next full render: the last one may predate this change (undo).
         self.thumb_due = true;
     }
@@ -2104,6 +2135,7 @@ impl App {
             self.photo = None;
             self.module = Module::Library;
         }
+        crate::saver::forget(f);
         let _ = std::fs::remove_file(crate::sidecar(f));
         self.files.retain(|x| x != f);
         self.meta.remove(f);
@@ -2122,12 +2154,20 @@ impl App {
             return;
         }
         let r = crate::move_to_rejects(&dest, &rejects);
+        // The open photo went with them: its next edit would be saved under the old name, beside no photo.
+        if self.current.as_ref().is_some_and(|c| rejects.contains(&load::copy_of(c).unwrap_or(c.clone())) && !load::copy_of(c).as_ref().unwrap_or(c).exists()) {
+            self.current = None;
+            self.photo = None;
+            if matches!(self.module, Module::Develop | Module::Negative) {
+                self.module = Module::Library;
+            }
+        }
         // Reload either way: an error part way through still moved the frames before it.
         self.cull.cache.clear();
         self.open_path(ctx, &dir);
         self.status = match r {
             Ok(n) => format!("Moved {n} rejected frame{} to _rejects", if n == 1 { "" } else { "s" }),
-            Err(e) => format!("Could not move every reject: {e}"),
+            Err(e) => format!("Could not move every rejected frame: {e}"),
         };
     }
 
@@ -2162,6 +2202,7 @@ impl App {
         let (orig, delta, params, tx, o, cur) = (photo.orig.clone(), photo.delta.clone(), self.params.clone(), self.tx.clone(), self.export.clone(), cur.clone());
         self.status = "Printing…".into();
         std::thread::spawn(move || {
+            let _job = crate::saver::job("Printing a frame");
             let r = caught(|| {
                 let base = scan::prepare_ir((*orig).clone(), &cur, &params);
                 let src = match (&delta, params.ai_nr > 0.0) {
@@ -2187,15 +2228,20 @@ impl App {
         let files: Vec<PathBuf> = jobs.iter().map(|j| j.1.clone()).collect();
         let (tx, o) = (self.tx.clone(), self.export.clone());
         std::thread::spawn(move || {
+            let _job = crate::saver::job("Printing frames");
             let done = std::sync::atomic::AtomicUsize::new(0);
             // One photo at a time: each render already uses every core, and parallel full-size renders
             // of 45 MP RAWs need several GB each.
             // (The next photo is read while this one is encoded, which leaves most cores idle: `export_sources`.)
             let failed: Vec<String> = crate::export_sources(&files, |_, _| {}, |i, f, src| {
+                if crate::saver::stopping() {
+                    return None;
+                }
                 let out = &jobs[i].0;
                 let r = caught(|| std::fs::create_dir_all(out).map_err(|e| e.to_string()).and_then(|_| crate::export_prepared(f, &src?, out, &o, i + 1)));
                 let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 let _ = tx.send(Msg::Status(format!("Printed {n}/{}", files.len())));
+                crate::saver::wake();
                 r.err().map(|e| format!("{}: {e}", f.display()))
             }).into_iter().flatten().collect();
             let _ = tx.send(Msg::Status(if failed.is_empty() { format!("Printed {} frames", files.len()) } else { format!("{} failed, first: {}", failed.len(), failed[0]) }));
@@ -2210,6 +2256,7 @@ impl App {
         let sets: Vec<_> = crate::output::SETS.iter().zip(self.export_sets).filter(|(_, on)| *on).map(|(s, _)| *s).collect();
         let (tx, base) = (self.tx.clone(), self.export.clone());
         std::thread::spawn(move || {
+            let _job = crate::saver::job("Printing sets");
             let total = files.len() * sets.len();
             let mut failed = 0;
             let mut done = 0;
@@ -2220,7 +2267,7 @@ impl App {
             }).collect();
             // Photo by photo, each decoded once for all its sets (it was decoded again for every set).
             crate::export_sources(&files, |_, _| {}, |i, f, src| {
-                for t in &targets {
+                for t in targets.iter().filter(|_| !crate::saver::stopping()) {
                     let ok = match (t, &src) {
                         (Some((sub, o)), Ok(src)) => caught(|| crate::export_prepared(f, src, sub, o, i + 1)).is_ok(),
                         _ => false,
@@ -2228,6 +2275,7 @@ impl App {
                     failed += !ok as usize;
                     done += 1;
                     let _ = tx.send(Msg::Status(format!("Printed {done}/{total}")));
+                    crate::saver::wake();
                 }
             });
             let _ = tx.send(Msg::Status(if failed == 0 { format!("Printed {total} files into {} folders", sets.len()) } else { format!("{failed} of {total} prints failed") }));
@@ -2250,11 +2298,23 @@ impl App {
         self.status = format!("Syncing {} frames…", files.len());
         let f = Arc::new(f);
         std::thread::spawn(move || {
+            let _job = crate::saver::job("Syncing settings");
+            let mut failed = None;
+            let total = files.len();
             let done: Vec<(PathBuf, Meta)> = files.into_iter().filter_map(|p| {
-                let q = f(&params_for(&p));
-                write_params(&p, &q).ok().map(|()| (p, Meta::of(&q)))
+                // One frame that can't be read or saved doesn't end the rest of the sync.
+                let r = caught(|| {
+                    let q = f(&params_for(&p));
+                    write_params(&p, &q).map_err(|e| crate::saver::why(&e))?;
+                    Ok(Meta::of(&q))
+                });
+                r.map_err(|e| failed.get_or_insert(format!("{}: {e}", p.file_name().unwrap_or_default().to_string_lossy())).len()).ok().map(|m| (p, m))
             }).collect();
+            let n = done.len();
             let _ = tx.send(Msg::Synced(done, f));
+            if let Some(e) = failed {
+                let _ = tx.send(Msg::Status(format!("Synced to {n} of {total} frames. Could not save {e}")));
+            }
         });
     }
 
@@ -2402,6 +2462,7 @@ impl App {
             self.import_busy = true;
             let (tx, ctx2, o) = (self.tx.clone(), ctx.clone(), d.opts);
             std::thread::spawn(move || {
+                let _job = crate::saver::job("Importing");
                 let tx2 = tx.clone();
                 let c3 = ctx2.clone();
                 let (done, errs) = crate::import::run(&jobs, &o, &move |i, n| {
@@ -2495,8 +2556,16 @@ impl App {
             let (tx, ctx2) = (self.tx.clone(), ctx.clone());
             self.status = "Renaming…".into();
             std::thread::spawn(move || {
-                let plan = crate::rename::plan(&files, &pattern, &roll);
-                let _ = tx.send(Msg::Renamed(crate::rename::apply(&plan).map(|_| plan)));
+                let _job = crate::saver::job("Renaming");
+                // Until `Msg::Renamed` is taken in: an edit saved while the files move would land under an old name.
+                for d in files.iter().filter_map(|f| f.parent()).collect::<std::collections::BTreeSet<_>>() {
+                    crate::saver::pause(d);
+                }
+                let r = caught(|| {
+                    let plan = crate::rename::plan(&files, &pattern, &roll);
+                    crate::rename::apply(&plan).map(|_| plan)
+                });
+                let _ = tx.send(Msg::Renamed(r));
                 ctx2.request_repaint();
             });
         }
@@ -2565,14 +2634,13 @@ impl App {
             for (f, g) in &placed {
                 let mut p = if self.current.as_ref() == Some(f) { self.params.clone() } else { params_for(f) };
                 p.gps = Some((*g).into());
-                if write_params(f, &p).is_ok() {
-                    n += 1;
-                    self.meta.insert(f.clone(), Meta::of(&p));
-                    if self.current.as_ref() == Some(f) {
-                        self.params.gps = p.gps;
-                        for h in &mut self.history {
-                            h.gps = p.gps;
-                        }
+                crate::saver::save(f, &p);
+                n += 1;
+                self.meta.insert(f.clone(), Meta::of(&p));
+                if self.current.as_ref() == Some(f) {
+                    self.params.gps = p.gps;
+                    for h in &mut self.history {
+                        h.gps = p.gps;
                     }
                 }
             }
@@ -3588,12 +3656,8 @@ impl App {
         }
         let mut p = params_for(f);
         apply(&mut p);
-        match write_params(f, &p) {
-            Ok(()) => {
-                self.meta.insert(f.to_path_buf(), Meta::of(&p));
-            }
-            Err(e) => self.status = format!("Could not save rating: {e}"),
-        }
+        crate::saver::save(f, &p);
+        self.meta.insert(f.to_path_buf(), Meta::of(&p));
     }
 
     /// Web gallery of the selected photos (or all shown), in a new folder inside one the user picks.
@@ -3609,17 +3673,21 @@ impl App {
         self.status = format!("Making a web gallery of {} photos…", files.len());
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
+            let _job = crate::saver::job("Making a web gallery");
             let o = crate::gallery::Options { title: title.clone(), ..Default::default() };
-            let r = crate::gallery::new_folder(&parent, &title).and_then(|dir| {
+            let r = caught(|| crate::gallery::new_folder(&parent, &title).and_then(|dir| {
                 let tx2 = tx.clone();
                 let c2 = ctx.clone();
                 crate::gallery::make(&files, &dir, &o, &move |n, t| {
                     let _ = tx2.send(Msg::Status(format!("Web gallery: {n} of {t}…")));
                     c2.request_repaint();
                 })
-            });
+            }));
             let _ = tx.send(Msg::Status(match r {
-                Ok(page) => format!("Web gallery saved: {}", page.parent().unwrap_or(&page).display()),
+                Ok((page, left_out)) => match left_out.first() {
+                    None => format!("Web gallery saved: {}", page.parent().unwrap_or(&page).display()),
+                    Some(e) => format!("Web gallery saved without {} that could not be read, first: {e}", left_out.len()),
+                },
                 Err(e) => format!("Web gallery failed: {e}"),
             }));
             ctx.request_repaint();
@@ -3635,7 +3703,8 @@ impl App {
         self.status = format!("Making a contact sheet of {} photos…", files.len());
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let r = save_contact_sheets(&files, 6, &out);
+            let _job = crate::saver::job("Making a contact sheet");
+            let r = caught(|| save_contact_sheets(&files, 6, &out));
             let _ = tx.send(Msg::Status(match r {
                 Ok(w) if w.len() == 1 => format!("Saved {}", out.file_name().unwrap_or_default().to_string_lossy()),
                 Ok(w) => format!("Saved {} contact sheet pages", w.len()),
@@ -6736,6 +6805,7 @@ impl App {
         self.status = format!("Merging {} photos…", files.len());
         let (tx, ctx2) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
+            let _job = crate::saver::job("Merging a panorama");
             let tx2 = tx.clone();
             let c3 = ctx2.clone();
             let r = caught(|| crate::make_pano(&files, proj, warp, &move |m| {
@@ -6757,6 +6827,7 @@ impl App {
         let all = self.files.clone();
         let (tx, ctx2) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
+            let _job = crate::saver::job("Merging to HDR");
             let groups = groups.unwrap_or_else(|| crate::hdrmerge::brackets(&all));
             let mut outs = vec![];
             for (k, g) in groups.iter().enumerate() {
@@ -6788,6 +6859,7 @@ impl App {
         self.status = "Focus stacking…".into();
         let (tx, ctx2) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
+            let _job = crate::saver::job("Focus stacking");
             let (tx2, c3) = (tx.clone(), ctx2.clone());
             let r = caught(|| crate::focus::stack_files(&files, &move |m| {
                 let _ = tx2.send(Msg::Status(format!("Focus stack: {m}…")));
@@ -6822,10 +6894,11 @@ impl App {
         self.status = format!("Preparing a copy for {}…", editor.name);
         let (tx, ctx2, space) = (self.tx.clone(), ctx.clone(), self.export.space);
         std::thread::spawn(move || {
-            let r = crate::editors::render_for_editing(&photo, space).and_then(|out| {
+            let _job = crate::saver::job("Preparing a copy for another program");
+            let r = caught(|| crate::editors::render_for_editing(&photo, space).and_then(|out| {
                 crate::editors::launch(&editor.path, &out)?;
                 Ok((out, editor.name.clone()))
-            });
+            }));
             let _ = tx.send(Msg::EditOut(r));
             ctx2.request_repaint();
         });
@@ -7898,6 +7971,7 @@ impl eframe::App for App {
     /// A caption still being typed is not saved until its field loses focus: save it when the window closes.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.commit();
+        crate::saver::at_exit();
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
@@ -7906,6 +7980,7 @@ impl eframe::App for App {
         self.scan_poll(&ctx);
         self.watch_folder(&ctx);
         self.watch_edits(&ctx);
+        self.disk_poll(&ctx);
         self.shortcuts(&ctx);
         if self.module != self.shown_module {
             // Work still running ("Printing…") keeps its line; finished messages belong to the tab they came from.
@@ -7988,6 +8063,7 @@ impl eframe::App for App {
         if !ctx.input(|i| i.pointer.any_down()) && !ctx.memory(|m| m.has_focus(egui::Id::NULL.with("caption"))) {
             self.commit();
         }
+        self.closing_window(&ctx);
     }
 }
 
@@ -8015,7 +8091,7 @@ mod kept_tests {
 
     fn photo(px: u32) -> Opened {
         let img = |n: u32| Arc::new(Rgb32FImage::new(n, 1));
-        Opened { full: img(px), delta: Some(Arc::new(vec![0.0; 4])), preview: img(1), draft: img(1), before: Arc::new(ColorImage::filled([1, 1], Color32::BLACK)), auto_base: [1.0; 3], cam: vec![], warm: None }
+        Opened { full: img(px), delta: Some(Arc::new(vec![0.0; 4])), preview: img(1), draft: img(1), before: Arc::new(ColorImage::filled([1, 1], Color32::BLACK)), auto_base: [1.0; 3], cam: vec![], warm: None, short: false }
     }
 
     fn names(k: &Kept) -> Vec<&str> {

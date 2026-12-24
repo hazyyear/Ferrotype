@@ -123,7 +123,7 @@ pub fn stack_files(files: &[PathBuf], progress: &dyn Fn(&str)) -> Result<PathBuf
     }
     let r = n / 2;
     progress("Loading the middle frame");
-    let reference = crate::load::load(&files[r])?;
+    let reference = crate::load_named(&files[r])?;
     let (w, h) = reference.dimensions();
     let curve = crate::hdrmerge::curve_of(&files[r], &reference);
     let seen = Glance::new(&reference);
@@ -136,7 +136,7 @@ pub fn stack_files(files: &[PathBuf], progress: &dyn Fn(&str)) -> Result<PathBuf
             continue;
         }
         progress(&format!("Frame {} of {n}", i + 1));
-        let img = crate::load::load(f)?;
+        let img = crate::load_named(f)?;
         if img.dimensions() != (w, h) {
             return Err(format!("{} is not the same size as the others", name_of(f)));
         }
@@ -152,10 +152,7 @@ pub fn stack_files(files: &[PathBuf], progress: &dyn Fn(&str)) -> Result<PathBuf
     progress("Saving");
     let dir = files[0].parent().unwrap_or(Path::new("."));
     let out = crate::claim_output(dir, &format!("{}-stack", crate::export_stem(&files[0])), "exr")?;
-    image::DynamicImage::ImageRgb32F(out_img).save(&out).map_err(|e| {
-        let _ = std::fs::remove_file(&out);
-        e.to_string()
-    })?;
+    crate::output::write_exr(out_img, &out)?;
     if let Some(q) = crate::hdrmerge::starting_edits(&files[0], curve) {
         let _ = crate::write_params(&out, &q);
     }

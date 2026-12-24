@@ -344,9 +344,9 @@ pub fn shot(path: &Path) -> Option<Shot> {
     let real = crate::load::copy_of(path);
     let path = real.as_deref().unwrap_or(path);
     if crate::load::is_raw(path) {
-        use rawler::{decoders::RawDecodeParams, rawsource::RawSource};
-        let src = RawSource::new(path).ok()?;
-        let m = rawler::get_decoder(&src).ok()?.raw_metadata(&src, &RawDecodeParams::default()).ok()?;
+        let src = crate::load::raw_source(path).ok()?;
+        let read = || rawler::get_decoder(&src).ok()?.raw_metadata(&src, &rawler::decoders::RawDecodeParams::default()).ok();
+        let m = std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)).ok().flatten()?;
         let r = |v: Option<rawler::formats::tiff::Rational>| v.map_or(0.0, |r| r.n as f32 / r.d.max(1) as f32);
         return Some(Shot {
             make: m.make,

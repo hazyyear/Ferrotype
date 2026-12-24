@@ -265,7 +265,11 @@ fn cache_file(path: &Path) -> Option<PathBuf> {
     // the model again (its own path doesn't exist on disk).
     let real = crate::load::copy_of(path).unwrap_or_else(|| path.to_path_buf());
     let m = std::fs::metadata(&real).ok()?;
-    let key = format!("{}|{}|{:?}", std::fs::canonicalize(&real).unwrap_or(real.clone()).display(), m.len(), m.modified().ok());
+    let mut key = format!("{}|{}|{:?}", std::fs::canonicalize(&real).unwrap_or(real.clone()).display(), m.len(), m.modified().ok());
+    // Results for RAWs from before they opened upright lie on their side.
+    if crate::load::raw_turns(&real) != 0 {
+        key += "|upright";
+    }
     Some(crate::keys::dirs_cache()?.join("denoise").join(format!("{}.bin", crate::keys::cache_name(&key))))
 }
 
