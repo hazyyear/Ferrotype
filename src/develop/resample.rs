@@ -96,7 +96,6 @@ impl Block {
 #[inline(always)]
 fn row_body(raw: &[f32], (w, h): (usize, usize), m: &Mapper, at: &Place, oy: usize, row: &mut [f32]) {
     let fy = (oy as u32 + at.y0) as f32 + at.dy;
-    let (hw, hh) = (w as f32 / 2.0, h as f32 / 2.0);
     let tca = m.lens.as_ref().is_some_and(|l| l.tca.is_some());
     let ow = row.len() / 3;
     let (mut now, mut next) = (Block::new(), Block::new());
@@ -117,10 +116,13 @@ fn row_body(raw: &[f32], (w, h): (usize, usize), m: &Mapper, at: &Place, oy: usi
                 let scale = if red { &now.sr } else { &now.sb };
                 let (mut cx, mut cy) = ([0f32; B], [0f32; B]);
                 for l in 0..B {
-                    cx[l] = hw + (now.x[l] - hw) * scale[l];
-                    cy[l] = hh + (now.y[l] - hh) * scale[l];
+                    cx[l] = m.cx + (now.x[l] - m.cx) * scale[l];
+                    cy[l] = m.cy + (now.y[l] - m.cy) * scale[l];
                 }
-                place(w, h, &cx, &cy, &mut other);
+                // Never out of the picture where the pixel itself is in it: that left a coloured line along
+                // the picture's edge.
+                place(w, h, f32::INFINITY, &cx, &cy, &mut other);
+                other.keep = now.places.keep;
                 blend(raw, &other, &mut t);
                 for l in 0..B {
                     if now.sr[l] != 1.0 || now.sb[l] != 1.0 {
@@ -149,14 +151,14 @@ fn prepare(m: &Mapper, (w, h): (usize, usize), at: &Place, fy: f32, blk: &mut Bl
         None => map_lanes(m, &fx, fy, &mut blk.x, &mut blk.y),
         Some(lens) => map_lanes_lens(m, lens, &fx, fy, blk),
     }
-    place(w, h, &blk.x, &blk.y, &mut blk.places);
+    place(w, h, m.slack, &blk.x, &blk.y, &mut blk.places);
 }
 
 /// `Mapper::map` without a lens profile, for a block of places along a row.
 #[inline(always)]
 fn map_lanes(m: &Mapper, fx: &Lanes, fy: f32, ox: &mut Lanes, oy: &mut Lanes) {
     for l in 0..B {
-        let (mut x, mut y) = ((fx[l] - m.hw) * m.scale, (fy - m.hh) * m.scale);
+        let (mut x, mut y) = ((fx[l] - m.cx) * m.scale, (fy - m.cy) * m.scale);
         (x, y) = (x * m.cos - y * m.sin, x * m.sin + y * m.cos);
         x *= 1.0 + m.kv * y / m.hh;
         y *= 1.0 + m.kh * x / m.hw;
@@ -165,8 +167,8 @@ fn map_lanes(m: &Mapper, fx: &Lanes, fy: f32, ox: &mut Lanes, oy: &mut Lanes) {
         }
         let f = 1.0 + m.k * (x * x + y * y) / m.diag2;
         (x, y) = (x * f, y * f);
-        ox[l] = x + m.hw;
-        oy[l] = y + m.hh;
+        ox[l] = x + m.cx;
+        oy[l] = y + m.cy;
     }
 }
 
@@ -175,7 +177,7 @@ fn map_lanes(m: &Mapper, fx: &Lanes, fy: f32, ox: &mut Lanes, oy: &mut Lanes) {
 #[inline(always)]
 fn map_lanes_lens(m: &Mapper, lens: &LensMap, fx: &Lanes, fy: f32, blk: &mut Block) {
     for l in 0..B {
-        let (mut x, mut y) = ((fx[l] - m.hw) * m.scale, (fy - m.hh) * m.scale);
+        let (mut x, mut y) = ((fx[l] - m.cx) * m.scale, (fy - m.cy) * m.scale);
         (x, y) = (x * m.cos - y * m.sin, x * m.sin + y * m.cos);
         x *= 1.0 + m.kv * y / m.hh;
         y *= 1.0 + m.kh * x / m.hw;
@@ -207,19 +209,27 @@ fn map_lanes_lens(m: &Mapper, lens: &LensMap, fx: &Lanes, fy: f32, blk: &mut Blo
             let c = 1.0 + r2 * (k[0] + r2 * (k[1] + r2 * k[2]));
             gain = 1.0 / (1.0 + lens.va * (c - 1.0)).max(0.05);
         }
-        (blk.x[l], blk.y[l], blk.sr[l], blk.sb[l], blk.gain[l]) = (x + m.hw, y + m.hh, sr, sb, gain);
+        (blk.x[l], blk.y[l], blk.sr[l], blk.sb[l], blk.gain[l]) = (x + m.cx, y + m.cy, sr, sb, gain);
     }
 }
 
-/// The first half of `bilinear` for a block of positions: which pixels, and their weights.
+/// A position held inside the picture (its last pixel is `max`). NaN stays as it is.
 #[inline(always)]
-fn place(w: usize, h: usize, x: &Lanes, y: &Lanes, p: &mut Places) {
+pub(super) fn hold(v: f32, max: f32) -> f32 {
+    if v < 0.0 { 0.0 } else if v > max { max } else { v }
+}
+
+/// The first half of `bilinear` for a block of positions: which pixels, and their weights. The picture's last
+/// pixels reach `slack` further out.
+#[inline(always)]
+fn place(w: usize, h: usize, slack: f32, x: &Lanes, y: &Lanes, p: &mut Places) {
     let (wmax, hmax) = ((w - 1) as f32, (h - 1) as f32);
     let (wi, hi) = (w as i32, h as i32);
     let (mut fx, mut fy, mut keep) = ([0f32; B], [0f32; B], [0u32; B]);
     for l in 0..B {
         let (px, py) = (x[l], y[l]);
-        let inside = !(px < 0.0 || py < 0.0 || px > wmax || py > hmax);
+        let inside = !(px < -slack || py < -slack || px > wmax + slack || py > hmax + slack);
+        let (px, py) = (hold(px, wmax), hold(py, hmax));
         // NaN gets past that test, as it does in `bilinear`, where `as u32` then makes 0 of it.
         let tx = if inside && px == px { px } else { 0.0 };
         let ty = if inside && py == py { py } else { 0.0 };
@@ -401,6 +411,37 @@ mod tests {
     }
 
     #[test]
+    fn corrections_that_fill_the_frame_leave_no_line_along_its_edges() {
+        // An even grey picture stays even grey to its last pixel: no black where a position falls just outside,
+        // no red or blue missing where that colour is sampled further out than the others.
+        let grey = Rgb32FImage::from_pixel(600, 401, image::Rgb([0.5; 3]));
+        let lens = |make: &str, name: &str| {
+            let found = crate::lens::find(&crate::lens::Shot { make: make.into(), lens: name.into(), ..Default::default() }).expect("in the database");
+            Params { lens: found.name(), lens_vig: 0.0, lens_crop: 1.0, ..Default::default() }
+        };
+        let turned = |t_rot: f32| Params { t_rot, ..Default::default() };
+        for p in [Params { flip_h: true, ..Default::default() }, turned(3.0), turned(-7.3), turned(0.05), lens("Canon", "Canon EF 100mm f/2.8L Macro IS USM"), lens("Pentax", "smc Pentax-DA 35mm f/2.8 Macro Limited")] {
+            for px in super::super::geometry(&grey, &p).pixels() {
+                assert!(px.0.iter().all(|v| (v - 0.5).abs() < 1e-3), "{:?} with flip {}, turn {}, lens {}", px.0, p.flip_h, p.t_rot, p.lens);
+            }
+        }
+    }
+
+    #[test]
+    fn a_flip_moves_pixels_and_changes_none() {
+        let src = picture(131, 67, 5, false);
+        for crop in [[0.0; 4], [0.1, 0.03, 0.2, 0.11]] {
+            let p = Params { crop, ..Default::default() };
+            let out = super::super::geometry(&src, &Params { flip_h: true, ..p.clone() });
+            let [cl, ct, ..] = crop_of(&p);
+            let (x0, y0) = ((131.0 * cl) as u32, (67.0 * ct) as u32);
+            for (x, y, px) in out.enumerate_pixels() {
+                assert_eq!(px, src.get_pixel(130 - x - x0, y + y0), "{x},{y}");
+            }
+        }
+    }
+
+    #[test]
     fn the_geometry_step_takes_the_blocks() {
         // `geometry` itself gives what the plain loop gives.
         let src = picture(240, 160, 3, false);
@@ -409,7 +450,7 @@ mod tests {
         let (w, h) = src.dimensions();
         let [cl, ct, ..] = crop_of(&p);
         let mut want = Rgb32FImage::new(got.width(), got.height());
-        resample_plain(&src, &Mapper::new(&p, w, h), &Place { x0: 0, y0: 0, dx: w as f32 * cl, dy: h as f32 * ct }, &mut want);
+        resample_plain(&src, &Mapper::new(&p, w, h), &Place { x0: 0, y0: 0, dx: (w as f32 * cl).floor(), dy: (h as f32 * ct).floor() }, &mut want);
         assert_eq!(differ(&got, &want), None);
     }
 

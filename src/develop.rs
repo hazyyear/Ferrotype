@@ -1480,8 +1480,14 @@ pub fn geometry(src: &Rgb32FImage, p: &Params) -> Rgb32FImage {
 /// Inverse map from the uncropped output frame to the (quarter-turned) source: straighten, perspective, scale,
 /// flip, manual distortion and the lens profile, all in pixels.
 pub struct Mapper {
+    /// Half the size, which the sliders work in.
     hw: f32,
     hh: f32,
+    /// The middle, which everything turns, mirrors and scales about: between the first pixel and the last.
+    cx: f32,
+    cy: f32,
+    /// How far past the last pixel still counts as that pixel. Corrections that just fill the frame land there.
+    slack: f32,
     diag2: f32,
     sin: f32,
     cos: f32,
@@ -1529,6 +1535,8 @@ impl Mapper {
         let (ac, as_) = (cos.abs(), sin.abs());
         let cover = ((wf * ac + hf * as_) / wf).max((wf * as_ + hf * ac) / hf);
         let diag2 = hw * hw + hh * hh;
+        // A pixel reaches half its width past its middle, and `fits` below lets a lens profile a little further.
+        let slack = 0.5 + if p.lens.is_empty() { 0.0 } else { diag2.sqrt() * 0.0005 };
         let lens = (!p.lens.is_empty()).then(|| crate::lens::profile(&p.lens, p.lens_focal, p.lens_f, p.lens_crop)).flatten().map(|pr| {
             let half = diag2.sqrt();
             let mut l = LensMap { dist: pr.dist, tca: pr.tca, vig: pr.vig, hugin: pr.hugin / half, vscale: pr.vig_scale / half, da: p.lens_dist / 100.0, va: p.lens_vig / 100.0, auto: 1.0 };
@@ -1547,12 +1555,12 @@ impl Mapper {
             }
             l
         });
-        Mapper { hw, hh, diag2, sin, cos, scale: 100.0 / p.t_scale.max(1.0) / cover, kv: p.t_vert / 100.0 * 0.4, kh: p.t_hor / 100.0 * 0.4, flip: p.flip_h, k: -p.o_dist / 100.0 * 0.25, lens }
+        Mapper { hw, hh, cx: (wf - 1.0) / 2.0, cy: (hf - 1.0) / 2.0, slack, diag2, sin, cos, scale: 100.0 / p.t_scale.max(1.0) / cover, kv: p.t_vert / 100.0 * 0.4, kh: p.t_hor / 100.0 * 0.4, flip: p.flip_h, k: -p.o_dist / 100.0 * 0.25, lens }
     }
 
     /// Source position (for green) of frame pixel (fx, fy), the radial scale for red and blue, and the vignetting gain.
     pub fn map(&self, fx: f32, fy: f32) -> (f32, f32, f32, f32, f32) {
-        let (mut x, mut y) = ((fx - self.hw) * self.scale, (fy - self.hh) * self.scale);
+        let (mut x, mut y) = ((fx - self.cx) * self.scale, (fy - self.cy) * self.scale);
         (x, y) = (x * self.cos - y * self.sin, x * self.sin + y * self.cos);
         // keystone: vertical slider widens the top or bottom, horizontal the left or right side
         x *= 1.0 + self.kv * y / self.hh;
@@ -1578,7 +1586,7 @@ impl Mapper {
                 gain = 1.0 / (1.0 + l.va * (c - 1.0)).max(0.05);
             }
         }
-        (x + self.hw, y + self.hh, sr, sb, gain)
+        (x + self.cx, y + self.cy, sr, sb, gain)
     }
 
     pub fn is_identity(p: &Params) -> bool {
@@ -1717,7 +1725,7 @@ fn reshape(src: &Rgb32FImage, p: &Params, win: Option<Window>) -> Rgb32FImage {
     }
     let m = Mapper::new(p, w, h);
     let mut out = Rgb32FImage::new(ow, oh);
-    let at = resample::Place { x0, y0, dx: w as f32 * cl, dy: h as f32 * ct };
+    let at = resample::Place { x0, y0, dx: (w as f32 * cl).floor(), dy: (h as f32 * ct).floor() };
     if !resample::run(src, &m, &at, &mut out) {
         resample_plain(src, &m, &at, &mut out);
     }
@@ -1729,15 +1737,21 @@ fn reshape(src: &Rgb32FImage, p: &Params, win: Option<Window>) -> Rgb32FImage {
 fn resample_plain(src: &Rgb32FImage, m: &Mapper, at: &resample::Place, out: &mut Rgb32FImage) {
     let (w, h) = src.dimensions();
     let ow = out.width();
-    let (hw, hh) = (w as f32 / 2.0, h as f32 / 2.0);
+    // `bilinear`, with the picture's last pixels reaching `slack` further out.
+    let inside = |x: f32, y: f32| !(x < -m.slack || y < -m.slack || x > (w - 1) as f32 + m.slack || y > (h - 1) as f32 + m.slack);
+    let sample = |x: f32, y: f32| bilinear(src, resample::hold(x, (w - 1) as f32), resample::hold(y, (h - 1) as f32));
     out.par_chunks_mut(ow as usize * 3).enumerate().for_each(|(oy, row)| {
         for ox in 0..ow as usize {
             let (x, y, sr, sb, gain) = m.map((ox as u32 + at.x0) as f32 + at.dx, (oy as u32 + at.y0) as f32 + at.dy);
-            let mut v = bilinear(src, x, y);
-            // Lateral chromatic aberration: red and blue are sampled a little further in or out.
-            if sr != 1.0 || sb != 1.0 {
-                v[0] = bilinear(src, hw + (x - hw) * sr, hh + (y - hh) * sr)[0];
-                v[2] = bilinear(src, hw + (x - hw) * sb, hh + (y - hh) * sb)[2];
+            let mut v = [0.0; 3];
+            if inside(x, y) {
+                v = sample(x, y);
+                // Lateral chromatic aberration: red and blue are sampled a little further in or out. Never out of
+                // the picture, where they would leave a coloured line along its edge.
+                if sr != 1.0 || sb != 1.0 {
+                    v[0] = sample(m.cx + (x - m.cx) * sr, m.cy + (y - m.cy) * sr)[0];
+                    v[2] = sample(m.cx + (x - m.cx) * sb, m.cy + (y - m.cy) * sb)[2];
+                }
             }
             row[ox * 3..ox * 3 + 3].copy_from_slice(&v.map(|c| c * gain));
         }
