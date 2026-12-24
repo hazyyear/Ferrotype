@@ -329,6 +329,10 @@ pub(super) struct MenuUi {
     /// Batches still running, and how many of them change the roll.
     running: usize,
     roll_running: usize,
+    /// How many of those running will be a step for Undo when they are done.
+    unlisted: usize,
+    /// The marks each frame was given while more batches ran, for frames whose own weren't known yet.
+    late: std::collections::HashMap<PathBuf, Meta>,
     /// Only the photo: side panels, toolbar and filmstrip are hidden.
     pub bare: bool,
     /// Put the cursor in the search field.
@@ -354,7 +358,7 @@ impl Default for MenuUi {
         });
         MenuUi {
             ctx: None, chosen: Default::default(),
-            steps: vec![], step_at: 0, jobs, running: 0, roll_running: 0, bare: false, find: false, paste_on: vec![], about: false, ask: None, rename: None, keys_note: String::new(), keys_before: None,
+            steps: vec![], step_at: 0, jobs, running: 0, roll_running: 0, unlisted: 0, late: Default::default(), bare: false, find: false, paste_on: vec![], about: false, ask: None, rename: None, keys_note: String::new(), keys_before: None,
         }
     }
 }
@@ -1166,6 +1170,9 @@ impl App {
 
     /// Run a command on these frames, or say why it can't.
     fn run(&mut self, ctx: &egui::Context, c: Cmd, on: Vec<PathBuf>) {
+        if matches!(c, Cmd::Undo | Cmd::Redo) {
+            return self.undo_or_redo(c == Cmd::Undo);
+        }
         if let Some(why) = self.why(c, &on) {
             self.status = why.into();
             return;
@@ -1577,6 +1584,7 @@ impl App {
     pub(super) fn batch_saying(&mut self, undo: Option<&'static str>, say: Say, files: Vec<PathBuf>, change: Change) {
         self.commit();
         self.menu.running += 1;
+        self.menu.unlisted += undo.is_some() as usize;
         self.menu.roll_running += (undo == Some(roll_apply::ROLL)) as usize;
         if files.len() > 50 {
             self.status = format!("Changing {} frames…", files.len());
@@ -1621,9 +1629,21 @@ impl App {
         }
     }
 
+    /// Wait for the batches, and take in what they did.
+    pub(super) fn finish_batches(&mut self) {
+        self.finish_jobs();
+        for m in self.rx.try_iter().collect::<Vec<_>>() {
+            match m {
+                Msg::Synced(b) => self.batch_done(*b),
+                m => { let _ = self.tx.send(m); }
+            }
+        }
+    }
+
     /// A batch finished.
     pub(super) fn batch_done(&mut self, b: Batch) {
         self.menu.running = self.menu.running.saturating_sub(1);
+        self.menu.unlisted = self.menu.unlisted.saturating_sub(b.undo.is_some() as usize);
         self.menu.roll_running = self.menu.roll_running.saturating_sub((b.undo == Some(roll_apply::ROLL)) as usize);
         let said = (b.say)(b.done.len());
         self.status = match b.failed.first() {
@@ -1666,6 +1686,9 @@ impl App {
         // While another batch is waiting its marks are already on screen, and newer than this one's copy of the file.
         // (Move rejects reads this list.)
         let last = self.menu.running == 0;
+        if last {
+            self.meta.extend(self.menu.late.drain());
+        }
         for (p, was, now) in &b.done {
             if self.current.as_ref() == Some(p) {
                 self.scan.note_frame(p, &self.params);
@@ -1674,6 +1697,9 @@ impl App {
             self.scan.note_frame(p, now);
             self.scan.frame_changed(p, now);
             let m = Meta::of(now);
+            if !last && (self.menu.late.contains_key(p) || !self.meta.contains_key(p)) {
+                self.menu.late.insert(p.clone(), m);
+            }
             let e = self.meta.entry(p.clone()).or_insert(m);
             if last { *e = m } else { (e.edited, e.neg) = (m.edited, m.neg) }
             if looks_differ(was, now) {
@@ -1794,6 +1820,10 @@ impl App {
     }
 
     pub(super) fn undo_or_redo(&mut self, back: bool) {
+        // Typed right after a change still being saved: that is the one meant, not the one before it.
+        if self.menu.unlisted > 0 {
+            self.finish_batches();
+        }
         if let Some(why) = self.why(if back { Cmd::Undo } else { Cmd::Redo }, &[]) {
             self.status = why.into();
         } else if let Some(i) = self.step_for(back) {

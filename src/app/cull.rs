@@ -1270,6 +1270,20 @@ mod tests {
         let _ = egui::Context::default().run_ui(egui::RawInput { events, ..Default::default() }, |ui| app.cull_typed(ui.ctx()));
         app.settle();
         assert_eq!((params_for(&files[0]).flag, app.lib_sel.as_ref()), (1, Some(&files[1])));
+        // On and on, faster than the files are written: each undo is for the mark before it, and the screen says what
+        // the files do. (The marks of these frames, without a file, aren't known.)
+        let more: Vec<PathBuf> = (2..8).map(|i| d.join(format!("a{i}.jpg"))).collect();
+        more.iter().for_each(|f| std::fs::write(f, b"").unwrap());
+        app.files.extend(more.clone());
+        app.cull.frames = Arc::new(app.files.clone());
+        app.lib_sel = Some(more[0].clone());
+        let events: Vec<_> = more.iter().flat_map(|_| [press(Key::X, Modifiers::NONE), press(Key::Num3, Modifiers::NONE), press(Key::Z, Modifiers::CTRL | Modifiers::COMMAND), press(Key::ArrowRight, Modifiers::NONE)]).collect();
+        let _ = egui::Context::default().run_ui(egui::RawInput { events, ..Default::default() }, |ui| app.cull_typed(ui.ctx()));
+        app.settle();
+        for f in &more {
+            let (p, m) = (params_for(f), app.meta[f]);
+            assert_eq!((p.flag, p.rating, m.flag, m.rating), (-1, 0, -1, 0));
+        }
         let _ = std::fs::remove_dir_all(d);
     }
 

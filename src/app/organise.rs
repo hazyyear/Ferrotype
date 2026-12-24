@@ -623,7 +623,7 @@ impl App {
     fn write_marks(&mut self, files: &[PathBuf], change: impl Fn(&Path, &mut Params) + Sync) -> Vec<(PathBuf, Params, Params)> {
         self.commit(); // an edit still being made comes first
         if self.batch_running() {
-            self.finish_jobs(); // or its older copy of these photos' settings would win
+            self.finish_batches(); // or its older copy of these photos' settings would win, and its undo step come after this one's
         }
         let open = self.current.clone().map(|c| (c, self.params.clone()));
         let results = side_by_side(files, |f| {
