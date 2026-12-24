@@ -5421,6 +5421,10 @@ impl eframe::App for App {
         crate::saver::at_exit();
     }
 
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.window_left(ctx);
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.prefs.fit_scale(&ctx);
@@ -5428,7 +5432,7 @@ impl eframe::App for App {
         self.scan_poll(&ctx);
         self.watch_folder(&ctx);
         self.watch_edits(&ctx);
-        self.disk_poll(&ctx);
+        self.disk_poll();
         self.canvas_keys(&ctx);
         self.shortcuts(&ctx);
         if self.module != self.shown_module {
