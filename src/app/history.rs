@@ -195,6 +195,10 @@ pub(super) fn describe_change(a: &Params, b: &Params) -> (String, String) {
         },
         // Turning a photo carries its crop, spots and masks along.
         many if many.iter().any(|(k, ..)| *k == "rot90") => plain(match (b.rot90 + 4 - a.rot90) % 4 { 1 => "Rotate right", 3 => "Rotate left", _ => "Rotate 180°" }),
+        // Choosing a film stock sets its grain and halation too.
+        many if many.iter().any(|(k, ..)| *k == "fs_stock") && many.iter().all(|(k, ..)| ["fs_", "gr_", "hal_"].iter().any(|g| k.starts_with(g))) => {
+            ("Film stock".into(), if b.fs_stock.is_empty() { "None".into() } else { String::new() })
+        }
         // Upright (or its Off button) moves several transform sliders at once, and the crop inside them.
         many if many.iter().all(|(k, ..)| k.starts_with("t_") || *k == "crop") => plain("Straighten"),
         // Geometry moves the marks on the photo with it.
@@ -516,6 +520,7 @@ mod tests {
         assert_eq!(words(step(|p| (p.t_rot, p.t_vert) = (1.0, 5.0))), "Straighten");
         assert_eq!(words(step(|p| (p.exposure, p.contrast) = (1.0, 5.0))), "Tone 2 settings");
         assert_eq!(words(step(|p| p.neg.print_exp = 0.5)), "Print time +0.50");
+        assert_eq!(words(step(|p| (p.fs_stock, p.gr_amt, p.hal_film) = ("fuji_c200".into(), 20.0, true))), "Film stock");
         assert_eq!(words(step(|p| p.rotate(true))), "Rotate right");
         assert_eq!(words(step(|p| p.spots.push(develop::Spot { clone: true, ..Default::default() }))), "Clone");
     }
