@@ -1,9 +1,12 @@
 //! The editor window: Library, Develop and Negative modules.
 use crate::develop::{self, HUE_CENTERS, Params, hue_rotate, luma, wb_gains};
 
+mod canvas;
+mod cull;
 mod masks;
 mod scan_view;
 mod scanner_view;
+use canvas::{Zoom, drag_crop, marked, proofed, turn_between};
 use masks::{Draw, MaskUi};
 use scan_view::ScanUi;
 use crate::load::{self, linear_to_srgb};
@@ -98,122 +101,9 @@ const LABEL_COLORS: [Color32; 5] = [
     Color32::from_rgb(0x8E, 0x4E, 0xC6),
 ];
 
-/// One photo ready for culling: the picture, where it is in focus, and what the sensor recorded.
-struct CullImg {
-    tex: TextureHandle,
-    focus: TextureHandle,
-    bins: [[f32; 128]; 3],
-    /// Clipped share per channel, in percent; from the raw data when `raw`.
-    clipped: [f32; 3],
-    raw: bool,
-}
-
-/// Pixels for a `CullImg`, made off the UI thread.
-struct CullData {
-    img: ColorImage,
-    focus: ColorImage,
-    sharp: u8,
-    bins: [[f32; 128]; 3],
-    clipped: [f32; 3],
-    raw: bool,
-}
-
-#[derive(Default)]
-struct CullState {
-    cache: std::collections::HashMap<PathBuf, CullImg>,
-    pending: std::collections::HashSet<PathBuf>,
-    /// Frames near the selection. A queued culling job for any other frame is skipped, so stepping fast
-    /// through a card never piles up full RAW reads.
-    wanted: Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>,
-    compare: bool,
-    focus: bool,
-    /// What the last key did ("★★★", "Reject") and when, shown large on the photo for a moment.
-    flash: Option<(String, std::time::Instant)>,
-    /// Frames that could not be read: shown as such, never retried every frame.
-    failed: std::collections::HashSet<PathBuf>,
-    /// Sharpness scores (0–100) found so far, from culling or a background scan of the folder.
-    sharp: std::collections::HashMap<PathBuf, u8>,
-    /// Frames being scored in the background, and frames that couldn't be.
-    scoring: std::collections::HashSet<PathBuf>,
-    unscored: std::collections::HashSet<PathBuf>,
-    /// Arrow keys step over frames scoring below `soft_below` (unset: `SOFT_BELOW`).
-    skip_soft: bool,
-    soft_below: Option<f32>,
-    /// Bursts waiting for their scores before the sharpest of each is picked.
-    pick_groups: Option<Vec<Vec<PathBuf>>>,
-    /// The bursts last used by Pick the sharpest, so the panel can say where a frame ranks in its burst.
-    groups: Vec<Vec<PathBuf>>,
-    /// Flags as they were before the last Pick the sharpest, so one undo puts them all back.
-    /// Cleared by any other flag or rating change.
-    burst_undo: Option<Vec<(PathBuf, i8)>>,
-}
-
-/// The soft-frame threshold until you set one.
-const SOFT_BELOW: f32 = 35.0;
-
-impl CullState {
-    fn soft_below(&self) -> f32 {
-        self.soft_below.unwrap_or(SOFT_BELOW)
-    }
-}
-
 /// Full decodes run one at a time: holding an arrow key would otherwise start one per frame passed, each
 /// several hundred MB for a large RAW.
 static DECODE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// 1:1 view: the visible part rendered at full resolution.
-struct Zoom {
-    /// Centre of the view, as a fraction of the output.
-    center: [f32; 2],
-    /// Screen pixels per photo pixel (1 = 100%). Set from `from_fit` on the first frame when zooming in from Fit.
-    scale: f32,
-    from_fit: Option<f32>,
-    /// Keep the photo point at `center` under this screen position (the pointer when zooming with wheel or pinch).
-    anchor: Option<Pos2>,
-    tex: Option<TextureHandle>,
-    /// What `tex` shows: settings, window (x, y, w, h in output pixels) and the scale it was rendered at (at most 1).
-    shown: Option<(Params, [u32; 4], f32)>,
-    /// A render is running in the background.
-    busy: bool,
-    /// When the view last moved; the sharp render waits until it settles.
-    moved: f64,
-}
-
-/// Wheel, pinch and trackpad input over `area`: (zoom factor, pan in points). A mouse wheel zooms;
-/// two fingers on a trackpad pan, and pinching (or Ctrl/Cmd + scrolling) zooms.
-impl Zoom {
-    fn at(center: [f32; 2], scale: f32, anchor: Option<Pos2>) -> Zoom {
-        Zoom { center, scale, from_fit: None, anchor, tex: None, shown: None, busy: false, moved: 0.0 }
-    }
-}
-
-fn view_gestures(ui: &Ui, area: Rect) -> (f32, Vec2, Option<Pos2>) {
-    let Some(pos) = ui.input(|i| i.pointer.hover_pos()).filter(|p| area.contains(*p)) else { return (1.0, Vec2::ZERO, None) };
-    ui.input(|i| {
-        use egui::{MouseWheelSource, MouseWheelUnit};
-        let mut zoom = i.zoom_delta();
-        let mut pan = Vec2::ZERO;
-        for e in &i.events {
-            if let egui::Event::MouseWheel { unit, delta, source, modifiers, .. } = e {
-                if modifiers.ctrl || modifiers.command {
-                    continue; // already in zoom_delta
-                }
-                let wheel = match source {
-                    MouseWheelSource::Wheel => true,
-                    MouseWheelSource::Unknown => *unit != MouseWheelUnit::Point,
-                    _ => false,
-                };
-                let steps = match unit { MouseWheelUnit::Point => delta.y / 40.0, MouseWheelUnit::Line => delta.y, MouseWheelUnit::Page => delta.y * 4.0 };
-                if wheel {
-                    zoom *= 1.2f32.powf(steps);
-                } else {
-                    pan += if *unit == MouseWheelUnit::Point { *delta } else { *delta * 40.0 };
-                }
-            }
-        }
-        (zoom, pan, Some(pos))
-    })
-}
 
 #[derive(PartialEq, Clone, Copy)]
 enum View {
@@ -237,9 +127,8 @@ enum Msg {
     Status(String),
     /// A chart profile was fitted off the UI thread: photo generation, profile name, result.
     ChartFit(usize, String, Result<crate::calib::Fit, String>),
-    /// A culling view: the data, or None when it could not be read. A frame skipped because you stepped past
-    /// it sends nothing but `skipped`, so it is tried again when you come back.
-    Cull(PathBuf, Option<CullData>, bool),
+    /// What a culling job brought back.
+    Cull(Box<cull::Done>),
     Denoised(PathBuf, Result<Vec<f32>, String>),
     /// Search details for a folder generation.
     Indexed(usize, Vec<(PathBuf, crate::library::Entry)>),
@@ -248,8 +137,10 @@ enum Msg {
     /// Infrared cleaning finished: the photo, the strength, the cleaned source (None: the scan has no infrared).
     IrCleaned(PathBuf, f32, Option<Arc<Rgb32FImage>>),
     AiInstalled(Result<(), String>),
-    /// A 1:1 window finished rendering: the settings and window it shows.
-    Zoomed(Params, [u32; 4], f32, ColorImage),
+    /// A zoomed window finished rendering.
+    Zoomed(Box<canvas::SharpDone>),
+    /// The photo before its edits, framed as it is now: which photo and settings, and the picture.
+    Framed((usize, Params), Option<ColorImage>),
     /// A panorama was written (or failed).
     Pano(Result<PathBuf, String>),
     /// An import finished: the files copied, and any errors.
@@ -274,11 +165,23 @@ enum Msg {
     Synced(Vec<(PathBuf, Meta)>, Arc<dyn Fn(&Params) -> Params + Send + Sync>),
 }
 
-/// A drag with the heal tool: painting a new stroke, or moving a spot's source (with the grab offset).
-#[derive(Clone, Copy)]
+/// A drag with the heal tool: painting a new stroke, moving a spot's source (with the grab offset), moving the spot
+/// itself (from the last pointer position), or resizing it by its edge.
+#[derive(Clone, Copy, PartialEq)]
 enum HealDrag {
     Paint(usize),
     Source(usize, [f32; 2]),
+    Move(usize, [f32; 2]),
+    Resize(usize),
+}
+
+/// A drag with the crop tool: the whole frame, a corner or edge (which sides it moves: -1 left or top, 1 right or
+/// bottom), or turning the photo by a drag outside the frame.
+#[derive(Clone, Copy, PartialEq)]
+enum CropGrab {
+    Move,
+    Side(i8, i8),
+    Turn,
 }
 
 /// The batch rename window: which photos, the pattern, and a preview of the first few new names.
@@ -353,7 +256,7 @@ impl Opened {
     pub(crate) fn first_picture(&self, p: &Params) -> RenderOut {
         let fresh = Arc::new(Mutex::new(develop::Cache::default()));
         let cache = self.warm.as_ref().unwrap_or(&fresh);
-        render_preview(&self.preview, self.full.width(), p, None, false, 0, None, false, &mut cache.lock().unwrap())
+        render_preview(&self.preview, self.full.width(), p, None, [false; 2], 0, None, false, &mut cache.lock().unwrap())
     }
 
     /// Render the preview with `p` and keep the stages, for a photo read ahead. Whatever the settings turn out
@@ -443,7 +346,7 @@ impl Kept {
 
 /// Settings, clipping view, draft, proof, mask overlay, and which source image (the cleaned or denoised one
 /// replaces it in place, so a render of the old one must not count).
-type RenderKey = (Params, bool, bool, usize, Option<usize>, usize, u8, bool);
+type RenderKey = (Params, [bool; 2], bool, usize, Option<usize>, usize, u8, bool);
 
 /// What the render thread hands back for the preview.
 pub(crate) struct RenderOut {
@@ -455,6 +358,8 @@ pub(crate) struct RenderOut {
     image: Arc<ColorImage>,
     srgb: Arc<ColorImage>,
     bins: [[f32; 128]; 3],
+    /// Share of clipped pixels: shadows, highlights.
+    clipped: [f32; 2],
     scopes: crate::scopes::Scopes,
     view_map: [f32; 8],
     photo_wh: [f32; 2],
@@ -556,7 +461,6 @@ pub struct App {
     before_tex: Option<TextureHandle>,
     last_rgb: Option<Arc<ColorImage>>,
     hover_rgb: Option<[u8; 3]>,
-    shown_w: f32,
     bins: [[f32; 128]; 3],
     /// Above the histogram: 0 histogram, 1 waveform, 2 RGB parade, 3 vectorscope.
     scope: usize,
@@ -624,7 +528,7 @@ pub struct App {
     profiles: Vec<crate::calib::ColorProfile>,
     /// DNG camera profiles found for the open photo's camera, and which photo they were looked up for.
     dcps: (Option<PathBuf>, Vec<PathBuf>),
-    crop_grab: Option<usize>,
+    crop_grab: Option<CropGrab>,
     crop_aspect: usize,
     /// Crop guide drawn over the frame (an index into CROP_GUIDES), cycled with O.
     crop_guide: usize,
@@ -695,12 +599,31 @@ pub struct App {
     watch_sizes: std::collections::HashMap<PathBuf, u64>,
     /// Before/after split: where the divider is (0..1 across the photo).
     wipe: f32,
-    wipe_tex: Option<(Params, TextureHandle)>,
-    cull: CullState,
+    wipe_tex: Option<((usize, Params), TextureHandle)>,
+    cull: cull::CullState,
     scan: ScanUi,
     ai_busy: bool,
     tx: mpsc::Sender<Msg>,
     rx: mpsc::Receiver<Msg>,
+    /// Where the picture is on screen (it can be larger than the canvas) and the part of the canvas it shows in, and
+    /// the scale at which all of it fits (screen pixels per photo pixel): from the last frame, for the keys and the
+    /// toolbar.
+    canvas_at: (Rect, Rect),
+    canvas_fit: f32,
+    /// Dragging the before/after line; a "before" picture being rendered.
+    wipe_grab: bool,
+    before_busy: bool,
+    /// Which ends the clipping marks show for (shadows, highlights) while `clip_view` is on, and the share of the
+    /// photo clipped at each.
+    clip_ends: [bool; 2],
+    clipped: [f32; 2],
+    /// The settings as they were when the Crop tool was picked (and for which photo), for Esc.
+    crop_was: Option<(usize, Box<Params>)>,
+    /// The shape a free crop had when this drag began, for Shift.
+    crop_keep: Option<f32>,
+    /// The healing spot under the pointer, and whether the circles are hidden.
+    spot_over: Option<usize>,
+    marks_hidden: bool,
 }
 
 pub fn run(start: Option<PathBuf>) -> eframe::Result {
@@ -763,7 +686,7 @@ fn user_preset_dir() -> Option<PathBuf> {
 /// the last render of `src`, so only what the change since then touches is redone. `scopes` = the waveform,
 /// parade or vectorscope is on screen (the histogram is always made).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn render_preview(src: &Arc<Rgb32FImage>, full_w: u32, shown: &Params, overlay: Option<usize>, clip_view: bool, proof: usize, printer: Option<Arc<crate::colour::Proof>>, scopes: bool, cache: &mut develop::Cache) -> RenderOut {
+pub(crate) fn render_preview(src: &Arc<Rgb32FImage>, full_w: u32, shown: &Params, overlay: Option<usize>, clip: [bool; 2], proof: usize, printer: Option<Arc<crate::colour::Proof>>, scopes: bool, cache: &mut develop::Cache) -> RenderOut {
     let tex_scale = src.width() as f32 / full_w as f32;
     // Histogram from the photo alone; the border is added afterwards so it does not skew it.
     let out = develop::render_cached(src, &Params { border: Default::default(), ..shown.clone() }, tex_scale, None, cache);
@@ -772,55 +695,22 @@ pub(crate) fn render_preview(src: &Arc<Rgb32FImage>, full_w: u32, shown: &Params
     let (fw, fh, fox, foy) = develop::frame_of(shown, w as usize, h as usize);
     let bins = histogram_bins(out);
     let scopes = if scopes { crate::scopes::build(out) } else { Default::default() };
-    // The render stays in the cache: only a view that draws on the picture takes a copy of it.
-    let mut drawn: Option<Rgb32FImage> = None;
-    // The selected mask in red, like Lightroom's overlay.
-    if let Some(m) = overlay.and_then(|i| shown.masks.get(i)) {
-        let wts = develop::mask_weights(m, shown, out, (w, h), (0, 0));
-        drawn.get_or_insert_with(|| out.clone()).par_chunks_mut(3).zip(wts.par_iter()).for_each(|(px, wt)| {
-            let a = wt * 0.5;
-            for (k, red) in [0.95, 0.15, 0.15].into_iter().enumerate() {
-                px[k] = px[k] * (1.0 - a) + red * a;
-            }
-        });
-    }
-    if clip_view {
-        // Mark clipping on the photo only, so a white or black border is not flagged.
-        drawn.get_or_insert_with(|| out.clone()).par_chunks_mut(3).for_each(|p| {
-            if p.iter().any(|v| *v >= 254.5 / 255.0) {
-                p.copy_from_slice(&[1.0, 0.16, 0.16]);
-            } else if p.iter().all(|v| *v < 0.5 / 255.0) {
-                p.copy_from_slice(&[0.16, 0.35, 1.0]);
-            }
-        });
-    }
+    let clipped = canvas::clipped_share(out);
+    // The render stays in the cache: only a view that draws on the picture takes a copy of it. Marks go on the photo
+    // only, so a white or black border is not flagged as clipped.
+    let mut drawn = marked(out, shown, overlay, clip, (w, h), (0, 0));
     if (cw, ch) != (w, h) {
         drawn = Some(develop::add_border(drawn.take().unwrap_or_else(|| out.clone()), &shown.border));
     }
-    // `proof` past the papers: the printer profile (+1), with the gamut warning (+2).
-    let papers = crate::output::PROOF_PAPERS.len();
-    if let Some(pr) = printer.filter(|_| proof > papers) {
-        let img = drawn.get_or_insert_with(|| out.clone());
-        // Through the printer profile; the gamut warning marks what the print can't hold in grey-blue.
-        let off = (proof == papers + 2).then(|| pr.out_of_gamut(img));
-        pr.apply(img);
-        if let Some(off) = off {
-            img.par_chunks_mut(3).zip(off.par_iter()).for_each(|(p, o)| {
-                if *o {
-                    p.copy_from_slice(&[0.45, 0.55, 0.75]);
-                }
-            });
-        }
-    } else if proof > 0 && proof <= papers {
-        crate::output::proof(drawn.get_or_insert_with(|| out.clone()), proof - 1);
-    }
+    proofed(&mut drawn, out, proof, printer);
     let (image, srgb) = screen_and_srgb(drawn.as_ref().unwrap_or(out));
     RenderOut {
         generation: 0,
-        key: (Params::default(), false, false, 0, None, 0, 0, false),
+        key: (Params::default(), [false; 2], false, 0, None, 0, 0, false),
         image,
         srgb,
         bins,
+        clipped,
         scopes,
         view_map: [cw as f32, ch as f32, ox as f32, oy as f32, fw, fh, fox, foy],
         photo_wh: [w as f32, h as f32],
@@ -866,10 +756,11 @@ fn render_darkroom(src: &Rgb32FImage, full_w: u32, shown: &Params, view: u8) -> 
     let (w, h) = out.dimensions();
     RenderOut {
         generation: 0,
-        key: (Params::default(), false, false, 0, None, 0, 0, false),
+        key: (Params::default(), [false; 2], false, 0, None, 0, 0, false),
         image: Arc::new(to_color_image(&out)),
         srgb: Arc::new(srgb_color_image(&out)),
         bins: histogram_bins(&out),
+        clipped: canvas::clipped_share(&out),
         scopes: crate::scopes::build(&out),
         view_map: [w as f32, h as f32, 0.0, 0.0, w as f32, h as f32, 0.0, 0.0],
         photo_wh: [w as f32, h as f32],
@@ -1109,7 +1000,7 @@ impl App {
             module: Module::Library, shown_module: Module::Library, folder: None, files: vec![], thumbs: Default::default(), thumb_used: Default::default(), thumb_want: Default::default(), thumb_pending: Default::default(), thumb_ready: Default::default(), frame: 0, thumb_gen: Default::default(), load_gen: Default::default(), kept: Default::default(), ahead_of: None, stepped_back: false, looks_gen: 0, looks_busy: false, open_error: None, meta: Default::default(), lib_rating: 0,
             subdirs: vec![], tex_scale: 1.0, thumb_size: 190.0, lib_sel: None, lib_query: String::new(),
             lib_filter: [true; 4], lib_status: 0, stack_bursts: false, bursts: vec![], burst_of: Default::default(), burst_open: Default::default(), bursts_key: None, current: None, photo: None, loading: false, params: Params::default(), prev_params: None,
-            rendered: None, caches: Default::default(), render_busy: false, photo_gen: 0, tex: None, before_tex: None, last_rgb: None, hover_rgb: None, shown_w: 0.0, bins: [[0.0; 128]; 3], scope: 0, scopes: Default::default(), scope_tex: None, scope_dirty: false, scope_tall: false, darkroom: 0, clip_view: false,
+            rendered: None, caches: Default::default(), render_busy: false, photo_gen: 0, tex: None, before_tex: None, last_rgb: None, hover_rgb: None, bins: [[0.0; 128]; 3], scope: 0, scopes: Default::default(), scope_tex: None, scope_dirty: false, scope_tall: false, darkroom: 0, clip_view: false,
             history: vec![Params::default()], hist_pos: 0, copied: None, view: View::After, holding_before: false, picking_base: false, picking_greys: false,
             status: String::new(), presets, info_shot: None, builtin_presets, preset_tex: vec![], last_preset: None, preset_mix: None, preset_amt: 100.0, preset_name: String::new(), stock_query: String::new(), my_stocks: negative::custom_stocks(), my_stock_name: String::new(), proof: 0,
             stock_tab: 0, mixer_tab: 0, open: [true, false, false, false, false, false, false, false, false, false, false, false, false, false, false], tool: Tool::None,
@@ -1120,6 +1011,7 @@ impl App {
             watch: false, watch_open: true, watch_apply: false, watch_at: 0.0, watch_sizes: Default::default(), wipe: 0.5, wipe_tex: None,
             cull: Default::default(), scan: ScanUi::default(), ai_busy: false, tx, rx, roll: Default::default(), roll_dir: None,
             search: Default::default(), search_gen: 0, search_busy: false, collections: crate::library::load(), collection: None, new_coll: None, kw_text: String::new(),
+            canvas_at: (Rect::NOTHING, Rect::NOTHING), canvas_fit: 1.0, wipe_grab: false, before_busy: false, clip_ends: [true; 2], clipped: [0.0; 2], crop_was: None, crop_keep: None, spot_over: None, marks_hidden: false,
         }
     }
 
@@ -1337,7 +1229,8 @@ impl App {
         self.last_preset = None;
         self.samples.clear();
         self.spot_sel = None;
-        self.zoom = None;
+        // Zoomed in, the next photo opens at the same place and scale, for checking focus from frame to frame.
+        self.zoom = self.zoom.take().map(|z| Zoom::new(z.eye));
         if self.module == Module::Library {
             self.module = if self.params.neg.enabled { Module::Negative } else { Module::Develop };
         }
@@ -1608,6 +1501,7 @@ impl App {
                     }
                     // Only what the sync changed: a rating, flag or label set while it ran is newer than the
                     // thread's copy, and Move rejects reads this list.
+                    self.cull.forget_looks();
                     for (p, m) in done {
                         let e = self.meta.entry(p).or_insert(m);
                         e.edited = m.edited;
@@ -1640,19 +1534,7 @@ impl App {
                         self.score_frames(ctx, need);
                     }
                 }
-                Msg::Cull(p, d, skipped) => {
-                    self.cull.pending.remove(&p);
-                    if d.is_none() && !skipped {
-                        self.cull.failed.insert(p.clone());
-                    }
-                    if let Some(d) = d {
-                        let name = p.display().to_string();
-                        let tex = ctx.load_texture(format!("cull {name}"), d.img, TextureOptions::LINEAR);
-                        let focus = ctx.load_texture(format!("focus {name}"), d.focus, TextureOptions::LINEAR);
-                        self.cull.sharp.insert(p.clone(), d.sharp);
-                        self.cull.cache.insert(p, CullImg { tex, focus, bins: d.bins, clipped: d.clipped, raw: d.raw });
-                    }
-                }
+                Msg::Cull(d) => self.cull_done(ctx, *d),
                 Msg::Indexed(generation, entries) => {
                     self.search_busy = false;
                     if generation == self.thumb_gen.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1695,18 +1577,8 @@ impl App {
                         }
                     }
                 }
-                Msg::Zoomed(p, win, sc, ci) => {
-                    if let Some(z) = &mut self.zoom {
-                        // Pixels stay crisp when magnified; smooth when shown at or below their size.
-                        let filter = if sc >= 1.0 && z.scale > 1.5 { TextureOptions::NEAREST } else { TextureOptions::LINEAR };
-                        match &mut z.tex {
-                            Some(t) => t.set(ci, filter),
-                            None => z.tex = Some(ctx.load_texture("zoom", ci, filter)),
-                        }
-                        z.shown = Some((p, win, sc));
-                        z.busy = false;
-                    }
-                }
+                Msg::Zoomed(d) => self.zoom_rendered(ctx, *d),
+                Msg::Framed(key, img) => self.before_rendered(ctx, key, img),
                 Msg::Imported(done, errs) => {
                     self.import_busy = false;
                     self.status = match (done.len(), errs.first()) {
@@ -1926,7 +1798,7 @@ impl App {
         let darkroom = self.darkroom_view();
         // The scopes are only built while one is on screen; switching to one renders again (from the cache).
         let scopes = self.scope != 0;
-        let key = (shown.clone(), self.clip_view, draft, self.proof, overlay, Arc::as_ptr(&photo.preview) as usize, darkroom, scopes);
+        let key = (shown.clone(), self.clip_shown(), draft, self.proof, overlay, Arc::as_ptr(&photo.preview) as usize, darkroom, scopes);
         if self.rendered.as_ref() == Some(&key) {
             return;
         }
@@ -1938,12 +1810,12 @@ impl App {
         self.render_busy = true;
         let src = if draft { photo.draft.clone() } else { photo.preview.clone() };
         let full_w = photo.full.width();
-        let (proof, clip_view, generation, tx, ctx2) = (self.proof, self.clip_view, self.photo_gen, self.tx.clone(), ctx.clone());
+        let (proof, clip, generation, tx, ctx2) = (self.proof, self.clip_shown(), self.photo_gen, self.tx.clone(), ctx.clone());
         let printer = self.printer.clone();
         let cache = self.caches[draft as usize].clone();
         std::thread::spawn(move || {
             let out = caught(|| Ok(match darkroom {
-                0 => render_preview(&src, full_w, &shown, overlay, clip_view, proof, printer, scopes, &mut cache.lock().unwrap_or_else(|e| e.into_inner())),
+                0 => render_preview(&src, full_w, &shown, overlay, clip, proof, printer, scopes, &mut cache.lock().unwrap_or_else(|e| e.into_inner())),
                 v => render_darkroom(&src, full_w, &shown, v),
             }));
             let _ = tx.send(match out {
@@ -1965,6 +1837,7 @@ impl App {
         self.view_map = r.view_map;
         self.photo_wh = r.photo_wh;
         self.bins = r.bins;
+        self.clipped = r.clipped;
         self.scopes = r.scopes;
         self.scope_dirty = true;
         match &mut self.tex {
@@ -2028,9 +1901,6 @@ impl App {
             ph.draft = Arc::new(load::fit(&ph.preview, DRAFT));
             ph.nr_applied = want;
             self.rendered = None;
-            if let Some(z) = &mut self.zoom {
-                z.shown = None;
-            }
         }
     }
 
@@ -2123,8 +1993,12 @@ impl App {
         }
         let r = crate::move_to_rejects(&dest, &rejects);
         // Reload either way: an error part way through still moved the frames before it.
-        self.cull.cache.clear();
+        let sel = self.lib_sel.take();
         self.open_path(ctx, &dir);
+        // Stay on the same frame, or on the one after it when it moved.
+        if let Some(s) = sel {
+            self.lib_sel = self.files.iter().find(|f| **f >= s).or(self.files.last()).cloned();
+        }
         self.status = match r {
             Ok(n) => format!("Moved {n} rejected frame{} to _rejects", if n == 1 { "" } else { "s" }),
             Err(e) => format!("Could not move every reject: {e}"),
@@ -2237,8 +2111,7 @@ impl App {
     /// Apply `f` to every other photo's saved settings in the folder.
     /// On a thread: a cloud or network folder of a thousand frames is thousands of slow file operations.
     fn sync_folder(&mut self, f: impl Fn(&Params) -> Params + Send + Sync + 'static) {
-        let cur = self.current.clone();
-        let files: Vec<PathBuf> = self.files.iter().filter(|p| Some(*p) != cur.as_ref()).cloned().collect();
+        let files = self.sync_targets().0;
         self.sync_files(files, f);
     }
 
@@ -2421,10 +2294,11 @@ impl App {
         let Some(sync) = self.paste_dlg else { return };
         let mut go = false;
         // Sync changes many files at once: the button says how many.
-        let others = self.files.iter().filter(|f| Some(*f) != self.current.as_ref()).count();
+        let (others, chosen) = if sync { self.sync_targets() } else { Default::default() };
+        let others = others.len();
         let groups = &mut self.paste_groups;
-        let open = dialog(ctx, "paste", if sync { "Sync settings to the folder" } else { "Paste settings" }, 360.0, |ui| {
-            ui.label(RichText::new(if sync { "Copy these groups of this photo's settings to every photo in the folder." } else { "Copy these groups of the copied settings to this photo." }).size(12.0).color(TEXT2));
+        let open = dialog(ctx, "paste", if chosen { "Sync settings to the chosen frames" } else if sync { "Sync settings to the folder" } else { "Paste settings" }, 360.0, |ui| {
+            ui.label(RichText::new(if chosen { "Copy these groups of this photo's settings to the other frames chosen with it." } else if sync { "Copy these groups of this photo's settings to every photo in the folder." } else { "Copy these groups of the copied settings to this photo." }).size(12.0).color(TEXT2));
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 if small_action(ui, "All", false).clicked() {
@@ -2849,8 +2723,10 @@ impl App {
     /// Targeted adjustment on the photo: press on a colour, then drag up to raise or down to lower the curve
     /// regions or mixer bands that colour belongs to. The colour is picked once, when the drag starts.
     fn target_tool(&mut self, ui: &Ui, resp: &egui::Response, r: Rect) {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
-        if resp.drag_started()
+        if resp.hover_pos().is_some_and(|p| r.contains(p)) || self.target_hit.is_some() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+        }
+        if resp.drag_started_by(egui::PointerButton::Primary)
             && let Some(p) = ui.input(|i| i.pointer.press_origin())
         {
             let uv = (p - r.min) / r.size();
@@ -2891,7 +2767,9 @@ impl App {
         let [pw, ph] = self.photo_wh;
         let to_s = |f: [f32; 2]| r.min + vec2((ox + f[0] * pw) / cw * r.width(), (oy + f[1] * ph) / ch * r.height());
         if active {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+            if resp.hover_pos().is_some_and(|p| r.contains(p)) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+            }
             if let Some(p) = resp.interact_pointer_pos() {
                 let near = self.samples.iter().position(|f| to_s(*f).distance(p) < 10.0);
                 if resp.secondary_clicked() {
@@ -3165,59 +3043,111 @@ impl App {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
             return;
         }
-        let c = self.params.crop;
-        let (mut x0, mut y0, mut x1, mut y1) = (c[0], c[1], 1.0 - c[2], 1.0 - c[3]);
-        let sel = Rect::from_min_max(r.lerp_inside(vec2(x0, y0)), r.lerp_inside(vec2(x1, y1)));
-        let corners = [sel.left_top(), sel.right_top(), sel.right_bottom(), sel.left_bottom()];
-        // Where the press began: by the time a drag registers, the pointer has already moved.
-        if resp.drag_started()
-            && let Some(p) = ui.input(|i| i.pointer.press_origin())
-        {
-            self.crop_grab = corners.iter().position(|c| c.distance(p) < 16.0).or(sel.contains(p).then_some(4));
+        if self.crop_was.is_none() {
+            self.crop_was = Some((self.photo_gen, Box::new(self.params.clone()))); // what Esc goes back to
         }
-        if resp.dragged()
+        let c = self.params.crop;
+        let mut c = [c[0], c[1], 1.0 - c[2], 1.0 - c[3]];
+        let frame = |c: [f32; 4]| Rect::from_min_max(r.lerp_inside(vec2(c[0], c[1])), r.lerp_inside(vec2(c[2], c[3])));
+        let sel = frame(c);
+        // What is under a position: a corner first (they are the smallest), then an edge along its whole length, the
+        // inside, and outside.
+        let hit = |p: Pos2| {
+            let near = |v: f32, lo: f32, hi: f32| if (v - lo).abs() < 12.0 && (v - lo).abs() <= (v - hi).abs() { -1 } else if (v - hi).abs() < 12.0 { 1 } else { 0 };
+            let (hx, hy) = (near(p.x, sel.left(), sel.right()), near(p.y, sel.top(), sel.bottom()));
+            if !sel.expand(12.0).contains(p) { CropGrab::Turn } else if (hx, hy) != (0, 0) { CropGrab::Side(hx, hy) } else { CropGrab::Move }
+        };
+        // Where the press began: by the time a drag registers, the pointer has already moved.
+        let press = ui.input(|i| i.pointer.press_origin());
+        if resp.drag_started_by(egui::PointerButton::Primary)
+            && let Some(p) = press
+        {
+            self.crop_grab = Some(hit(p));
+            self.crop_keep = Some((c[2] - c[0]) / (c[3] - c[1]).max(1e-3));
+        }
+        if resp.dragged_by(egui::PointerButton::Primary)
             && let (Some(g), Some(p)) = (self.crop_grab, resp.interact_pointer_pos())
         {
-            let uv = ((p - r.min) / r.size()).clamp(vec2(0.0, 0.0), vec2(1.0, 1.0));
-            const MIN: f32 = 0.05;
-            if g == 4 {
-                let d = resp.drag_delta() / r.size();
-                let dx = d.x.clamp(-x0, 1.0 - x1);
-                let dy = d.y.clamp(-y0, 1.0 - y1);
-                (x0, x1, y0, y1) = (x0 + dx, x1 + dx, y0 + dy, y1 + dy);
-            } else {
-                if g == 0 || g == 3 { x0 = uv.x.min(x1 - MIN) } else { x1 = uv.x.max(x0 + MIN) }
-                if g == 0 || g == 1 { y0 = uv.y.min(y1 - MIN) } else { y1 = uv.y.max(y0 + MIN) }
-                if let Some(a) = self.crop_ratio() {
-                    // Keep the ratio: height follows width, anchored at the opposite corner; shrink width if it won't fit.
-                    let fa = r.width() / r.height();
-                    let room = if g <= 1 { y1 } else { 1.0 - y0 };
-                    let mut w = x1 - x0;
-                    let hgt = (w * fa / a).min(room);
-                    w = hgt * a / fa;
-                    if g == 0 || g == 3 { x0 = x1 - w } else { x1 = x0 + w }
-                    if g <= 1 { y0 = y1 - hgt } else { y1 = y0 + hgt }
+            match g {
+                CropGrab::Move => {
+                    let d = resp.drag_delta() / r.size();
+                    let (dx, dy) = (d.x.clamp(-c[0], 1.0 - c[2]), d.y.clamp(-c[1], 1.0 - c[3]));
+                    c = [c[0] + dx, c[1] + dy, c[2] + dx, c[3] + dy];
+                }
+                CropGrab::Side(hx, hy) => {
+                    let uv = (p - r.min) / r.size();
+                    // The ratio is of pixels; the crop is in fractions of a frame of its own shape.
+                    let fixed = self.crop_ratio().map(|a| a * r.height() / r.width());
+                    let ratio = fixed.or(self.crop_keep.filter(|_| ui.input(|i| i.modifiers.shift)));
+                    c = drag_crop(c, (hx, hy), [uv.x, uv.y], ratio);
+                }
+                CropGrab::Turn => {
+                    let d = turn_between(sel.center(), p - resp.drag_delta(), p);
+                    let fine = if ui.input(|i| i.modifiers.shift) { 0.2 } else { 1.0 };
+                    self.params.t_rot = (self.params.t_rot + d * fine).clamp(-45.0, 45.0);
                 }
             }
-            self.params.crop = [x0, y0, 1.0 - x1, 1.0 - y1];
+            if g != CropGrab::Turn {
+                self.params.crop = [c[0], c[1], 1.0 - c[2], 1.0 - c[3]];
+            }
         }
         if resp.drag_stopped() {
             self.crop_grab = None;
         }
-        // Dim outside the crop, frame, thirds and corner handles.
+        if resp.double_clicked() && resp.interact_pointer_pos().is_some_and(|p| sel.contains(p)) {
+            self.tool = Tool::None;
+        }
+        // Dim outside the crop, frame, guide and handles.
+        let sel = frame(c);
         let pt = ui.painter_at(r);
         let dim = Color32::from_black_alpha(150);
         for d in [Rect::from_min_max(r.min, pos2(r.max.x, sel.min.y)), Rect::from_min_max(pos2(r.min.x, sel.max.y), r.max),
                   Rect::from_min_max(pos2(r.min.x, sel.min.y), pos2(sel.min.x, sel.max.y)), Rect::from_min_max(pos2(sel.max.x, sel.min.y), pos2(r.max.x, sel.max.y))] {
             pt.rect_filled(d, 0.0, dim);
         }
-        draw_guide(&pt, sel, self.crop_guide, Color32::from_white_alpha(80));
-        pt.rect_stroke(sel, 0.0, Stroke::new(1.0, Color32::WHITE), egui::StrokeKind::Inside);
-        for c in corners {
-            ui.painter().rect_filled(Rect::from_center_size(c, vec2(10.0, 10.0)), 2.0, Color32::WHITE);
+        let turning = self.crop_grab == Some(CropGrab::Turn);
+        // A fine grid while the photo turns, to line it up by.
+        draw_guide(&pt, sel, if turning { 1 } else { self.crop_guide }, Color32::from_white_alpha(80));
+        let p = ui.painter();
+        p.rect_stroke(sel, 0.0, Stroke::new(1.0, Color32::WHITE), egui::StrokeKind::Inside);
+        for c in [sel.left_top(), sel.right_top(), sel.right_bottom(), sel.left_bottom()] {
+            p.rect_filled(Rect::from_center_size(c, vec2(10.0, 10.0)), 0.0, Color32::WHITE);
         }
-        if let Some(h) = resp.hover_pos() {
-            let icon = if corners.iter().any(|c| c.distance(h) < 16.0) { egui::CursorIcon::Crosshair } else if sel.contains(h) { egui::CursorIcon::Grab } else { egui::CursorIcon::Default };
+        for (c, size) in [(sel.center_top(), vec2(22.0, 5.0)), (sel.center_bottom(), vec2(22.0, 5.0)), (sel.left_center(), vec2(5.0, 22.0)), (sel.right_center(), vec2(5.0, 22.0))] {
+            p.rect_filled(Rect::from_center_size(c, size), 0.0, Color32::WHITE);
+        }
+        if let Some(h) = resp.hover_pos().or(resp.interact_pointer_pos()) {
+            use egui::CursorIcon as C;
+            let icon = match self.crop_grab.unwrap_or_else(|| hit(h)) {
+                CropGrab::Move => if self.crop_grab.is_some() { C::Grabbing } else { C::Grab },
+                CropGrab::Side(0, _) => C::ResizeVertical,
+                CropGrab::Side(_, 0) => C::ResizeHorizontal,
+                CropGrab::Side(a, b) => if a == b { C::ResizeNwSe } else { C::ResizeNeSw },
+                CropGrab::Turn => {
+                    // There is no system cursor for turning: draw one, a short arc around the crop with an arrow at each end.
+                    let c = sel.center();
+                    let (rad, mid) = ((h - c).length().max(1.0), (h - c).angle());
+                    let half = 11.0 / rad;
+                    let at = |a: f32, off: f32| c + Vec2::angled(a) * (rad + off);
+                    let arc: Vec<Pos2> = (0..=8).map(|k| at(mid - half + half * k as f32 / 4.0, 0.0)).collect();
+                    for (w, col) in [(4.0, Color32::from_black_alpha(160)), (1.5, Color32::WHITE)] {
+                        p.add(egui::Shape::line(arc.clone(), Stroke::new(w, col)));
+                        for s in [-1.0, 1.0] {
+                            let tip = at(mid + s * half, 0.0);
+                            for off in [-4.0, 4.0] {
+                                p.line_segment([tip, at(mid + s * (half - 4.0 / rad), off)], Stroke::new(w, col));
+                            }
+                        }
+                    }
+                    if turning {
+                        let g = p.layout_no_wrap(format!("{:+.1}°", self.params.t_rot), FontId::new(12.0, semi()), TEXT);
+                        let b = Rect::from_min_size(h + vec2(18.0, 10.0), g.size() + vec2(12.0, 6.0));
+                        p.rect_filled(b, 3.0, Color32::from_rgba_unmultiplied(20, 20, 22, 215));
+                        p.galley(b.min + vec2(6.0, 3.0), g, TEXT);
+                    }
+                    C::None
+                }
+            };
             ui.ctx().set_cursor_icon(icon);
         }
     }
@@ -3323,45 +3253,89 @@ impl App {
         [s.sx + (dx * cos - dy * sin) / fw, s.sy + (dx * sin + dy * cos) / fh]
     }
 
-    /// Heal and clone: click a spot, or paint a stroke; drag a source circle to choose where the texture comes
-    /// from; right-click a spot to remove it.
+    /// Heal and clone: click a spot, or paint a stroke. A spot can be dragged, resized by its edge, and removed with
+    /// Delete or a right-click; dragging its thin source circle chooses where the texture comes from. With Shift, a
+    /// new spot can start on top of another.
     fn heal_tool(&mut self, ui: &Ui, resp: &egui::Response, r: Rect) {
+        use egui::PointerButton::Primary;
         let [cw, _, _, _, fw, fh, ..] = self.view_map;
         let to_px = r.width() / cw * fw.max(fh); // frame fraction of the long side → screen points
         let rad = self.spot_size / 100.0;
         let frame_at = |s: &Self, pos: Pos2| s.to_frame((pos - r.min) / r.size());
-        // What's under a screen position: a source (index) or a spot's own area.
-        let source_hit = |s: &Self, pos: Pos2| s.params.spots.iter().rposition(|sp| !sp.fill && !sp.red_eye && !sp.avoid && sp.points().any(|q| s.to_screen(r, s.source_of(sp, q)).distance(pos) < sp.r * to_px));
-        let spot_hit = |s: &Self, pos: Pos2| s.params.spots.iter().rposition(|sp| sp.points().any(|q| s.to_screen(r, q).distance(pos) < sp.r * to_px));
-        if resp.drag_started()
+        // What's under a screen position: the selected spot's edge, a source, or a spot's own area. Small spots can be
+        // grabbed from a few pixels away, and the selected one comes first where they overlap.
+        #[derive(Clone, Copy, PartialEq)]
+        enum On { Edge(usize), Source(usize), Spot(usize) }
+        let hidden = self.marks_hidden;
+        let under = |s: &Self, pos: Pos2| -> Option<On> {
+            if hidden || ui.input(|i| i.modifiers.shift) {
+                return None;
+            }
+            let spots = &s.params.spots;
+            let near = |i: &usize| { let sp = &spots[*i]; sp.points().any(|q| s.to_screen(r, q).distance(pos) < (sp.r * to_px).max(7.0)) };
+            let source = |i: &usize| { let sp = &spots[*i]; !sp.fill && !sp.red_eye && !sp.avoid && sp.points().any(|q| s.to_screen(r, s.source_of(sp, q)).distance(pos) < (sp.r * to_px).max(7.0)) };
+            let sel = s.spot_sel.filter(|i| *i < spots.len());
+            if let Some(i) = sel {
+                let sp = &spots[i];
+                let (d, w) = (s.to_screen(r, [sp.x, sp.y]).distance(pos), sp.r * to_px);
+                if sp.path.is_empty() && w > 9.0 && (d - w).abs() < 4.0 {
+                    return Some(On::Edge(i));
+                }
+            }
+            let order = || sel.into_iter().chain((0..spots.len()).rev());
+            order().find(near).map(On::Spot).or_else(|| order().find(source).map(On::Source))
+        };
+        let spot_at = |on: Option<On>| on.map(|o| match o { On::Edge(i) | On::Source(i) | On::Spot(i) => i });
+        let on_photo = |p: Pos2| r.contains(p);
+        if resp.drag_started_by(Primary)
             && let Some(pos) = ui.input(|i| i.pointer.press_origin())
         {
             let f = frame_at(self, pos);
-            self.heal_drag = match source_hit(self, pos) {
-                Some(i) => {
+            let on = under(self, pos);
+            self.heal_drag = match on {
+                Some(On::Edge(i)) => Some(HealDrag::Resize(i)),
+                Some(On::Source(i)) => {
                     let sp = &self.params.spots[i];
-                    self.spot_sel = Some(i);
                     Some(HealDrag::Source(i, [f[0] - sp.sx, f[1] - sp.sy]))
                 }
-                None => {
+                Some(On::Spot(i)) => Some(HealDrag::Move(i, f)),
+                None if on_photo(pos) => {
                     self.params.spots.push(self.new_spot(f, rad));
                     Some(HealDrag::Paint(self.params.spots.len() - 1))
                 }
+                None => None,
             };
+            if on.is_some() {
+                self.spot_sel = spot_at(on);
+            }
         }
-        if resp.dragged()
+        if resp.dragged_by(Primary)
             && let Some(pos) = resp.interact_pointer_pos()
         {
             let f = frame_at(self, pos);
+            let n = self.params.spots.len();
             match self.heal_drag {
-                Some(HealDrag::Paint(i)) if i < self.params.spots.len() => {
+                Some(HealDrag::Paint(i)) if i < n => {
                     let last = self.params.spots[i].points().last().unwrap_or(f);
                     if self.to_screen(r, last).distance(pos) > rad * to_px * 0.3 {
                         self.params.spots[i].path.push(f);
                     }
                 }
-                Some(HealDrag::Source(i, off)) if i < self.params.spots.len() => {
+                Some(HealDrag::Source(i, off)) if i < n => {
                     (self.params.spots[i].sx, self.params.spots[i].sy) = (f[0] - off[0], f[1] - off[1]);
+                }
+                Some(HealDrag::Move(i, last)) if i < n => {
+                    // The spot alone: its source stays where it was put.
+                    let sp = &mut self.params.spots[i];
+                    let d = [f[0] - last[0], f[1] - last[1]];
+                    (sp.x, sp.y) = (sp.x + d[0], sp.y + d[1]);
+                    sp.path.iter_mut().for_each(|q| (q[0], q[1]) = (q[0] + d[0], q[1] + d[1]));
+                    self.heal_drag = Some(HealDrag::Move(i, f));
+                }
+                Some(HealDrag::Resize(i)) if i < n => {
+                    let c = self.to_screen(r, [self.params.spots[i].x, self.params.spots[i].y]);
+                    self.params.spots[i].r = (c.distance(pos) / to_px).clamp(0.001, 0.2);
+                    self.spot_size = (self.params.spots[i].r * 100.0).clamp(0.1, 10.0); // the next spot matches
                 }
                 _ => {}
             }
@@ -3369,9 +3343,10 @@ impl App {
         if resp.drag_stopped() {
             if let Some(HealDrag::Paint(i)) = self.heal_drag
                 && i < self.params.spots.len()
-                && let Some(src) = self.auto_source(&self.params.spots[i])
             {
-                (self.params.spots[i].sx, self.params.spots[i].sy) = (src[0], src[1]);
+                if let Some(src) = self.auto_source(&self.params.spots[i]) {
+                    (self.params.spots[i].sx, self.params.spots[i].sy) = (src[0], src[1]);
+                }
                 self.spot_sel = Some(i);
             }
             self.heal_drag = None;
@@ -3379,9 +3354,9 @@ impl App {
         if resp.clicked()
             && let Some(pos) = resp.interact_pointer_pos()
         {
-            if let Some(i) = spot_hit(self, pos).or_else(|| source_hit(self, pos)) {
+            if let Some(i) = spot_at(under(self, pos)) {
                 self.spot_sel = Some(i); // select it to change its angle or mode
-            } else {
+            } else if on_photo(pos) {
                 let f = frame_at(self, pos);
                 let mut sp = self.new_spot(f, rad);
                 if sp.fill || sp.red_eye || sp.avoid {
@@ -3395,205 +3370,99 @@ impl App {
             }
         }
         if resp.secondary_clicked()
-            && let Some(pos) = resp.interact_pointer_pos()
-            && let Some(i) = spot_hit(self, pos)
+            && let Some(On::Spot(i) | On::Edge(i)) = resp.interact_pointer_pos().and_then(|p| under(self, p))
         {
             self.params.spots.remove(i);
             self.spot_sel = None;
         }
+        let hover = resp.hover_pos().filter(|_| self.heal_drag.is_none());
+        let on = hover.and_then(|p| under(self, p));
+        self.spot_over = spot_at(on);
         let pt = ui.painter_at(r);
-        let painting = matches!(self.heal_drag, Some(HealDrag::Paint(_)));
-        for (i, s) in self.params.spots.iter().enumerate() {
+        for (i, s) in self.params.spots.iter().enumerate().filter(|_| !hidden) {
             let sel = self.spot_sel == Some(i);
             let w = s.r * to_px;
             let target: Vec<Pos2> = s.points().map(|q| self.to_screen(r, q)).collect();
             // Avoid marks are amber (the warning hue): an area to keep out of, not one to change.
-            let col = if sel { ACCENT } else if s.avoid { WARN } else { Color32::WHITE };
+            let col = if s.avoid && !sel { WARN } else { Color32::WHITE };
             let wash = if s.avoid { WARN.gamma_multiply(0.22) } else { Color32::from_white_alpha(28) };
             if target.len() > 1 {
                 pt.add(egui::Shape::line(target.clone(), Stroke::new(w * 2.0, wash)));
             } else if s.avoid {
                 pt.circle_filled(target[0], w, wash);
             }
-            let dragging_this = matches!(self.heal_drag, Some(HealDrag::Paint(k)) if k == i);
-            if !dragging_this && !s.fill && !s.red_eye && !s.avoid {
+            let dragging_this = self.heal_drag == Some(HealDrag::Paint(i));
+            // Only the selected spot (or the one under the pointer) shows where it copies from: a roll scan can have a
+            // hundred spots, and all their sources and lines hid the photo.
+            if (sel || self.spot_over == Some(i)) && !dragging_this && !s.fill && !s.red_eye && !s.avoid {
                 let source: Vec<Pos2> = s.points().map(|q| self.to_screen(r, self.source_of(s, q))).collect();
-                pt.line_segment([target[0], source[0]], Stroke::new(1.0, Color32::from_white_alpha(90)));
+                let (a, b) = (target[0], source[0]);
+                let d = (b - a).normalized() * w.max(3.0);
+                if a.distance(b) > 2.0 * w.max(3.0) {
+                    pt.line_segment([a + d, b - d], Stroke::new(3.0, Color32::from_black_alpha(90)));
+                    pt.line_segment([a + d, b - d], Stroke::new(1.0, Color32::from_white_alpha(170)));
+                }
                 if source.len() > 1 {
                     pt.add(egui::Shape::line(source.clone(), Stroke::new(w * 2.0, Color32::from_white_alpha(14))));
                 }
-                pt.circle_stroke(source[0], w, Stroke::new(1.0, Color32::from_white_alpha(if sel { 200 } else { 110 })));
+                pt.circle_stroke(b, w.max(3.0), Stroke::new(3.0, Color32::from_black_alpha(90)));
+                pt.circle_stroke(b, w.max(3.0), Stroke::new(1.0, Color32::from_white_alpha(200)));
             }
-            pt.circle_stroke(target[0], w, Stroke::new(1.5, col));
-            if target.len() > 1 {
-                pt.circle_stroke(*target.last().unwrap(), w, Stroke::new(1.0, col));
-            }
-        }
-        if let Some(h) = resp.hover_pos() {
-            let over_source = !painting && source_hit(self, h).is_some();
-            if over_source {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::Move);
-            } else {
-                pt.circle_stroke(h, rad * to_px, Stroke::new(1.0, ACCENT));
+            // White on a dark edge, so the circle reads on snow and on night sky.
+            for q in [target[0], *target.last().unwrap()].iter().take(target.len().min(2)) {
+                pt.circle_stroke(*q, w.max(3.0), Stroke::new(if sel { 4.0 } else { 3.0 }, Color32::from_black_alpha(110)));
+                pt.circle_stroke(*q, w.max(3.0), Stroke::new(if sel { 2.0 } else { 1.0 }, col));
             }
         }
-    }
-
-    fn toggle_zoom(&mut self, center: [f32; 2]) {
-        self.zoom = if self.zoom.is_some() || self.photo.is_none() { None } else { Some(Zoom::at(center, 1.0, None)) };
-        if self.zoom.is_some() {
-            self.tool = Tool::None;
-            self.view = View::After;
-        }
-    }
-
-    /// Zoomed view: the preview scaled up straight away, then a sharp render of just the visible part of the
-    /// full-resolution photo once the view settles. Drag, scroll with two fingers, wheel or pinch.
-    fn zoom_view(&mut self, ui: &mut Ui, avail: Rect) {
-        let (Some(ph), Some(z)) = (&self.photo, &mut self.zoom) else { return };
-        let ppp = ui.ctx().pixels_per_point();
-        let now = ui.input(|i| i.time);
-        let p = Params { border: Default::default(), ..self.params.clone() };
-        let (ow, oh) = develop::output_size(ph.full.width(), ph.full.height(), &p);
-        let (owf, ohf) = (ow as f32, oh as f32);
-        let fit = (avail.width() * ppp / owf).min(avail.height() * ppp / ohf);
-        if let Some(f) = z.from_fit.take() {
-            z.scale = fit * f;
-        }
-        let resp = ui.interact(avail, ui.scope_id().with("zoom"), Sense::click_and_drag());
-        // Photo pixel under a screen position, and back.
-        let mut c = [z.center[0] * owf, z.center[1] * ohf];
-        if let Some(a) = z.anchor.take() {
-            let d = (a - avail.center()) * ppp / z.scale;
-            c = [c[0] - d.x, c[1] - d.y];
-        }
-        let (factor, pan, at) = view_gestures(ui, avail);
-        if factor != 1.0
-            && let Some(at) = at
-        {
-            let d = (at - avail.center()) * ppp;
-            let under = [c[0] + d.x / z.scale, c[1] + d.y / z.scale];
-            let ns = (z.scale * factor).clamp(fit, 16.0);
-            if ns <= fit * 1.001 && factor < 1.0 {
-                self.zoom = None;
-                return;
+        use egui::CursorIcon as C;
+        let icon = match (self.heal_drag, on) {
+            (Some(HealDrag::Move(..) | HealDrag::Source(..)), _) => Some(C::Grabbing),
+            (Some(HealDrag::Resize(i)), _) | (None, Some(On::Edge(i))) => {
+                let c = self.params.spots.get(i).map(|s| self.to_screen(r, [s.x, s.y])).unwrap_or(r.center());
+                let d = resp.hover_pos().or(resp.interact_pointer_pos()).unwrap_or(c) - c;
+                Some(if d.x.abs() > 2.0 * d.y.abs() { C::ResizeHorizontal } else if d.y.abs() > 2.0 * d.x.abs() { C::ResizeVertical } else if (d.x > 0.0) == (d.y > 0.0) { C::ResizeNwSe } else { C::ResizeNeSw })
             }
-            z.scale = ns;
-            c = [under[0] - d.x / ns, under[1] - d.y / ns];
-        }
-        let mut pan = pan;
-        if resp.dragged() {
-            pan += resp.drag_delta();
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-        }
-        c = [c[0] - pan.x * ppp / z.scale, c[1] - pan.y * ppp / z.scale];
-        // Keep the photo on screen: centred when it's smaller than the view.
-        let (vw, vh) = (avail.width() * ppp / z.scale, avail.height() * ppp / z.scale);
-        let keep = |c: f32, v: f32, o: f32| if v >= o { o / 2.0 } else { c.clamp(v / 2.0, o - v / 2.0) };
-        c = [keep(c[0], vw, owf), keep(c[1], vh, ohf)];
-        if factor != 1.0 || pan != Vec2::ZERO {
-            z.moved = now;
-        }
-        z.center = [c[0] / owf, c[1] / ohf];
-        if resp.double_clicked() {
-            self.zoom = None;
-            return;
-        }
-        let to_screen = |x: f32, y: f32| avail.center() + vec2(x - c[0], y - c[1]) * z.scale / ppp;
-        let painter = ui.painter_at(avail);
-        // 1. The preview, scaled: instant, if soft.
-        if let Some(t) = &self.tex {
-            let [cw, ch, ox, oy, ..] = self.view_map;
-            let [pw, phh] = self.photo_wh;
-            let uv = Rect::from_min_max(pos2(ox / cw, oy / ch), pos2((ox + pw) / cw, (oy + phh) / ch));
-            painter.image(t.id(), Rect::from_min_max(to_screen(0.0, 0.0), to_screen(owf, ohf)), uv, Color32::WHITE);
-        }
-        // 2. The sharp render on top, wherever it was made (it slides along while you move).
-        if let (Some(t), Some((sp, sw, _))) = (&z.tex, &z.shown)
-            && *sp == p
-        {
-            let r = Rect::from_min_max(to_screen(sw[0] as f32, sw[1] as f32), to_screen((sw[0] + sw[2]) as f32, (sw[1] + sw[3]) as f32));
-            painter.image(t.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-        }
-        // Sharp render needed? Only above the preview's own resolution.
-        let preview_scale = ph.preview.width() as f32 / ph.full.width() as f32;
-        let x0 = (c[0] - vw / 2.0).max(0.0).floor();
-        let y0 = (c[1] - vh / 2.0).max(0.0).floor();
-        let win = [x0 as u32, y0 as u32, ((c[0] + vw / 2.0).min(owf).ceil() - x0).max(1.0) as u32, ((c[1] + vh / 2.0).min(ohf).ceil() - y0).max(1.0) as u32];
-        let rscale = z.scale.min(1.0);
-        let settled = now - z.moved > 0.2 && !ui.input(|i| i.pointer.any_down());
-        let stale = z.shown.as_ref().is_none_or(|(sp, sw, ss)| *sp != p || *ss != rscale || sw[0] > win[0] || sw[1] > win[1] || sw[0] + sw[2] < win[0] + win[2] || sw[1] + sw[3] < win[1] + win[3]);
-        if z.scale > preview_scale * 1.05 && stale && !z.busy {
-            if settled {
-                z.busy = true;
-                let (full, tx, ctx) = (ph.full.clone(), self.tx.clone(), ui.ctx().clone());
-                let preview = (p.neg.enabled && p.neg.levels.is_none()).then(|| ph.preview.clone());
-                let cache = self.caches[2].clone();
-                std::thread::spawn(move || {
-                    let mut zp = p.clone();
-                    if let Some(pv) = preview {
-                        // A window can't be analysed on its own: use the whole frame's film base and levels.
-                        let (b, l) = negative::analyse(&develop::geometry(&pv, &zp), &zp.neg);
-                        (zp.neg.base, zp.neg.levels) = (Some(b), Some(l));
-                    }
-                    // The same window again (a setting changed while zoomed in) starts from the stages it kept.
-                    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
-                    let img = develop::render_cached(&full, &zp, 1.0, Some(win), &mut cache);
-                    let ci = if rscale < 1.0 { to_color_image(&load::fit(img, ((win[2].max(win[3]) as f32 * rscale).ceil() as u32).max(1))) } else { to_color_image(img) };
-                    drop(cache);
-                    let _ = tx.send(Msg::Zoomed(p, win, rscale, ci));
-                    ctx.request_repaint();
-                });
-            } else {
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
-            }
-        }
-        if !resp.dragged() && resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-        }
-    }
-
-    /// Set the rating and/or flag of a photo. The open photo changes through its settings (so undo covers it).
-    fn rate(&mut self, f: &Path, rating: Option<u8>, flag: Option<i8>, label: Option<u8>) {
-        self.cull.burst_undo = None;
-        if self.module == Module::Cull {
-            let text = match (rating, flag, label) {
-                (Some(0), ..) => "No stars".to_string(),
-                (Some(r), ..) => "★".repeat(r as usize),
-                (_, Some(1), _) => "Pick".into(),
-                (_, Some(-1), _) => "Reject".into(),
-                (_, Some(_), _) => "Flag cleared".into(),
-                (.., Some(l)) => ["Red", "Yellow", "Green", "Blue", "Purple"].get(l.saturating_sub(1) as usize).unwrap_or(&"Label").to_string(),
-                _ => String::new(),
-            };
-            self.cull.flash = Some((text, std::time::Instant::now()));
-        }
-        if let (Some(r), Some(e)) = (rating, self.search.get_mut(f)) {
-            e.rating = r;
-        }
-        let apply = |p: &mut Params| {
-            if let Some(r) = rating {
-                p.rating = r;
-            }
-            if let Some(fl) = flag {
-                p.flag = fl;
-            }
-            if let Some(l) = label {
-                p.label = if p.label == l { 0 } else { l }; // pressing a label again clears it
-            }
+            (None, Some(_)) => Some(C::Grab),
+            _ => None,
         };
-        if self.current.as_deref() == Some(f) {
-            apply(&mut self.params);
-            return;
+        if let Some(i) = icon {
+            ui.ctx().set_cursor_icon(i);
+        } else if let Some(h) = resp.hover_pos().or(resp.interact_pointer_pos()).filter(|p| on_photo(*p)) {
+            // The brush as it will land.
+            pt.circle_stroke(h, rad * to_px, Stroke::new(3.0, Color32::from_black_alpha(110)));
+            pt.circle_stroke(h, rad * to_px, Stroke::new(1.0, Color32::WHITE));
+            ui.ctx().set_cursor_icon(C::Crosshair);
         }
-        let mut p = params_for(f);
-        apply(&mut p);
-        match write_params(f, &p) {
-            Ok(()) => {
-                self.meta.insert(f.to_path_buf(), Meta::of(&p));
+    }
+
+    /// Set the rating, flag and/or label of a photo; undo in Library and Cull (`undo_marks`) takes it back.
+    fn rate(&mut self, f: &Path, rating: Option<u8>, flag: Option<i8>, label: Option<u8>) {
+        if self.module == Module::Cull && self.cull.end {
+            return; // past the last frame: none is on screen
+        }
+        let marks = self.set_marks(f, |m| {
+            m.rating = rating.unwrap_or(m.rating);
+            m.flag = flag.unwrap_or(m.flag);
+            if let Some(l) = label {
+                m.label = if m.label == l { 0 } else { l }; // pressing a label again clears it
             }
-            Err(e) => self.status = format!("Could not save rating: {e}"),
+        });
+        let Some((was, now)) = marks else { return };
+        if !matches!(self.module, Module::Library | Module::Cull) {
+            return; // Develop has its own undo
         }
+        let text = match (rating, flag, label) {
+            (Some(0), ..) => "No stars".to_string(),
+            (Some(r), ..) => "★".repeat(r as usize),
+            (_, Some(1), _) => "Pick".into(),
+            (_, Some(-1), _) => "Reject".into(),
+            (_, Some(_), _) => "Flag cleared".into(),
+            (.., Some(_)) if now.label == 0 => "Label cleared".into(),
+            (.., Some(l)) => ["Red", "Yellow", "Green", "Blue", "Purple"].get(l.saturating_sub(1) as usize).unwrap_or(&"Label").to_string(),
+            _ => String::new(),
+        };
+        let clears = rating == Some(0) || flag == Some(0) || (label.is_some() && now.label == 0);
+        self.marked_frame(f, was, now, text, clears);
     }
 
     /// Web gallery of the selected photos (or all shown), in a new folder inside one the user picks.
@@ -3642,405 +3511,6 @@ impl App {
                 Err(e) => format!("Contact sheet failed: {e}"),
             }));
         });
-    }
-
-    // ---------- culling ----------
-
-    /// Ask for a photo's culling image (fast embedded preview, focus map and raw statistics), off the UI thread.
-    fn request_cull(&mut self, ctx: &egui::Context, f: &Path) {
-        if self.cull.cache.contains_key(f) || self.cull.failed.contains(f) || !self.cull.pending.insert(f.to_path_buf()) {
-            return;
-        }
-        let (f, tx, ctx2, wanted) = (f.to_path_buf(), self.tx.clone(), ctx.clone(), self.cull.wanted.clone());
-        std::thread::spawn(move || {
-            let _one = DECODE.lock().unwrap_or_else(|e| e.into_inner());
-            if !wanted.lock().is_ok_and(|w| w.contains(&f)) {
-                let _ = tx.send(Msg::Cull(f, None, true)); // stepped past it while it waited
-                return;
-            }
-            let data = (|| {
-                let (img, toned) = load::load_quick_toned(&f, 2560).ok()?;
-                let mut p = Params { border: Default::default(), ..params_for(&f) };
-                if toned {
-                    p.cam_curve.clear(); // the camera's JPEG already has it
-                }
-                let out = develop::render(&img, &p, 0.3);
-                let raw = load::raw_stats(&f);
-                let (bins, clipped) = match &raw {
-                    Some(r) => (r.bins, r.clipped),
-                    None => {
-                        let n = out.len() as f32 / 3.0;
-                        let c = [0, 1, 2].map(|k| out.pixels().filter(|p| p.0[k] >= 0.998).count() as f32 / n * 100.0);
-                        (histogram_bins(&out), c)
-                    }
-                };
-                Some(CullData { focus: focus_map(&out), sharp: crate::sharp::score(&img), img: to_color_image(&out), bins, clipped, raw: raw.is_some() })
-            })();
-            let _ = tx.send(Msg::Cull(f, data, false));
-            ctx2.request_repaint();
-        });
-    }
-
-    /// Score frames for sharpness in the background (the fast embedded preview of each), a few at a time.
-    fn score_frames(&mut self, ctx: &egui::Context, files: Vec<PathBuf>) {
-        let files: Vec<PathBuf> = files.into_iter().filter(|f| !self.cull.sharp.contains_key(f) && !self.cull.unscored.contains(f) && self.cull.scoring.insert(f.clone())).collect();
-        if files.is_empty() {
-            return;
-        }
-        let (tx, ctx) = (self.tx.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            crate::sharp::score_files(&files, &|f, v| {
-                let _ = tx.send(Msg::Sharp(f, v));
-                ctx.request_repaint();
-            });
-        });
-    }
-
-    /// Pick the sharpest of each burst: find the bursts, score their frames, then flag (see `pick_sharpest_now`).
-    fn pick_sharpest(&mut self, ctx: &egui::Context) {
-        let key = (self.thumb_gen.load(std::sync::atomic::Ordering::Relaxed), self.files.len());
-        if self.bursts_key == Some(key) && !self.bursts.is_empty() {
-            let _ = self.tx.send(Msg::PickBursts(self.bursts.clone()));
-            return;
-        }
-        self.status = "Looking for bursts…".into();
-        let (files, tx, ctx) = (self.files.clone(), self.tx.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            let _ = tx.send(Msg::PickBursts(crate::bursts::find(&files)));
-            ctx.request_repaint();
-        });
-    }
-
-    /// Flag the sharpest frame of each burst as a pick and the others as rejects. Frames already rated, picked
-    /// or rejected keep what they have.
-    fn pick_sharpest_now(&mut self) {
-        let Some(groups) = self.cull.pick_groups.take() else { return };
-        if groups.is_empty() {
-            self.status = "No bursts found in this folder".into();
-            return;
-        }
-        let (mut picked, mut rejected) = (0, 0);
-        let mut undo: Vec<(PathBuf, i8)> = vec![];
-        for g in &groups {
-            // Flags and stars as saved: `meta` only holds photos whose thumbnails have loaded.
-            let state: std::collections::HashMap<PathBuf, (i8, u8)> = g.iter().map(|f| {
-                let m = if self.current.as_ref() == Some(f) { Some(Meta::of(&self.params)) } else { self.meta.get(f).copied().or_else(|| read_params(f).map(|p| Meta::of(&p))) };
-                (f.clone(), m.map_or((0, 0), |m| (m.flag, m.rating)))
-            }).collect();
-            for (f, flag) in crate::sharp::plan(g, &self.cull.sharp, |f| state[f]) {
-                undo.push((f.clone(), state[&f].0));
-                self.rate(&f, None, Some(flag), None);
-                if flag > 0 { picked += 1 } else { rejected += 1 }
-            }
-        }
-        self.cull.flash = Some((format!("Picked {picked} \u{b7} rejected {rejected}"), std::time::Instant::now()));
-        self.status = format!("{} burst{}: picked {picked} sharpest, marked {rejected} as rejects. Nothing is deleted; Ctrl+Z puts every flag back.", groups.len(), if groups.len() == 1 { "" } else { "s" });
-        self.cull.burst_undo = (!undo.is_empty()).then_some(undo);
-    }
-
-    /// Put back the flags the last Pick the sharpest changed, in one step.
-    fn undo_bursts(&mut self) {
-        let Some(undo) = self.cull.burst_undo.take() else { return };
-        for (f, flag) in &undo {
-            self.rate(f, None, Some(*flag), None);
-        }
-        self.cull.flash = Some(("Burst picks undone".into(), std::time::Instant::now()));
-        self.status = format!("Put back the flags on {} frame{}", undo.len(), if undo.len() == 1 { "" } else { "s" });
-    }
-
-    /// Where a frame ranks for sharpness: in its burst when it's in one, else against the scored frames shown.
-    fn sharp_rank(&self, f: &PathBuf) -> Option<String> {
-        let v = *self.cull.sharp.get(f)?;
-        let burst = self.burst_of.get(f).and_then(|k| self.bursts.get(*k)).or_else(|| self.cull.groups.iter().find(|g| g.contains(f)));
-        if let Some(g) = burst {
-            let scored: Vec<u8> = g.iter().filter_map(|x| self.cull.sharp.get(x).copied()).collect();
-            if scored.len() >= 2 {
-                let rank = scored.iter().filter(|s| **s > v).count() + 1;
-                return Some(if rank == 1 { format!("Sharpest of {} in burst", scored.len()) } else { format!("{} of {} in burst", ordinal(rank), scored.len()) });
-            }
-        }
-        let vis = self.lib_visible();
-        let scored: Vec<u8> = vis.iter().filter_map(|x| self.cull.sharp.get(x).copied()).collect();
-        if scored.len() < 3 {
-            return None;
-        }
-        let (n, below) = (scored.len(), scored.iter().filter(|s| **s < v).count());
-        Some(if below + 1 == n { format!("Sharpest of the {n} shown") } else if below == 0 && scored.iter().any(|s| *s > v) { format!("Softest of the {n} shown") } else { format!("Sharper than {}% of the {n} shown", below * 100 / (n - 1)) })
-    }
-
-    fn cull_view(&mut self, ui: &mut Ui) {
-        let vis = self.lib_visible();
-        if self.lib_sel.as_ref().is_none_or(|s| !vis.contains(s)) {
-            self.lib_sel = vis.first().cloned();
-        }
-        let Some(sel) = self.lib_sel.clone() else {
-            ui.centered_and_justified(|ui| ui.label(RichText::new("No frames to cull").color(TEXT3)));
-            return;
-        };
-        let i = vis.iter().position(|f| *f == sel).unwrap_or(0);
-        // The one shown, the next two and the previous, so stepping through is instant.
-        let ctx = ui.ctx().clone();
-        if let Ok(mut w) = self.cull.wanted.lock() {
-            *w = [i, i + 1, i.wrapping_sub(1), i + 2].iter().filter_map(|j| vis.get(*j).cloned()).collect();
-        }
-        for j in [i, i + 1, i.wrapping_sub(1), i + 2] {
-            if let Some(f) = vis.get(j) {
-                self.request_cull(&ctx, f);
-            }
-        }
-        // Keep the cache small: only photos near the selection.
-        let near: Vec<PathBuf> = vis.iter().skip(i.saturating_sub(4)).take(10).cloned().collect();
-        self.cull.cache.retain(|k, _| near.contains(k));
-
-        let avail = ui.available_rect_before_wrap().shrink(16.0);
-        let shown: Vec<PathBuf> = if self.cull.compare { vis.iter().skip(i).take(2).cloned().collect() } else { vec![sel.clone()] };
-        let n = shown.len().max(1) as f32;
-        let slot_w = (avail.width() - 12.0 * (n - 1.0)) / n;
-        for (k, f) in shown.iter().enumerate() {
-            let slot = Rect::from_min_size(pos2(avail.left() + k as f32 * (slot_w + 12.0), avail.top()), vec2(slot_w, avail.height() - 30.0));
-            let Some(c) = self.cull.cache.get(f) else {
-                if self.cull.failed.contains(f) {
-                    ui.put(slot, egui::Label::new(RichText::new(format!("Can't open {}", f.file_name().unwrap_or_default().to_string_lossy())).color(TEXT2)));
-                } else {
-                    ui.put(slot, egui::Spinner::new());
-                }
-                continue;
-            };
-            let s = c.tex.size_vec2();
-            let r = Rect::from_center_size(slot.center(), s * (slot.width() / s.x).min(slot.height() / s.y));
-            egui::Image::new(&c.tex).corner_radius(2).paint_at(ui, r);
-            if self.cull.focus {
-                egui::Image::new(&c.focus).paint_at(ui, r);
-            }
-            if self.cull.compare && *f == sel {
-                ui.painter().rect_stroke(r.expand(3.0), 4.0, Stroke::new(2.0, ACCENT), egui::StrokeKind::Outside);
-            }
-            let resp = ui.interact(r, ui.scope_id().with(("cull", k)), Sense::click());
-            if resp.clicked() {
-                self.lib_sel = Some(f.clone());
-            }
-            if resp.double_clicked() {
-                self.module = Module::Develop;
-                self.select(ui.ctx(), f.clone());
-            }
-            // Name, stars, flag and label under the photo.
-            let m = self.meta.get(f).copied().unwrap_or_default();
-            let y = r.bottom() + 16.0;
-            let name = f.file_name().unwrap_or_default().to_string_lossy().to_string();
-            let nr = ui.painter().text(pos2(r.left(), y), Align2::LEFT_CENTER, name, FontId::proportional(12.5), if m.flag < 0 { TEXT3 } else { TEXT });
-            if let Some(v) = self.cull.sharp.get(f) {
-                let soft = self.cull.skip_soft && (*v as f32) < self.cull.soft_below();
-                // No colour for soft: the word says it (and reads for colour-blind users too).
-                ui.painter().text(pos2(nr.right() + 12.0, y), Align2::LEFT_CENTER, if soft { format!("sharpness {v} \u{b7} soft") } else { format!("sharpness {v}") }, FontId::monospace(11.5), if soft { TEXT3 } else { TEXT2 });
-            }
-            let mut x = r.right();
-            if m.label > 0 {
-                ui.painter().circle_filled(pos2(x - 6.0, y), 6.0, LABEL_COLORS[(m.label - 1).min(4) as usize]);
-                x -= 22.0;
-            }
-            // Pick or reject in the same filled form as the panel's buttons, so the state reads at a glance.
-            if m.flag != 0 {
-                let t = if m.flag > 0 { "Pick" } else { "Reject" };
-                let g = ui.painter().layout_no_wrap(t.into(), FontId::new(12.5, semi()), INK);
-                let b = Rect::from_min_max(pos2(x - g.size().x - 16.0, y - 11.0), pos2(x, y + 11.0));
-                ui.painter().rect_filled(b, 3.0, if m.flag > 0 { BONE } else { REJECT });
-                ui.painter().galley(b.center() - g.size() / 2.0, g, INK);
-                x = b.left() - 14.0;
-            }
-            if self.cull.compare {
-                // Two photos side by side: each needs its own stars. All five, empty ones dim, so unrated shows.
-                let (sr, first) = (7.0, x - 4.0 * 7.0 * 2.4 - 7.0);
-                paint_stars(ui.painter(), pos2(first, y), 5, sr, BTN_BORDER);
-                paint_stars(ui.painter(), pos2(first, y), m.rating, sr, ACCENT);
-            } else {
-                // One photo: its stars are in the panel, so here is how far through the roll you are.
-                let rated = vis.iter().filter(|f| self.meta.get(*f).is_some_and(|m| m.rating > 0 || m.flag != 0)).count();
-                let line = format!("{} of {} · {rated} rated", i + 1, vis.len());
-                ui.painter().text(pos2(x, y), Align2::RIGHT_CENTER, line, FontId::monospace(11.5), TEXT2);
-            }
-            // What the key just did, large on the photo, fading out over a second.
-            if *f == sel
-                && let Some((text, t0)) = &self.cull.flash
-            {
-                let age = t0.elapsed().as_secs_f32();
-                if age < 1.0 {
-                    let a = (1.0 - (age - 0.5).max(0.0) * 2.0).clamp(0.0, 1.0);
-                    let stars = text.chars().filter(|c| *c == '★').count();
-                    let fill = Color32::from_rgba_unmultiplied(20, 20, 22, (210.0 * a) as u8);
-                    if stars > 0 {
-                        // Drawn, not typed: the brand fonts have no star.
-                        let b = Rect::from_center_size(r.center(), vec2(stars as f32 * 34.0 + 30.0, 64.0));
-                        ui.painter().rect_filled(b, 8.0, fill);
-                        paint_stars(ui.painter(), pos2(b.left() + 32.0, b.center().y), stars as u8, 14.0, BONE.gamma_multiply(a));
-                    } else {
-                        let g = ui.painter().layout_no_wrap(text.clone(), FontId::new(34.0, semi()), BONE.gamma_multiply(a));
-                        let b = Rect::from_center_size(r.center(), g.size() + vec2(40.0, 20.0));
-                        ui.painter().rect_filled(b, 8.0, fill);
-                        ui.painter().galley(b.center() - g.size() / 2.0, g, BONE);
-                    }
-                    ui.ctx().request_repaint();
-                }
-            }
-        }
-        ui.allocate_rect(avail, Sense::hover());
-    }
-
-    /// Cull's sharpness tools: this frame's score, skipping soft frames, and picking the sharpest of each burst.
-    fn sharpness_block(&mut self, ui: &mut Ui) {
-        ui.label(caps("Sharpness"));
-        let sel = self.lib_sel.clone();
-        let score = sel.as_ref().and_then(|f| self.cull.sharp.get(f)).copied();
-        // Lead with where the frame ranks; the raw score only means something next to others.
-        let rank = sel.as_ref().and_then(|f| self.sharp_rank(f));
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(rank.unwrap_or_else(|| if score.is_some() { "This frame".into() } else { "Not scored yet".into() })).size(12.5));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new(score.map(|v| v.to_string()).unwrap_or("\u{2014}".into())).monospace().size(11.5).color(TEXT3))
-                    .on_hover_text("Edge strength for the picture's contrast, 0–100. Compare frames of the same scene, not across scenes.");
-            });
-        });
-        // The bar shows this frame's score. With Skip soft frames on, its mark is the threshold: drag it.
-        let skip = self.cull.skip_soft;
-        let (hit, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), if skip { Sense::click_and_drag() } else { Sense::hover() });
-        let bar = Rect::from_center_size(hit.center(), vec2(hit.width(), 6.0));
-        ui.painter().rect_filled(bar, 3.0, hex(0x3A3A40));
-        if let Some(v) = score {
-            let x = bar.left() + bar.width() * v as f32 / 100.0;
-            let soft = skip && (v as f32) < self.cull.soft_below();
-            ui.painter().rect_filled(Rect::from_min_max(bar.min, pos2(x, bar.bottom())), 3.0, if soft { TEXT3 } else { BONE });
-        }
-        if skip {
-            if (resp.dragged() || resp.clicked()) && let Some(p) = resp.interact_pointer_pos() {
-                self.cull.soft_below = Some(((p.x - bar.left()) / bar.width() * 100.0).clamp(0.0, 100.0).round());
-            }
-            let t = bar.left() + bar.width() * self.cull.soft_below() / 100.0;
-            let hot = resp.hovered() || resp.dragged();
-            ui.painter().line_segment([pos2(t, hit.top()), pos2(t, hit.bottom())], Stroke::new(if hot { 2.5 } else { 1.5 }, TEXT));
-            ui.painter().circle_filled(pos2(t, hit.top() + 2.0), if hot { 4.5 } else { 3.5 }, TEXT);
-            if hot {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-            }
-        }
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Skip soft frames").size(12.5));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| switch(ui, &mut self.cull.skip_soft));
-        });
-        let vis = self.lib_visible();
-        if self.cull.skip_soft {
-            // Every frame, so a folder opened later is scored too; frames already scored or tried are skipped.
-            self.score_frames(ui.ctx(), vis.clone());
-            let scored = vis.iter().filter(|f| self.cull.sharp.contains_key(*f)).count();
-            let soft = vis.iter().filter(|f| self.cull.sharp.get(*f).is_some_and(|v| (*v as f32) < self.cull.soft_below())).count();
-            let line = if scored < vis.len() && !self.cull.scoring.is_empty() {
-                format!("Scoring {scored} of {}…", vis.len())
-            } else {
-                format!("Skips below {:.0}: arrow keys step over {soft} soft frame{} of {}. Drag the mark to change it.", self.cull.soft_below(), if soft == 1 { "" } else { "s" }, vis.len())
-            };
-            ui.label(RichText::new(line).size(11.0).color(TEXT3));
-        } else {
-            ui.label(RichText::new("Arrow keys step over frames scored below a mark you set on the bar.").size(11.0).color(TEXT3));
-        }
-        ui.add_space(6.0);
-        let busy = self.cull.pick_groups.is_some();
-        if ui.add_enabled(!busy, egui::Button::new(if busy { "Scoring bursts\u{2026}" } else { "Pick the sharpest of each burst" }).min_size(vec2(ui.available_width(), 32.0)))
-            .on_hover_text("Finds bursts and near-duplicates, picks the sharpest frame of each and marks the others as rejects. Frames you already rated or flagged are left alone, and nothing is deleted.")
-            .clicked()
-        {
-            self.pick_sharpest(ui.ctx());
-        }
-        if self.cull.burst_undo.is_some() && ui.add(egui::Button::new("Undo burst picks").min_size(vec2(ui.available_width(), 28.0))).on_hover_text("Put back every flag the last run changed (Ctrl+Z)").clicked() {
-            self.undo_bursts();
-        }
-        ui.add_space(14.0);
-    }
-
-    fn cull_panel(&mut self, ui: &mut Ui) {
-        let sel = self.lib_sel.clone();
-        let k = |id: &str| keys::display(self.keymap.key(id));
-        let (pick_key, reject_key, nav) = (k("pick"), k("reject"), format!("{} {}", k("next"), k("prev")));
-        // Cull's one question is keep or not, so the answer comes first, each control with its key.
-        if let Some(f) = sel.clone() {
-            let m = self.meta.get(&f).copied().unwrap_or_default();
-            ui.label(caps("Rating"));
-            ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                let (r, resp) = ui.allocate_exact_size(vec2(5.0 * 30.0, 30.0), Sense::click());
-                let hover = resp.hover_pos().map(|p| (((p.x - r.left()) / 30.0) as u8 + 1).min(5));
-                let first = pos2(r.left() + 15.0, r.center().y);
-                for i in 0..5u8 {
-                    let lit = i < hover.unwrap_or(m.rating);
-                    paint_stars(ui.painter(), first + vec2(i as f32 * 30.0, 0.0), 1, 10.0, if lit { if hover.is_some() { TEXT2 } else { ACCENT } } else { BTN_BORDER });
-                }
-                if resp.on_hover_text("Click a star, or press 0–5").clicked()
-                    && let Some(n) = hover
-                {
-                    self.rate(&f, Some(if n == m.rating { 0 } else { n }), None, None);
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(RichText::new("0–5").monospace().size(11.0).color(TEXT3)));
-            });
-            ui.add_space(4.0);
-            ui.columns(2, |c| {
-                for (i, (flag, name, key)) in [(1i8, "Pick", &pick_key), (-1, "Reject", &reject_key)].into_iter().enumerate() {
-                    let on = m.flag == flag;
-                    let b = egui::Button::new(RichText::new(format!("{name}   {key}")).color(if on { INK } else { TEXT }))
-                        .fill(if on { if flag > 0 { BONE } else { REJECT } } else { Color32::TRANSPARENT })
-                        .stroke(Stroke::new(1.0, if on { Color32::TRANSPARENT } else { BTN_BORDER }))
-                        .min_size(vec2(c[i].available_width(), 32.0));
-                    if c[i].add(b).clicked() {
-                        self.rate(&f, None, Some(if on { 0 } else { flag }), None);
-                    }
-                }
-            });
-            ui.add_space(16.0);
-        }
-        let c = sel.as_ref().and_then(|f| self.cull.cache.get(f));
-        ui.label(caps(if c.is_some_and(|c| c.raw) { "Raw histogram" } else { "Histogram" }));
-        ui.add_space(4.0);
-        if let Some(c) = c {
-            histogram(ui, &c.bins);
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Clipped").size(12.0).color(TEXT3));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    for (k, n) in ["B", "G", "R"].iter().enumerate() {
-                        let v = c.clipped[2 - k];
-                        ui.label(RichText::new(format!("{n} {v:.2}%")).monospace().size(11.5).color(if v > 0.5 { hex(0xE5484D) } else { TEXT2 }));
-                    }
-                });
-            });
-            ui.label(RichText::new(if c.raw { "From the sensor data, so it shows what can still be recovered." } else { "From the picture as rendered." }).size(11.0).color(TEXT3));
-        } else {
-            ui.add_space(72.0);
-        }
-        ui.add_space(14.0);
-        ui.label(caps("View"));
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Focus check").size(12.5));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| switch(ui, &mut self.cull.focus));
-        });
-        ui.label(RichText::new("Green marks the sharpest edges. No green on the subject means it missed focus.").size(11.0).color(TEXT3));
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Compare with next").size(12.5));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| switch(ui, &mut self.cull.compare));
-        });
-        ui.add_space(14.0);
-        self.sharpness_block(ui);
-        ui.label(RichText::new(format!("{nav} next / previous. Press ? for every key.")).size(11.5).color(TEXT3));
-        let rejects = self.meta.values().filter(|m| m.flag < 0).count();
-        // Only offered when there is something to move. It moves files on disk, so it gets its own section
-        // at the foot of the panel, away from the flag-only actions.
-        if rejects > 0 {
-            ui.add_space(22.0);
-            ui.separator();
-            ui.add_space(8.0);
-            ui.label(caps("Files"));
-            ui.label(RichText::new(format!("Moves {rejects} rejected file{} and their settings into a _rejects folder next to this roll. Nothing is deleted.", if rejects == 1 { "" } else { "s" })).size(11.0).color(TEXT3));
-            ui.add_space(4.0);
-            if ui.add(egui::Button::new(format!("Move {rejects} reject{} to _rejects", if rejects == 1 { "" } else { "s" })).min_size(vec2(ui.available_width(), 32.0))).clicked() {
-                self.move_rejects(ui.ctx());
-            }
-        }
     }
 
     // ---------- chrome ----------
@@ -4126,7 +3596,22 @@ impl App {
             let mut i = order.iter().position(|v| *v == self.view).unwrap_or(0);
             // A darkroom view replaces the canvas, so the view buttons do nothing while one is open.
             let darkroom = self.darkroom_view();
-            ui.add_enabled_ui(darkroom == 0, |ui| segmented(ui, &mut i, labels));
+            // In a small window the views fold into a menu, so the tools and the zoom level keep their room (they
+            // used to be drawn over each other).
+            let narrow = ui.available_width() < 640.0;
+            ui.add_enabled_ui(darkroom == 0, |ui| if narrow {
+                egui::ComboBox::from_id_salt("view").width(74.0).selected_text(labels[i]).show_ui(ui, |ui| {
+                    for (k, l) in labels.iter().enumerate() {
+                        pick(ui, &mut i, k, *l);
+                    }
+                }).response.on_hover_text("What the canvas shows");
+            } else {
+                segmented(ui, &mut i, labels);
+            });
+            if narrow {
+                ui.spacing_mut().button_padding.x = 6.0;
+                ui.spacing_mut().item_spacing.x = 4.0;
+            }
             self.view = order[i];
             // Groups: views | tools ... zoom & paper. Copy, paste and reset live under the settings panel.
             let divider = |ui: &mut Ui| {
@@ -4165,26 +3650,11 @@ impl App {
             }
             if !neg {
                 divider(ui);
-                for (t, name, tip) in [(Tool::Crop, "Crop", "Drag the corners, or drag inside to move"), (Tool::Heal, "Heal", "Click a spot to heal it. Right-click a circle to remove it"),
-                                       (Tool::Mask, "Mask", "Adjust part of the photo with gradients, circles, painting, or brightness and colour ranges"), (Tool::Sample, "Sample", "Click to pin a colour readout (up to 8). Right-click one to remove it"),
+                for (t, name, tip) in [(Tool::Crop, "Crop", "Crop and straighten. Drag the frame's edges, or outside it to turn the photo"), (Tool::Heal, "Heal", "Click a spot to heal it, or paint over it"),
+                                       (Tool::Mask, "Mask", "Adjust part of the photo with gradients, circles, painting, or brightness and colour ranges"), (Tool::Sample, "Sample", "Pin colour readouts on the photo"),
                                        (Tool::Target, "Target", "Drag up or down on the photo to change the colour or tone under the pointer")] {
                     if ghost(ui, name, self.tool == t).on_hover_text(tip).clicked() {
-                        self.tool = if self.tool == t { Tool::None } else { t };
-                        self.view = View::After;
-                        self.zoom = None;
-                        // Open the matching panel section.
-                        match self.tool { Tool::Crop => self.open[6] = true, Tool::Heal => self.open[10] = true, Tool::Mask => self.open[11] = true, Tool::Target => self.open[if self.target_mode == 0 { 1 } else { 2 }] = true, Tool::None | Tool::Sample | Tool::Chart => {} }
-                    }
-                }
-                if self.tool == Tool::Target {
-                    ui.add_space(6.0);
-                    let was = self.target_mode;
-                    segmented(ui, &mut self.target_mode, &["Curve", "Hue", "Sat", "Lum"]);
-                    if self.target_mode != was {
-                        self.open[if self.target_mode == 0 { 1 } else { 2 }] = true;
-                        if self.target_mode > 0 {
-                            self.mixer_tab = self.target_mode - 1;
-                        }
+                        self.use_tool(t);
                     }
                 }
             }
@@ -4194,13 +3664,14 @@ impl App {
                     let names: Vec<&str> = std::iter::once("Screen").chain(crate::output::PROOF_PAPERS.iter().map(|p| p.0)).collect();
                     let printer_name = self.printer.as_ref().map(|p| p.name.clone());
                     let shown = match (self.proof, &printer_name) {
+                        _ if narrow => "Proof".to_string(),
                         (0, _) => "Proof off".to_string(),
                         (k, Some(n)) if k > papers => format!("Proof · {n}"),
                         (k, _) => format!("Proof · {}", names[k.min(papers)]),
                     };
                     let before = (self.proof, self.colour.perceptual, self.colour.paper);
                     let mut load = false;
-                    egui::ComboBox::from_id_salt("proof").width(110.0).selected_text(shown).show_ui(ui, |ui| {
+                    egui::ComboBox::from_id_salt("proof").width(if narrow { 56.0 } else { 110.0 }).selected_text(shown).show_ui(ui, |ui| {
                         for (k, n) in names.iter().enumerate() {
                             pick(ui, &mut self.proof, k, *n);
                         }
@@ -4230,17 +3701,13 @@ impl App {
                     }
                     if before != (self.proof, self.colour.perceptual, self.colour.paper) {
                         self.rendered = None;
+                        if let Some(z) = &mut self.zoom {
+                            z.stale();
+                        }
                     }
                 }
-                if let Some(t) = &self.tex
-                    && self.photo.is_some()
-                    && self.darkroom_view() == 0
-                {
-                    let pct = self.shown_w / (t.size()[0] as f32 / self.tex_scale) * 100.0 * ui.ctx().pixels_per_point();
-                    let label = match &self.zoom { Some(z) if z.from_fit.is_none() => format!("{:.0}%", z.scale * 100.0), Some(_) => "…".into(), None => format!("Fit {pct:.0}%") };
-                    if ghost(ui, &label, self.zoom.is_some()).on_hover_text("Press Z or double-click the photo for a 100% view. Zoom with the mouse wheel or a pinch, and move around by dragging or scrolling with two fingers").clicked() {
-                        self.toggle_zoom([0.5, 0.5]);
-                    }
+                if self.tex.is_some() && self.photo.is_some() && self.darkroom_view() == 0 {
+                    self.zoom_menu(ui);
                 }
             });
         });
@@ -4250,38 +3717,44 @@ impl App {
         let mut open = None;
         let (size, gap) = (vec2(93.0, 62.0), 6.0);
         let step = size.x + gap;
-        let here = if self.module == Module::Cull { self.lib_sel.clone() } else { self.current.clone() };
-        let here_i = here.as_ref().and_then(|h| self.files.iter().position(|f| f == h));
-        // Bring the current frame into view when it changes (stepping with the arrow keys).
+        let cull = self.module == Module::Cull;
+        // Cull goes through the frames its filter shows, so its strip holds the same ones.
+        let frames: Arc<Vec<PathBuf>> = if cull { self.cull.frames.clone() } else { Arc::new(std::mem::take(&mut self.files)) };
+        let here = if cull { self.lib_sel.clone() } else { self.current.clone() };
+        let here_i = here.as_ref().and_then(|h| frames.iter().position(|f| f == h));
+        let chosen = self.lib_multi.len() >= 2;
+        // Bring the current frame into view when it changes (stepping with the arrow keys), with the frame after it, so
+        // you see what comes next.
         let id = ui.scope_id().with("strip_here");
         let moved = ui.data(|d| d.get_temp::<Option<usize>>(id)) != Some(here_i);
         ui.data_mut(|d| d.insert_temp(id, here_i));
+        // A mouse wheel scrolls the strip too, not only sideways scrolling.
+        ui.style_mut().always_scroll_the_only_direction = true;
         let mut area = egui::ScrollArea::horizontal().auto_shrink([false, true]);
         if moved && let Some(i) = here_i {
             let w = ui.available_width();
             let (x, visible) = (i as f32 * step, ui.data(|d| d.get_temp::<f32>(id.with("x"))).unwrap_or(0.0));
-            if x < visible || x + size.x > visible + w {
+            if x - step < visible || x + size.x + step > visible + w {
                 area = area.horizontal_scroll_offset((x - (w - size.x) / 2.0).max(0.0));
             }
         }
         // Only the frames in view are drawn: a roll of thousands would otherwise touch (and reload) every thumbnail
         // each frame, far more than the texture budget holds.
         let out = area.show_viewport(ui, |ui, vp| {
-            let n = self.files.len();
+            let n = frames.len();
             let h = ui.available_height();
             ui.set_min_size(vec2((n as f32 * step - gap).max(0.0), h));
             let origin = pos2(ui.max_rect().left(), ui.max_rect().top() + ((h - size.y) / 2.0).max(0.0));
             let first = (vp.min.x / step).floor().max(0.0) as usize;
             let last = ((vp.max.x / step).ceil().max(0.0) as usize + 1).min(n);
             for i in first..last {
-                let f = &self.files[i];
+                let f = &frames[i];
                 let rect = Rect::from_min_size(origin + vec2(i as f32 * step, 0.0), size);
                 let r = ui.interact(rect, ui.scope_id().with(("strip", i)), Sense::click());
-                match self.thumb(f) {
-                    Some(t) => egui::Image::new(t).uv(cover_uv(t, 1.5)).corner_radius(3).paint_at(ui, rect),
-                    None => {
-                        ui.painter().rect_filled(rect, 3.0, CARD);
-                    }
+                // The whole frame, as in the Library: an upright photo used to show only its middle.
+                ui.painter().rect_filled(rect, 3.0, CARD);
+                if let Some(t) = self.thumb(f) {
+                    egui::Image::new(t).paint_at(ui, fit_rect(t, rect));
                 }
                 // Marks, so a culled roll reads at a glance: stars, label dot, rejects dimmed.
                 let m = self.meta.get(f).copied().unwrap_or_default();
@@ -4307,203 +3780,70 @@ impl App {
                 }
                 if Some(i) == here_i {
                     ui.painter().rect_stroke(rect.expand(2.0), 4.0, Stroke::new(2.0, ACCENT), egui::StrokeKind::Outside);
+                } else if chosen && self.lib_multi.contains(f) {
+                    // Chosen along with the open one: the same ring, thinner.
+                    ui.painter().rect_stroke(rect.expand(1.0), 4.0, Stroke::new(1.0, ACCENT), egui::StrokeKind::Outside);
                 } else if r.hovered() {
                     ui.painter().rect_stroke(rect.expand(1.0), 4.0, Stroke::new(1.0, hex(0x55555C)), egui::StrokeKind::Outside);
                 }
                 if r.clicked() {
-                    open = Some(f.clone());
+                    open = Some(i);
                 }
+                r.on_hover_text_at_pointer(f.file_name().unwrap_or_default().to_string_lossy());
             }
         });
         ui.data_mut(|d| d.insert_temp(id.with("x"), out.state.clamped_offset().x));
-        if let Some(f) = open {
-            if self.module == Module::Cull {
+        let picked = open.map(|i| frames[i].clone());
+        if cull {
+            if let Some(f) = picked {
                 self.lib_sel = Some(f);
-            } else {
-                self.select(ui.ctx(), f);
+                self.cull.end = false;
             }
+            return;
+        }
+        self.files = Arc::try_unwrap(frames).unwrap_or_else(|a| (*a).clone());
+        let Some(f) = picked else { return };
+        // Ctrl/Cmd-click and Shift-click choose frames for Sync, as in the Library, keeping the open one open.
+        let (cmd, shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
+        if (cmd || shift) && let Some(cur) = self.current.clone() {
+            self.choose_frame(&cur, &f, shift);
+        } else {
+            self.lib_multi.clear();
+            self.select(ui.ctx(), f);
         }
     }
 
-    fn image_view(&mut self, ui: &mut Ui) {
-        let avail = ui.available_rect_before_wrap().shrink(24.0);
-        let (Some(tex), Some(before)) = (self.tex.clone(), self.before_tex.clone()) else {
-            ui.centered_and_justified(|ui| {
-                if self.loading {
-                    ui.spinner();
-                } else if let Some(e) = &self.open_error {
-                    ui.label(RichText::new(format!("Can't open this frame\n{e}")).color(WARN));
-                } else {
-                    ui.label(RichText::new("Pick a frame in the Library").color(TEXT3));
-                }
-            });
-            return;
-        };
-        if self.photo.is_none() {
-            ui.centered_and_justified(|ui| ui.spinner());
-            return;
+    /// Add `f` to the chosen frames or take it out; with `run`, add every frame from the open one to it. The open
+    /// frame is always one of them.
+    fn choose_frame(&mut self, cur: &PathBuf, f: &PathBuf, run: bool) {
+        if !self.lib_multi.contains(cur) {
+            self.lib_multi = vec![cur.clone()];
         }
-        let fit = |t: &TextureHandle, area: egui::Vec2| {
-            let s = t.size_vec2();
-            s * (area.x / s.x).min(area.y / s.y)
-        };
-        let badge = |ui: &Ui, r: Rect, text: &str| {
-            let g = ui.painter().layout_no_wrap(text.into(), FontId::new(11.0, semi()), TEXT);
-            let b = Rect::from_min_size(r.min + vec2(10.0, 10.0), g.size() + vec2(16.0, 6.0));
-            ui.painter().rect_filled(b, 4.0, Color32::from_rgba_unmultiplied(20, 20, 22, 215));
-            ui.painter().galley(b.min + vec2(8.0, 3.0), g, TEXT);
-        };
-        let show_before = self.view == View::Before || self.holding_before;
-        let neg = self.module == Module::Negative;
-        match self.view {
-            View::Split => {
-                let half = vec2(avail.width() / 2.0 - 8.0, avail.height());
-                let (sa, sb) = (fit(&before, half), fit(&tex, half));
-                let ra = Rect::from_center_size(pos2(avail.center().x - avail.width() / 4.0 - 4.0, avail.center().y), sa);
-                let rb = Rect::from_center_size(pos2(avail.center().x + avail.width() / 4.0 + 4.0, avail.center().y), sb);
-                egui::Image::new(&before).corner_radius(2).paint_at(ui, ra);
-                egui::Image::new(&tex).corner_radius(2).paint_at(ui, rb);
-                badge(ui, ra, if neg { "Negative" } else { "Before" });
-                badge(ui, rb, if neg { "Positive" } else { "After" });
-                self.shown_w = sb.x;
-            }
-            View::Wipe if self.zoom.is_none() => {
-                // "Before" here is this photo with its framing but none of the look, so both halves line up.
-                let bp = Params { border: self.params.border.clone(), ..self.params.with_look_of(&Params::default()) };
-                if self.wipe_tex.as_ref().is_none_or(|(k, _)| *k != bp)
-                    && let Some(ph) = &self.photo
-                {
-                    let img = develop::add_border(develop::render(&ph.preview, &Params { border: Default::default(), ..bp.clone() }, ph.preview.width() as f32 / ph.full.width() as f32), &bp.border);
-                    let t = ui.ctx().load_texture("wipe", to_color_image(&img), TextureOptions::LINEAR);
-                    self.wipe_tex = Some((bp, t));
-                }
-                let size = fit(&tex, avail.size());
-                let r = Rect::from_center_size(avail.center(), size);
-                self.shown_w = size.x;
-                let resp = ui.interact(r, ui.scope_id().with("wipe"), Sense::click_and_drag());
-                if let Some(p) = resp.interact_pointer_pos().filter(|_| resp.dragged() || resp.clicked()) {
-                    self.wipe = ((p.x - r.left()) / r.width()).clamp(0.0, 1.0);
-                }
-                egui::Image::new(&tex).corner_radius(2).paint_at(ui, r);
-                let x = r.left() + r.width() * self.wipe;
-                if let Some((_, bt)) = &self.wipe_tex {
-                    let left = Rect::from_min_max(r.min, pos2(x, r.bottom()));
-                    ui.painter().image(bt.id(), left, Rect::from_min_max(pos2(0.0, 0.0), pos2(self.wipe, 1.0)), Color32::WHITE);
-                }
-                ui.painter().line_segment([pos2(x, r.top()), pos2(x, r.bottom())], Stroke::new(2.0, Color32::WHITE));
-                ui.painter().circle_filled(pos2(x, r.center().y), 9.0, Color32::WHITE);
-                ui.painter().text(pos2(x, r.center().y), Align2::CENTER_CENTER, "‹›", FontId::new(11.0, semi()), hex(0x202024));
-                if resp.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-                }
-                badge(ui, r, "Before");
-                let g = ui.painter().layout_no_wrap("After".into(), FontId::new(11.0, semi()), TEXT);
-                let b = Rect::from_min_size(pos2(r.right() - g.size().x - 26.0, r.top() + 10.0), g.size() + vec2(16.0, 6.0));
-                ui.painter().rect_filled(b, 4.0, Color32::from_rgba_unmultiplied(20, 20, 22, 215));
-                ui.painter().galley(b.min + vec2(8.0, 3.0), g, TEXT);
-            }
-            _ if self.zoom.is_some() && !show_before => self.zoom_view(ui, avail),
-            _ => {
-                let t = if show_before { &before } else { &tex };
-                let size = fit(t, avail.size());
-                let r = Rect::from_center_size(avail.center(), size);
-                let resp = ui.interact(r, ui.scope_id().with("canvas"), Sense::click_and_drag());
-                egui::Image::new(t).corner_radius(2).paint_at(ui, r);
-                self.shown_w = size.x;
-                if show_before {
-                    badge(ui, r, if neg { "Negative" } else { "Before" });
-                }
-                // Hold on the image to compare with the original (released = back to the edit).
-                let tool = if neg { Tool::None } else { self.tool };
-                let picking = self.picking_base || self.picking_wb || self.picking_greys;
-                self.holding_before = tool == Tool::None && !picking && self.darkroom_view() == 0 && resp.is_pointer_button_down_on();
-                if tool == Tool::None
-                    && !picking
-                    && resp.double_clicked()
-                    && let Some(p) = resp.interact_pointer_pos()
-                {
-                    // Canvas → fraction of the photo (without its border).
-                    let [cw, ch, ox, oy, ..] = self.view_map;
-                    let uv = (p - r.min) / r.size();
-                    let [pw, ph] = self.photo_wh;
-                    self.toggle_zoom([((uv.x * cw - ox) / pw).clamp(0.0, 1.0), ((uv.y * ch - oy) / ph).clamp(0.0, 1.0)]);
-                }
-                // Wheel or pinch on the fitted photo zooms in around the pointer.
-                let (factor, _, at) = view_gestures(ui, r);
-                if factor > 1.0
-                    && let Some(at) = at
-                    && self.photo.is_some()
-                    && !neg
-                {
-                    let [cw, ch, ox, oy, ..] = self.view_map;
-                    let uv = (at - r.min) / r.size();
-                    let [pw, ph] = self.photo_wh;
-                    let mut z = Zoom::at([((uv.x * cw - ox) / pw).clamp(0.0, 1.0), ((uv.y * ch - oy) / ph).clamp(0.0, 1.0)], 1.0, Some(at));
-                    // Fit for the photo without its border is close to this canvas's; the first frame sets it exactly.
-                    z.from_fit = Some(factor);
-                    self.zoom = Some(z);
-                    self.tool = Tool::None;
-                    self.view = View::After;
-                }
-                if !show_before {
-                    match tool {
-                        Tool::Crop => self.crop_tool(ui, &resp, r),
-                        Tool::Heal => self.heal_tool(ui, &resp, r),
-                        Tool::Mask => self.mask_tool(ui, &resp, r),
-                        Tool::Chart => self.chart_tool(ui, &resp, r),
-                        Tool::Target => self.target_tool(ui, &resp, r),
-                        Tool::None | Tool::Sample => {}
-                    }
-                    if self.darkroom_view() == 0 {
-                        self.sample_marks(ui, &resp, r, tool == Tool::Sample);
-                    }
-                }
-                // Only once the darkroom render is on screen: before that, a click would choose a version not yet seen.
-                if neg && !show_before && self.darkroom_view() > 0 && self.rendered.as_ref().is_some_and(|k| k.6 == self.darkroom_view()) {
-                    self.darkroom_overlay(ui, &resp, r);
-                }
-                self.hover_rgb = resp.hover_pos().and_then(|p| {
-                    let ci = self.last_rgb.as_ref()?;
-                    let uv = (p - r.min) / r.size();
-                    let (x, y) = ((uv.x * ci.size[0] as f32) as usize, (uv.y * ci.size[1] as f32) as usize);
-                    let c = ci.pixels.get(y.min(ci.size[1] - 1) * ci.size[0] + x.min(ci.size[0] - 1))?;
-                    Some([c.r(), c.g(), c.b()])
-                });
-                if self.picking_wb && !show_before {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
-                    badge(ui, r, "Click something that should be neutral grey");
-                    if resp.clicked()
-                        && let Some(pos) = resp.interact_pointer_pos()
-                    {
-                        let uv = (pos - r.min) / r.size();
-                        self.pick_wb(uv.x, uv.y);
-                    }
-                }
-                if self.picking_greys {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
-                    badge(ui, r, if self.params.neg.greys.len() == 1 { "Now click a lighter or darker grey, or press Esc to keep one" } else { "Click something that should be grey: a road, a wall, a grey card" });
-                    if resp.clicked()
-                        && let Some(pos) = resp.interact_pointer_pos()
-                    {
-                        let uv = (pos - r.min) / r.size();
-                        self.pick_grey(uv.x, uv.y);
-                    }
-                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                        self.picking_greys = false;
-                    }
-                }
-                if self.picking_base {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
-                    badge(ui, r, "Click the unexposed film edge");
-                    if resp.clicked()
-                        && let Some(pos) = resp.interact_pointer_pos()
-                    {
-                        let uv = (pos - r.min) / r.size();
-                        self.pick_base(uv.x, uv.y);
-                    }
-                }
-            }
+        let at = |x: &PathBuf| self.files.iter().position(|v| v == x);
+        match (at(cur), at(f)) {
+            (Some(a), Some(b)) if run => self.lib_multi = self.files[a.min(b)..=a.max(b)].to_vec(),
+            _ if f == cur => {}
+            _ => match self.lib_multi.iter().position(|v| v == f) {
+                Some(i) => { self.lib_multi.remove(i); }
+                None => self.lib_multi.push(f.clone()),
+            },
         }
+        let n = self.lib_multi.len();
+        if n < 2 {
+            self.lib_multi.clear();
+            self.status.clear();
+        } else {
+            self.status = format!("{n} frames chosen: Sync settings copies this one's to the others");
+        }
+    }
+
+    /// The frames Sync copies the open one's settings to: the ones chosen with it in the filmstrip or Library, or the
+    /// rest of the folder.
+    fn sync_targets(&self) -> (Vec<PathBuf>, bool) {
+        let cur = self.current.as_ref();
+        let chosen = self.lib_multi.len() >= 2 && cur.is_some_and(|c| self.lib_multi.contains(c));
+        let from = if chosen { &self.lib_multi } else { &self.files };
+        (from.iter().filter(|p| Some(*p) != cur).cloned().collect(), chosen)
     }
 
     /// The waveform, parade or vectorscope, with a light graticule drawn over it.
@@ -4720,8 +4060,17 @@ impl App {
             self.scope_dirty = true;
         }
         ui.add_space(4.0);
+        if !self.clip_view {
+            self.clip_ends = [true; 2]; // turned on again, the marks show for both ends
+        }
         if self.scope == 0 {
+            let r = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 72.0));
             histogram(ui, &self.bins);
+            // Lightroom's clipping warnings: a triangle at each end, lit when something is clipped there.
+            for end in [0, 1] {
+                let c = if end == 0 { Rect::from_min_size(r.min, vec2(26.0, 24.0)) } else { Rect::from_min_size(pos2(r.max.x - 26.0, r.min.y), vec2(26.0, 24.0)) };
+                self.clip_corner(ui, c, end);
+            }
         } else {
             self.scope_view(ui);
         }
@@ -4756,6 +4105,38 @@ impl App {
                 ui.label(RichText::new("Clipping").size(12.0).color(LABEL));
             });
         });
+    }
+
+    /// The clipping warning at one end of the histogram (0 shadows, 1 highlights): lit when some of the photo is
+    /// clipped there, and a click shows where.
+    fn clip_corner(&mut self, ui: &mut Ui, at: Rect, end: usize) {
+        let on = self.clip_shown()[end];
+        // The odd pixel isn't a warning.
+        let share = if self.photo.is_some() { self.clipped[end] } else { 0.0 };
+        let some = share >= 0.0001;
+        let (name, what) = if end == 0 { ("Shadows", "black") } else { ("Highlights", "white") };
+        let amount = if !some { format!("{name}: nothing clipped to {what}") } else if share < 0.001 { format!("{name}: under 0.1% clipped to {what}") } else { format!("{name}: {:.1}% clipped to {what}", share * 100.0) };
+        let resp = ui.interact(at, ui.scope_id().with(("clip", end)), Sense::click())
+            .on_hover_text(format!("{amount}\nClick to {} on the photo, in {}. J does both ends", if on { "stop showing it" } else { "show it" }, if end == 0 { "blue" } else { "red" }));
+        let b = Rect::from_center_size(at.center(), vec2(18.0, 16.0));
+        let p = ui.painter();
+        if on || resp.hovered() {
+            p.rect_filled(b, 2.0, if on { BONE } else { SEL });
+        }
+        let c = b.center();
+        let tri = vec![c + vec2(-5.0, 4.0), c + vec2(0.0, -4.5), c + vec2(5.0, 4.0)];
+        let ink = if on { INK } else if some { BONE } else { BTN_BORDER };
+        if some {
+            p.add(egui::Shape::convex_polygon(tri, ink, Stroke::NONE));
+        } else {
+            p.add(egui::Shape::closed_line(tri, Stroke::new(1.0, ink)));
+        }
+        if resp.clicked() {
+            let mut ends = self.clip_shown();
+            ends[end] = !on;
+            self.clip_view = ends != [false; 2];
+            self.clip_ends = ends;
+        }
     }
 
     // ---------- Library ----------
@@ -7490,26 +6871,15 @@ impl App {
 
     /// Move the Library / culling selection through the photos shown.
     fn step_selection(&mut self, d: isize) {
+        if self.module == Module::Cull {
+            self.cull_step(d);
+            return;
+        }
         let vis = self.lib_visible();
         if vis.is_empty() {
             return;
         }
         let cur = self.lib_sel.as_ref().and_then(|s| vis.iter().position(|f| f == s));
-        if self.module == Module::Cull && self.cull.skip_soft
-            && let Some(c) = cur
-        {
-            // The next frame that isn't known to be soft; stay put when there is none that way.
-            let mut j = c as isize + d;
-            while (0..vis.len() as isize).contains(&j) {
-                let f = &vis[j as usize];
-                if self.cull.sharp.get(f).is_none_or(|v| *v as f32 >= self.cull.soft_below()) {
-                    self.lib_sel = Some(f.clone());
-                    return;
-                }
-                j += d;
-            }
-            return;
-        }
         let i = cur.map_or(0, |i| (i as isize + d).clamp(0, vis.len() as isize - 1) as usize);
         self.lib_sel = Some(vis[i].clone());
     }
@@ -7906,6 +7276,7 @@ impl eframe::App for App {
         self.scan_poll(&ctx);
         self.watch_folder(&ctx);
         self.watch_edits(&ctx);
+        self.canvas_keys(&ctx);
         self.shortcuts(&ctx);
         if self.module != self.shown_module {
             // Work still running ("Printing…") keeps its line; finished messages belong to the tab they came from.

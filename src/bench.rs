@@ -203,7 +203,7 @@ fn bench_all() {
         use std::sync::Arc;
         let (prev, draft) = (Arc::new(prev.clone()), Arc::new(draft.clone()));
         let fw = full.width();
-        let frame = |src: &Arc<Rgb32FImage>, p: &Params, c: &mut develop::Cache| crate::app::render_preview(src, fw, p, None, false, 0, None, false, c);
+        let frame = |src: &Arc<Rgb32FImage>, p: &Params, c: &mut develop::Cache| crate::app::render_preview(src, fw, p, None, [false; 2], 0, None, false, c);
         let part = |shape| vec![develop::MaskPart { shape, op: develop::MaskOp::Add, invert: false }];
         let mut pm = heavy();
         pm.masks = vec![
@@ -365,7 +365,7 @@ fn bench_floors() {
         // A frame with nothing to redo: the histogram and the 8-bit texture of a picture that is already made.
         let mut c = develop::Cache::default();
         let p = Params::default();
-        b.case(&format!("floor: show a finished {size} px picture"), || drop(crate::app::render_preview(&small, full.width(), &p, None, false, 0, None, false, &mut c)), none);
+        b.case(&format!("floor: show a finished {size} px picture"), || drop(crate::app::render_preview(&small, full.width(), &p, None, [false; 2], 0, None, false, &mut c)), none);
     }
 
     // Files: what decoding costs before any of our work, and encoding after it.

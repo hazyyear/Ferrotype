@@ -26,13 +26,18 @@ pub(super) struct MaskUi {
     tab: usize,
     curve_chan: usize,
     curve_grab: Option<usize>,
-    /// Dragging: (part, handle) where handle 0 = new shape, 1 = point a / centre, 2 = point b / x radius, 3 = y radius.
+    /// Dragging: (part, handle) where handle 0 = new shape, 1 = point a / centre, 2 = point b / x radius, 3 = y radius,
+    /// 4 = the whole gradient, 5 and 6 = the radii's far sides, 7 = the angle.
     drag: Option<(usize, u8)>,
+    /// The shape last drawn or touched on the photo: what Delete removes.
+    part: Option<usize>,
+    /// Where the pointer last was while a whole gradient is dragged (frame fractions).
+    last: [f32; 2],
 }
 
 impl Default for MaskUi {
     fn default() -> Self {
-        MaskUi { sel: 0, draw: Draw::Linear, op: MaskOp::Add, overlay: true, pick: false, size: 4.0, erase: false, auto: false, tab: 0, curve_chan: 0, curve_grab: None, drag: None }
+        MaskUi { sel: 0, draw: Draw::Linear, op: MaskOp::Add, overlay: true, pick: false, size: 4.0, erase: false, auto: false, tab: 0, curve_chan: 0, curve_grab: None, drag: None, part: None, last: [0.0; 2] }
     }
 }
 
@@ -289,30 +294,62 @@ impl App {
         if self.mask_ui.pick {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         }
+        // Pins of the other masks: click one to work on that mask.
+        let sel = self.mask_ui.sel;
+        let pins: Vec<(usize, Pos2)> = self.params.masks.iter().enumerate().filter(|(i, _)| *i != sel).filter_map(|(i, m)| m.parts.iter().find_map(|p| match &p.shape {
+            Shape::Linear { a, b } => Some([(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0]),
+            Shape::Radial { c, .. } => Some(*c),
+            Shape::Brush { dabs } => dabs.first().map(|d| [d[0], d[1]]),
+            _ => None,
+        }).map(|f| (i, scr(f)))).collect();
+        let pin_at = |p: Pos2| pins.iter().find(|(_, c)| c.distance(p) < 10.0).map(|(i, _)| *i);
         // Handles of the selected mask's shapes, on screen: (part, handle, position).
         let handles: Vec<(usize, u8, Pos2)> = self.params.masks.get(self.mask_ui.sel).map(|m| m.parts.iter().enumerate().flat_map(|(k, part)| match &part.shape {
-            Shape::Linear { a, b } => vec![(k, 1, scr(*a)), (k, 2, scr(*b))],
+            Shape::Linear { a, b } => {
+                let (a, b) = (scr(*a), scr(*b));
+                // The middle moves the whole gradient, once there is room for it between the ends.
+                [(k, 1, a), (k, 2, b)].into_iter().chain((a.distance(b) > 36.0).then_some((k, 4, a + (b - a) / 2.0))).collect()
+            }
             Shape::Radial { c, rx, ry, angle, .. } => {
                 let cs = scr(*c);
                 let (sn, co) = angle.to_radians().sin_cos();
-                vec![(k, 1, cs), (k, 2, cs + vec2(co, sn) * (*rx * to_px)), (k, 3, cs + vec2(-sn, co) * (*ry * to_px))]
+                let (x, y) = (vec2(co, sn), vec2(-sn, co));
+                let (rx, ry) = (*rx * to_px, *ry * to_px);
+                vec![(k, 1, cs), (k, 2, cs + x * rx), (k, 5, cs - x * rx), (k, 3, cs + y * ry), (k, 6, cs - y * ry), (k, 7, cs + x * (rx + 22.0))]
             }
             _ => vec![],
         }).collect()).unwrap_or_default();
-        let hit = |pos: Pos2| handles.iter().filter(|h| h.2.distance(pos) < 9.0).min_by(|a, b| a.2.distance(pos).total_cmp(&b.2.distance(pos))).map(|h| (h.0, h.1));
+        let hit = |pos: Pos2| handles.iter().filter(|h| h.2.distance(pos) < 10.0).min_by(|a, b| a.2.distance(pos).total_cmp(&b.2.distance(pos))).map(|h| (h.0, h.1));
         if resp.secondary_clicked()
             && let Some((k, _)) = resp.interact_pointer_pos().and_then(hit)
         {
             self.params.masks[self.mask_ui.sel].parts.remove(k);
+            self.mask_ui.part = None;
             return;
         }
+        if resp.clicked()
+            && let Some(p) = resp.interact_pointer_pos()
+        {
+            if let Some((k, _)) = hit(p) {
+                self.mask_ui.part = Some(k);
+                return;
+            }
+            if let Some(i) = pin_at(p) {
+                self.mask_ui.sel = i;
+                self.mask_ui.part = None;
+                return;
+            }
+        }
         let rad = self.mask_ui.size / 100.0;
-        if resp.drag_started()
+        let primary = egui::PointerButton::Primary;
+        if resp.drag_started_by(primary)
             && let Some(pos) = ui.input(|i| i.pointer.press_origin())
         {
             if let Some(h) = hit(pos) {
                 self.mask_ui.drag = Some(h);
-            } else if self.mask_ui.draw != Draw::Brush {
+                self.mask_ui.part = Some(h.0);
+                self.mask_ui.last = frame_at(self, pos);
+            } else if self.mask_ui.draw != Draw::Brush && r.contains(pos) {
                 ensure(self);
                 let f = frame_at(self, pos);
                 let m = &mut self.params.masks[self.mask_ui.sel];
@@ -320,27 +357,42 @@ impl App {
                 let shape = if self.mask_ui.draw == Draw::Linear { Shape::Linear { a: f, b: f } } else { Shape::Radial { c: f, rx: 0.0, ry: 0.0, angle: 0.0, feather: 50.0 } };
                 m.parts.push(MaskPart { shape, op, invert: false });
                 self.mask_ui.drag = Some((m.parts.len() - 1, 0));
+                self.mask_ui.part = Some(m.parts.len() - 1);
             }
         }
-        if resp.dragged()
+        if resp.dragged_by(primary)
             && let Some(pos) = resp.interact_pointer_pos()
             && let Some((k, h)) = self.mask_ui.drag
         {
             let f = frame_at(self, pos);
-            let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(pos);
+            let (origin, shift) = ui.input(|i| (i.pointer.press_origin().unwrap_or(pos), i.modifiers.shift));
+            let by = [f[0] - self.mask_ui.last[0], f[1] - self.mask_ui.last[1]];
+            self.mask_ui.last = f;
             if let Some(part) = self.params.masks.get_mut(self.mask_ui.sel).and_then(|m| m.parts.get_mut(k)) {
                 match (&mut part.shape, h) {
                     (Shape::Linear { b, .. }, 0 | 2) => *b = f,
                     (Shape::Linear { a, .. }, 1) => *a = f,
+                    (Shape::Linear { a, b }, 4) => {
+                        *a = [a[0] + by[0], a[1] + by[1]];
+                        *b = [b[0] + by[0], b[1] + by[1]];
+                    }
                     (Shape::Radial { rx, ry, .. }, 0) => {
                         let d = pos - origin;
                         (*rx, *ry) = (d.x.abs().max(d.length() * 0.2) / to_px, d.y.abs().max(d.length() * 0.2) / to_px);
+                        if shift {
+                            // Shift draws a circle, as everywhere else.
+                            (*rx, *ry) = (rx.max(*ry), rx.max(*ry));
+                        }
                     }
                     (Shape::Radial { c, .. }, 1) => *c = f,
-                    (Shape::Radial { c, rx, ry, angle, .. }, 2 | 3) => {
+                    (Shape::Radial { c, angle, .. }, 7) => {
+                        let deg = (pos - scr(*c)).angle().to_degrees();
+                        *angle = if shift { (deg / 15.0).round() * 15.0 } else { deg };
+                    }
+                    (Shape::Radial { c, rx, ry, angle, .. }, 2 | 3 | 5 | 6) => {
                         let d = pos - scr(*c);
                         let (sn, co) = angle.to_radians().sin_cos();
-                        if h == 2 {
+                        if h == 2 || h == 5 {
                             *rx = (d.x * co + d.y * sn).abs() / to_px;
                         } else {
                             *ry = (-d.x * sn + d.y * co).abs() / to_px;
@@ -363,6 +415,7 @@ impl App {
                 };
                 if tiny {
                     m.parts.remove(k);
+                    self.mask_ui.part = None;
                 }
             }
             self.mask_ui.drag = None;
@@ -370,17 +423,18 @@ impl App {
         // Brush: paint into this mask's last brush shape of the chosen kind (add or subtract), or a new one.
         if self.mask_ui.draw == Draw::Brush
             && self.mask_ui.drag.is_none()
-            && (resp.dragged() || resp.clicked())
+            && (resp.dragged_by(primary) || resp.clicked())
             && let Some(pos) = resp.interact_pointer_pos()
         {
             ensure(self);
             let f = frame_at(self, pos);
-            let (op, erase, auto) = (self.mask_ui.op, self.mask_ui.erase, self.mask_ui.auto);
+            let (op, erase, auto) = (self.mask_ui.op, self.mask_ui.erase != ui.input(|i| i.modifiers.alt), self.mask_ui.auto);
             let m = &mut self.params.masks[self.mask_ui.sel];
             let op = if m.parts.is_empty() { MaskOp::Add } else { op };
             if !matches!(m.parts.last(), Some(MaskPart { shape: Shape::Brush { .. }, op: o, .. }) if *o == op) {
                 m.parts.push(MaskPart { shape: Shape::Brush { dabs: vec![] }, op, invert: false });
             }
+            self.mask_ui.part = Some(m.parts.len() - 1);
             if let Some(MaskPart { shape: Shape::Brush { dabs }, .. }) = m.parts.last_mut() {
                 // A dab every third of a radius along the stroke keeps it smooth however fast the mouse moves.
                 // ±1 paints or erases; ±2 does the same with Auto mask (see develop::mask_weights).
@@ -398,51 +452,96 @@ impl App {
                 }
             }
         }
-        // Draw the shapes and their handles.
+        // Draw the shapes and their handles, white on a dark edge so they read on any photo.
         let pt = ui.painter_at(r);
+        let line = |pts: &[Pos2], w: f32, col: Color32| {
+            pt.add(egui::Shape::line(pts.to_vec(), Stroke::new(w + 2.0, Color32::from_black_alpha(90))));
+            pt.add(egui::Shape::line(pts.to_vec(), Stroke::new(w, col)));
+        };
         if let Some(m) = self.params.masks.get(self.mask_ui.sel) {
-            for part in &m.parts {
+            for (k, part) in m.parts.iter().enumerate() {
                 let col = if part.op == MaskOp::Subtract { Color32::from_rgb(120, 170, 255) } else { Color32::WHITE };
+                let w = if self.mask_ui.part == Some(k) { 2.0 } else { 1.25 };
                 match &part.shape {
                     Shape::Linear { a, b } => {
                         let (a, b) = (scr(*a), scr(*b));
                         let d = (b - a).normalized();
                         let n = vec2(-d.y, d.x) * 4000.0;
-                        pt.line_segment([a - n, a + n], Stroke::new(1.5, col));
-                        pt.line_segment([b - n, b + n], Stroke::new(1.0, col.gamma_multiply(0.6)));
-                        pt.line_segment([a, b], Stroke::new(1.0, col.gamma_multiply(0.6)));
-                        pt.circle_filled(a, 4.5, ACCENT);
-                        pt.circle_stroke(b, 4.5, Stroke::new(1.5, ACCENT));
+                        line(&[a - n, a + n], w, col);
+                        line(&[b - n, b + n], 1.0, col.gamma_multiply(0.6));
+                        line(&[a, b], 1.0, col.gamma_multiply(0.6));
                     }
                     Shape::Radial { c, rx, ry, angle, feather } => {
                         let cs = scr(*c);
                         let (sn, co) = angle.to_radians().sin_cos();
-                        for (k, lw) in [(1.0, 1.5), (1.0 - feather / 100.0, 1.0)] {
+                        for (k, lw) in [(1.0, w), (1.0 - feather / 100.0, 1.0)] {
                             let ring: Vec<Pos2> = (0..=64).map(|i| {
                                 let t = i as f32 / 64.0 * std::f32::consts::TAU;
                                 let (x, y) = (t.cos() * rx * k * to_px, t.sin() * ry * k * to_px);
                                 cs + vec2(x * co - y * sn, x * sn + y * co)
                             }).collect();
-                            pt.add(egui::Shape::line(ring, Stroke::new(lw, col.gamma_multiply(if lw > 1.2 { 1.0 } else { 0.5 }))));
+                            line(&ring, lw, col.gamma_multiply(if lw > 1.2 { 1.0 } else { 0.5 }));
                         }
-                        pt.circle_filled(cs, 4.5, ACCENT);
+                        // The stalk of the turning handle.
+                        let x = vec2(co, sn) * (rx * to_px);
+                        line(&[cs + x, cs + x + vec2(co, sn) * 22.0], 1.0, col.gamma_multiply(0.6));
                     }
                     _ => {}
                 }
             }
-            for h in handles.iter().filter(|h| h.1 >= 2) {
-                pt.circle_stroke(h.2, 4.5, Stroke::new(1.5, ACCENT));
+            for (_, h, c) in &handles {
+                pt.circle_filled(*c, 6.0, Color32::from_black_alpha(150));
+                match h {
+                    // The end with the full effect, a circle's middle and a gradient's: filled. The rest: rings.
+                    1 | 4 => pt.circle_filled(*c, 4.5, ACCENT),
+                    _ => pt.circle_stroke(*c, 4.0, Stroke::new(1.5, ACCENT)),
+                };
             }
         }
-        if let Some(hp) = resp.hover_pos() {
-            if self.mask_ui.draw == Draw::Brush && !self.mask_ui.pick {
-                pt.circle_stroke(hp, rad * to_px, Stroke::new(1.0, if self.mask_ui.erase { Color32::WHITE } else { ACCENT }));
-                pt.circle_stroke(hp, rad * to_px * 0.4, Stroke::new(1.0, Color32::from_white_alpha(80)));
-            } else if hit(hp).is_some() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::Move);
-            } else if !self.mask_ui.pick {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        let hover = resp.hover_pos();
+        for (i, c) in &pins {
+            pt.circle_filled(*c, 7.0, Color32::from_black_alpha(170));
+            pt.circle_stroke(*c, 6.0, Stroke::new(1.5, TEXT2));
+            if hover.is_some_and(|p| p.distance(*c) < 10.0) {
+                pt.text(*c + vec2(12.0, 0.0), Align2::LEFT_CENTER, &self.params.masks[*i].name, FontId::new(12.0, semi()), Color32::WHITE);
             }
+        }
+        if let Some(hp) = hover.or(resp.interact_pointer_pos()) {
+            use egui::CursorIcon as C;
+            let icon = if self.mask_ui.pick {
+                Some(C::Crosshair)
+            } else if self.mask_ui.drag.is_some() {
+                Some(C::Grabbing)
+            } else if hit(hp).is_some() {
+                Some(C::Grab)
+            } else if pin_at(hp).is_some() {
+                Some(C::PointingHand)
+            } else {
+                None
+            };
+            if let Some(i) = icon {
+                ui.ctx().set_cursor_icon(i);
+            } else if r.contains(hp) {
+                if self.mask_ui.draw == Draw::Brush {
+                    // The brush as it will land: its reach, and the part with the full effect.
+                    pt.circle_stroke(hp, rad * to_px, Stroke::new(3.0, Color32::from_black_alpha(110)));
+                    pt.circle_stroke(hp, rad * to_px, Stroke::new(1.0, Color32::WHITE));
+                    pt.circle_stroke(hp, rad * to_px * 0.4, Stroke::new(1.0, Color32::from_white_alpha(110)));
+                    if self.mask_ui.erase != ui.input(|i| i.modifiers.alt) {
+                        pt.line_segment([hp - vec2(4.0, 0.0), hp + vec2(4.0, 0.0)], Stroke::new(1.5, Color32::WHITE));
+                    }
+                }
+                ui.ctx().set_cursor_icon(C::Crosshair);
+            }
+        }
+    }
+
+    /// Delete the shape last drawn or touched in the selected mask.
+    pub(super) fn delete_mask_shape(&mut self) {
+        if let (Some(k), Some(m)) = (self.mask_ui.part.take(), self.params.masks.get_mut(self.mask_ui.sel))
+            && k < m.parts.len()
+        {
+            m.parts.remove(k);
         }
     }
 }
