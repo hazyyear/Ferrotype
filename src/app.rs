@@ -4493,7 +4493,8 @@ impl App {
                         dust = ui.button("Find dust").on_hover_text("Marks small dark specks (dust on the scan or sensor) for healing").clicked();
                     });
                 });
-                ui.label(RichText::new("Choose Heal in the toolbar, then click a spot or paint over a larger area. Drag the thin source circle to take texture from somewhere else, and right-click a spot to remove it.").size(11.5).color(TEXT2));
+                let how = if self.tool == Tool::Heal { "Click" } else { "Choose Heal in the toolbar, then click" };
+                ui.label(RichText::new(format!("{how} a spot or paint over a larger area. Drag the thin source circle to take texture from somewhere else, and right-click a spot to remove it.")).size(11.5).color(TEXT2));
             });
             heads.show(ui, sections::MASKS, "Masks", |ui, _| {
                 let said;
