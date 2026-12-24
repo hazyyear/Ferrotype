@@ -1792,6 +1792,9 @@ impl App {
         let Some(cur) = self.current.clone() else { return };
         // On a thread, so a slow disk doesn't hold up the window (`saver`). `disk_poll` tells when it fails.
         crate::saver::save(&cur, &self.params);
+        if self.batch_running() && !self.menu.saved.contains(&cur) {
+            self.menu.saved.push(cur.clone());
+        }
         self.meta.insert(cur, Meta::of(&self.params));
         // The thumbnail follows from the next full render: the last one may predate this change (undo).
         self.thumb_due = true;

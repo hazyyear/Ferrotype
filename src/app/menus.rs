@@ -287,8 +287,8 @@ pub(super) struct Batch {
     /// Photos that already were as asked.
     same: usize,
     failed: Vec<(PathBuf, Params, String)>,
-    /// The photo that was open when it began. One opened since may have been read after its file was changed.
-    open: Option<PathBuf>,
+    /// How many photos had been opened when it began. One opened since may have been read after its file was changed.
+    opened: usize,
     change: Change,
     /// What Undo calls it (None: this was an undo).
     undo: Option<&'static str>,
@@ -329,6 +329,8 @@ pub(super) struct MenuUi {
     /// Batches still running, and how many of them change the roll.
     running: usize,
     roll_running: usize,
+    /// Photos the window saved while one ran, from what was on screen.
+    pub saved: Vec<PathBuf>,
     /// Only the photo: side panels, toolbar and filmstrip are hidden.
     pub bare: bool,
     /// Put the cursor in the search field.
@@ -354,7 +356,7 @@ impl Default for MenuUi {
         });
         MenuUi {
             ctx: None, chosen: Default::default(),
-            steps: vec![], step_at: 0, jobs, running: 0, roll_running: 0, bare: false, find: false, paste_on: vec![], about: false, ask: None, rename: None, keys_note: String::new(), keys_before: None,
+            steps: vec![], step_at: 0, jobs, running: 0, roll_running: 0, saved: vec![], bare: false, find: false, paste_on: vec![], about: false, ask: None, rename: None, keys_note: String::new(), keys_before: None,
         }
     }
 }
@@ -1537,29 +1539,30 @@ impl App {
         if files.len() > 50 {
             self.status = format!("Changing {} frames…", files.len());
         }
-        let (tx, ctx, open) = (self.tx.clone(), self.menu.ctx.clone(), self.current.clone());
+        let (tx, ctx, opened) = (self.tx.clone(), self.menu.ctx.clone(), self.opened());
         let _ = self.menu.jobs.send(Box::new(move || {
             let _job = crate::saver::job("Changing frames");
-            let mut b = Batch { done: vec![], same: 0, failed: vec![], open, change, undo, say };
+            let mut b = Batch { done: vec![], same: 0, failed: vec![], opened, change, undo, say };
             for f in files {
-                let was = params_for(&f);
-                // Moved away since: its edits must not be written beside nothing.
-                if !load::copy_of(&f).unwrap_or_else(|| f.clone()).exists() {
-                    b.failed.push((f, was, "the file isn't there any more".into()));
-                    continue;
+                // "Stop and quit": what is done stays.
+                if crate::saver::stopping() {
+                    break;
                 }
                 // One frame that can't be changed or saved doesn't end the rest.
-                let r = caught(|| {
-                    let now = (b.change)(&f, &was);
-                    if now != was {
-                        write_params(&f, &now).map_err(|e| crate::saver::why(&e))?;
+                let r = caught(|| crate::saver::change(&f, |was| {
+                    // Moved away since: its edits must not be written beside nothing.
+                    if !load::copy_of(&f).unwrap_or_else(|| f.clone()).exists() {
+                        return Err("the file isn't there any more".into());
                     }
-                    Ok(now)
-                });
+                    Ok((b.change)(&f, was))
+                }));
                 match r {
-                    Ok(now) if now == was => b.same += 1,
-                    Ok(now) => b.done.push((f, was, now)),
-                    Err(e) => b.failed.push((f, was, e)),
+                    Ok((was, now)) if now == was => b.same += 1,
+                    Ok((was, now)) => b.done.push((f, was, now)),
+                    Err(e) => {
+                        let is = params_for(&f);
+                        b.failed.push((f, is, e));
+                    }
                 }
             }
             let _ = tx.send(Msg::Synced(Box::new(b)));
@@ -1569,12 +1572,27 @@ impl App {
         }));
     }
 
-    /// Wait until every batch has written its files (before closing, or before files move).
-    pub(super) fn finish_jobs(&self) {
+    /// Wait until every batch has written its files. False when one is still at it after half a minute.
+    pub(super) fn finish_jobs(&self) -> bool {
         let (tx, rx) = mpsc::channel();
-        if self.menu.jobs.send(Box::new(move || { let _ = tx.send(()); })).is_ok() {
-            let _ = rx.recv_timeout(std::time::Duration::from_secs(30));
+        self.menu.jobs.send(Box::new(move || { let _ = tx.send(()); })).is_err() || rx.recv_timeout(std::time::Duration::from_secs(30)).is_ok()
+    }
+
+    /// Before files move: everything typed and every change under way is saved, so it goes with them. Says so and
+    /// returns false when that can't be.
+    pub(super) fn ready_to_move(&mut self) -> bool {
+        self.flush_info();
+        self.commit();
+        let ready = self.finish_jobs();
+        if !ready {
+            self.status = "Frames are still being changed. Try again when that is done".into();
         }
+        ready
+    }
+
+    /// How many photos were opened so far: the same number later means the same photo is still open.
+    fn opened(&self) -> usize {
+        self.load_gen.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// A batch finished.
@@ -1591,7 +1609,7 @@ impl App {
         if let Some(cur) = self.current.clone()
             && let Some((_, was, now)) = b.done.iter().find(|(p, ..)| *p == cur)
             // Opened since, with the change already in its file: turning it again would turn it twice.
-            && (b.open.as_ref() == Some(&cur) || !has_change(&self.params, was, now) && self.history.first().is_none_or(|h| !has_change(h, was, now)))
+            && (b.opened == self.opened() || !has_change(&self.params, was, now) && self.history.first().is_none_or(|h| !has_change(h, was, now)))
         {
             self.params = (b.change)(&cur, &self.params);
             if matches!(b.undo, Some(SYNC | PASTE)) {
@@ -1624,6 +1642,22 @@ impl App {
                 self.thumbs.remove(p);
                 self.thumb_pending.remove(p);
                 self.cull.forget_look(p);
+            }
+        }
+        // One edited and left while it ran was saved as it was on screen, without the change.
+        for p in std::mem::take(&mut self.menu.saved) {
+            if self.current.as_ref() != Some(&p)
+                && let Some((_, was, now)) = b.done.iter().find(|d| d.0 == p)
+            {
+                let is = params_for(&p);
+                let changed = take_back(&is, now, was).0;
+                if changed != is {
+                    crate::saver::save(&p, &changed);
+                }
+                self.meta.insert(p.clone(), Meta::of(&changed));
+            }
+            if !last {
+                self.menu.saved.push(p); // the next one may need it too
             }
         }
         if let Some(what) = b.undo && !b.done.is_empty() {
@@ -2441,6 +2475,60 @@ mod tests {
         app.undo_frames(true);
         assert_eq!((params_for(&new).rating, params_for(&files[1]).rating), (0, 0));
         assert!(!crate::sidecar(&files[0]).exists());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn an_edit_saved_while_a_batch_works_on_the_photo_is_kept() {
+        let (mut app, files, d) = roll("between", 1);
+        let first = std::sync::atomic::AtomicBool::new(true);
+        app.batch(Some("stars"), "Done".into(), files.clone(), Arc::new(move |f, p| {
+            // The window saves the frame after the batch read it, and before the batch writes it.
+            if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                crate::saver::save(f, &Params { exposure: 1.0, ..p.clone() });
+            }
+            Params { rating: 3, ..p.clone() }
+        }));
+        app.settle();
+        let p = params_for(&files[0]);
+        assert_eq!((p.exposure, p.rating), (1.0, 3));
+        // Undo takes back the stars only.
+        app.undo_frames(true);
+        let p = params_for(&files[0]);
+        assert_eq!((p.exposure, p.rating), (1.0, 0));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_batch_reaches_a_photo_edited_and_left_while_it_ran() {
+        let (mut app, files, d) = roll("left", 2);
+        let ctx = egui::Context::default();
+        app.module = Module::Develop;
+        app.select(&ctx, files[0].clone());
+        app.change_frames(files.clone(), |_, p| Params { rot90: (p.rot90 + 1) % 4, ..p.clone() }, |n| format!("Turned {n}"));
+        app.finish_jobs();
+        // The files are turned, but the window doesn't know yet: this edit is made on the frame as it was.
+        app.params.exposure = 1.0;
+        app.select(&ctx, files[1].clone());
+        app.settle();
+        let p = params_for(&files[0]);
+        assert_eq!((p.exposure, p.rot90), (1.0, 1), "the frame left");
+        assert_eq!((app.params.rot90, params_for(&files[1]).rot90), (1, 1), "the frame opened since");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_batch_changes_a_photo_opened_again_meanwhile_once() {
+        let (mut app, files, d) = roll("again", 2);
+        let ctx = egui::Context::default();
+        app.module = Module::Develop;
+        app.select(&ctx, files[0].clone());
+        app.change_frames(files.clone(), |_, p| Params { rot90: (p.rot90 + 1) % 4, ..p.clone() }, |n| format!("Turned {n}"));
+        app.finish_jobs();
+        app.select(&ctx, files[1].clone());
+        app.select(&ctx, files[0].clone());
+        app.settle();
+        assert_eq!((app.params.rot90, params_for(&files[0]).rot90, params_for(&files[1]).rot90), (1, 1, 1));
         let _ = std::fs::remove_dir_all(d);
     }
 
