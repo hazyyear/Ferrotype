@@ -1645,12 +1645,16 @@ impl App {
     /// With a photo open, only a change to other frames made since its last edit (Sync, or a frame marked in the
     /// filmstrip): a change to the photo itself is in its own history.
     fn step_for(&self, back: bool) -> Option<usize> {
-        let i = if back { self.menu.step_at.checked_sub(1)? } else { self.menu.step_at };
-        let s = self.menu.steps.get(i)?;
-        let others = s.at == self.history_at() && !s.photos.iter().any(|p| Some(&p.0) == self.current.as_ref());
         // Not for a roll that isn't open now: photos out of sight would change.
-        let here = s.photos.first().is_some_and(|p| self.files.contains(&p.0));
-        (here && self.browsing() || self.on_sheet() || others).then_some(i)
+        let here = |s: &Step| s.photos.iter().any(|p| self.files.contains(&p.0));
+        let at = self.menu.step_at;
+        if self.browsing() || self.on_sheet() {
+            // Changes to another roll, or to frames moved to _rejects since, are passed over.
+            return if back { (0..at).rev().find(|i| here(&self.menu.steps[*i])) } else { (at..self.menu.steps.len()).find(|i| here(&self.menu.steps[*i])) };
+        }
+        let i = if back { at.checked_sub(1)? } else { at };
+        let s = self.menu.steps.get(i)?;
+        (s.at == self.history_at() && !s.photos.iter().any(|p| Some(&p.0) == self.current.as_ref()) && here(s)).then_some(i)
     }
 
     pub(super) fn add_step(&mut self, what: &'static str, photos: Vec<(PathBuf, Params, Params)>) {
@@ -1726,7 +1730,14 @@ impl App {
     }
 
     pub(super) fn undo_step(&mut self, i: usize, back: bool) {
-        let Some(s) = self.menu.steps.get(i) else { return };
+        let at = self.menu.step_at;
+        // Those passed over (`step_for`) are of other frames: they can wait on the side they are on.
+        let i = match back {
+            true if i < at => { self.menu.steps[i..at].rotate_left(1); at - 1 }
+            false if i < self.menu.steps.len() => { self.menu.steps[at..=i].rotate_right(1); at }
+            _ => return,
+        };
+        let s = &self.menu.steps[i];
         self.menu.step_at = if back { i } else { i + 1 };
         self.cull.burst_undo = None;
         let n = s.photos.len();
@@ -2410,6 +2421,36 @@ mod tests {
         assert_eq!(params_for(&files[2]).exposure, 1.0);
         app.undo_frames(true);
         assert_eq!((params_for(&files[2]).exposure, params_for(&files[2]).rating), (0.0, 4));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn undo_passes_over_changes_to_another_roll() {
+        let (mut app, files, d) = roll("two-rolls", 4);
+        let (one, two) = (files[..2].to_vec(), files[2..].to_vec());
+        app.files = one.clone();
+        app.mark(vec![one[0].clone()], Some(1), None, None);
+        app.mark(vec![one[1].clone()], Some(2), None, None);
+        app.files = two.clone();
+        app.mark(vec![two[0].clone()], Some(3), None, None);
+        app.settle();
+        let stars = || files[..3].iter().map(|f| params_for(f).rating).collect::<Vec<_>>();
+        // Back at the first roll, with the change to the second not undone.
+        app.files = one;
+        app.undo_frames(true);
+        assert_eq!(stars(), [1, 0, 3]);
+        app.undo_frames(true);
+        assert_eq!(stars(), [0, 0, 3]);
+        assert!(app.step_for(true).is_none(), "the other roll's change is out of sight");
+        app.files = two;
+        app.undo_frames(true);
+        assert!(app.step_for(false).is_some());
+        app.undo_frames(false);
+        assert_eq!(stars(), [0, 0, 3]);
+        app.files = files[..2].to_vec();
+        app.undo_frames(false);
+        app.undo_frames(false);
+        assert_eq!(stars(), [1, 2, 3]);
         let _ = std::fs::remove_dir_all(d);
     }
 
