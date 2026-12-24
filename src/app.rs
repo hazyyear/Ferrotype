@@ -2057,6 +2057,10 @@ impl App {
     /// Move every rejected photo (with its sidecars) into `_rejects` in the folder. Nothing is deleted.
     fn move_rejects(&mut self, ctx: &egui::Context) {
         let Some(dir) = self.folder.clone() else { return };
+        // Cull has buttons of its own for this, and marks still being written would miss the photos that went.
+        if !self.ready_to_move() {
+            return;
+        }
         let dest = dir.join("_rejects");
         let rejects: Vec<PathBuf> = self.files.iter().filter(|f| self.meta.get(*f).is_some_and(|m| m.flag < 0)).cloned().collect();
         if rejects.is_empty() {

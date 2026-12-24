@@ -1416,7 +1416,7 @@ impl App {
             Cmd::PanoWarp => self.pano_warp = !self.pano_warp,
             Cmd::FocusStack => self.focus_stack(ctx, sorted(on)),
             Cmd::PickSharpest => self.pick_sharpest(ctx),
-            Cmd::MoveRejects => if self.ready_to_move() { self.move_rejects(ctx) }
+            Cmd::MoveRejects => self.move_rejects(ctx),
             Cmd::OpenCollection(i) => self.open_collection(i),
             Cmd::RenameCollection(i) => self.menu.rename = self.collections.get(i).map(|c| (i, c.name.clone())),
             Cmd::DeleteCollection(i) => {
@@ -2558,6 +2558,24 @@ mod tests {
         app.select(&ctx, files[0].clone());
         app.settle();
         assert_eq!((app.params.rot90, params_for(&files[0]).rot90, params_for(&files[1]).rot90), (1, 1, 1));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn rejects_moved_right_away_keep_what_was_just_changed() {
+        let (mut app, files, d) = roll("away", 3);
+        app.folder = Some(d.clone());
+        for f in &files {
+            app.meta.insert(f.clone(), Meta::default());
+        }
+        // The thread that writes the marks has something else to do first.
+        app.menu.jobs.send(Box::new(|| std::thread::sleep(std::time::Duration::from_millis(300)))).unwrap();
+        app.mark(files[..2].to_vec(), None, Some(-1), None);
+        app.move_rejects(&egui::Context::default());
+        for n in ["a0.jpg", "a1.jpg"] {
+            assert_eq!(params_for(&d.join("_rejects").join(n)).flag, -1, "{n}");
+        }
+        assert!(files[2].exists());
         let _ = std::fs::remove_dir_all(d);
     }
 
