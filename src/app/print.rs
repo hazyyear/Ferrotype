@@ -601,7 +601,8 @@ impl App {
                     Some(_) => format!("Print {n} frames"),
                 };
                 // Enter belongs to the preset's name while one is asked for.
-                if if app.print.naming.is_some() { primary(ui, &label, !nothing).clicked() } else { primary_enter(ui, &label, !nothing) } {
+                let naming = app.print.naming.is_some();
+                if (naming && primary(ui, &label, !nothing).clicked()) || (!naming && primary_enter(ui, &label, !nothing)) {
                     go = Some(app.print_place());
                 }
                 if n == 0 {
