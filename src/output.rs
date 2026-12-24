@@ -144,7 +144,8 @@ pub fn watermark(img: &mut Rgb32FImage, text: &str, logo: &str, pos: u8, size: f
 
 /// The film stock's full name when the photo is a converted negative.
 pub fn stock_name(p: &Params) -> Option<String> {
-    p.neg.enabled.then(|| crate::negative::STOCKS.iter().find(|s| s.id == p.neg.stock).map(|s| format!("{} {}", s.brand, s.name))).flatten()
+    // The generic films have no brand to say: "Generic B&W" is the name already.
+    p.neg.enabled.then(|| crate::negative::STOCKS.iter().find(|s| s.id == p.neg.stock).map(|s| if s.brand == "Generic" { s.name.to_string() } else { format!("{} {}", s.brand, s.name) })).flatten()
 }
 
 /// Tokens for file-name patterns, with what each one gives.
