@@ -88,6 +88,7 @@ impl GrainType {
 }
 
 /// Long side of the frame the grain and halation sizes are measured on, in micrometres (35 mm film).
+#[cfg(test)]
 pub const FRAME_UM: f32 = 36_000.0;
 
 /// One light-sensitive colour layer, top (lens side) first.

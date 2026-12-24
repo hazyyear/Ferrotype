@@ -83,8 +83,6 @@ struct RawStock {
     #[serde(rename = "type")]
     kind: String,
     stage: String,
-    #[serde(rename = "use")]
-    usage: String,
     antihalation: Option<String>,
     target_print: Option<String>,
     reference_illuminant: Option<String>,
@@ -106,7 +104,6 @@ pub struct Profile {
     pub name: String,
     /// Reversal (slide) film, viewed directly.
     pub positive: bool,
-    pub cine: bool,
     /// A print material (paper or print film), not a camera film.
     pub print: bool,
     /// spektrafilm's anti-halation class: "strong", "weak" or none.
@@ -195,7 +192,6 @@ fn data() -> &'static Data {
             let dmax = std::array::from_fn(|i| curves[i].iter().copied().fold(0.0, f32::max));
             Profile {
                 positive: s.kind == "positive",
-                cine: s.usage == "cine",
                 print,
                 ref_illum: s.reference_illuminant.unwrap_or_else(|| "D55".into()),
                 view_illum: s.viewing_illuminant.unwrap_or_else(|| "D50".into()),
@@ -1313,6 +1309,7 @@ fn log10_fast(x: f32) -> f32 {
 
 /// The film's output for one even colour (no spatial effects), with the couplers at their default amount: for
 /// tests and the reference dump.
+#[cfg(test)]
 pub fn develop_colour(stock: &str, print: &str, c: [f32; 3]) -> Option<[f32; 3]> {
     let l = look(stock, print)?;
     Some(l.lookup(l.even_densities(c)))

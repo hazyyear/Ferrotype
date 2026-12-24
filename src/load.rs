@@ -102,6 +102,9 @@ fn load_other(path: &Path, linearize: bool) -> Result<Rgb32FImage, String> {
         return Ok(out);
     }
     let mut out = img.into_rgb32f();
+    if hdr {
+        finite(&mut out);
+    }
     if linearize && !hdr {
         // An embedded profile says how to read the values (a scanner's own, Adobe RGB, ProPhoto, a linear one);
         // an untagged raw scan is linear already; everything else is taken as sRGB.
@@ -113,6 +116,20 @@ fn load_other(path: &Path, linearize: bool) -> Result<Rgb32FImage, String> {
         }
     }
     Ok(out)
+}
+
+/// Renderers' EXRs and some HDR tools leave NaN or infinite pixels; every wide effect (Clarity, Dehaze, masks
+/// that read brightness) spread one into a black hole across the picture. NaN becomes black and infinity the
+/// largest half-float.
+pub(crate) fn finite(img: &mut Rgb32FImage) {
+    use rayon::prelude::*;
+    img.par_chunks_mut(1 << 14).for_each(|c| {
+        for v in c {
+            if !v.is_finite() {
+                *v = if v.is_nan() { 0.0 } else { v.signum() * 65504.0 };
+            }
+        }
+    });
 }
 
 /// JPEG XL through jxl-oxide, registered with the `image` crate once.
@@ -163,21 +180,59 @@ pub fn load_quick_toned(path: &Path, size: u32) -> Result<(Rgb32FImage, bool), S
 type Quick = Option<(std::path::PathBuf, Option<std::time::SystemTime>, u32, std::sync::Arc<Rgb32FImage>)>;
 static QUICK: std::sync::Mutex<Quick> = std::sync::Mutex::new(None);
 
+/// Bytes of full-size decodes in flight in `quick_full`, and the wait for room.
+static IN_FLIGHT: (std::sync::Mutex<u64>, std::sync::Condvar) = (std::sync::Mutex::new(0), std::sync::Condvar::new());
+/// How much the decodes running at once may hold.
+const QUICK_BUDGET: u64 = 2 << 30;
+
+/// About what decoding `path` at full size holds: the f32 picture and the decoder's own copy. A file whose size
+/// can't be read from its header (a RAW without a preview) counts as the whole budget.
+fn decode_cost(path: &Path) -> u64 {
+    image::ImageReader::open(path).ok().and_then(|r| r.with_guessed_format().ok()).and_then(|r| r.into_dimensions().ok())
+        .map_or(QUICK_BUDGET, |(w, h)| w as u64 * h as u64 * 16)
+}
+
+fn quick_cached(path: &Path, modified: Option<std::time::SystemTime>, size: u32) -> Option<Rgb32FImage> {
+    let last = QUICK.lock().unwrap_or_else(|e| e.into_inner());
+    let (p, m, s, img) = last.as_ref()?;
+    (p == path && *m == modified && *s >= size).then(|| fit(img, size))
+}
+
 /// A small copy of a photo that has no preview (TIFF scans, PNG…), from a full-size decode. Thumbnails and batch
-/// jobs run on every core: one full decode at a time keeps memory to one scan (a 300 MP strip is about 3.5 GB as
-/// f32), and the frames of one strip (virtual copies) share a single decode instead of one each.
+/// jobs run on every core. Decodes run side by side while they fit in `QUICK_BUDGET` together (a folder of camera
+/// JPEGs used to decode one at a time); a big one waits until it is alone, which keeps memory to one scan (a
+/// 300 MP strip is about 3.5 GB as f32), and the frames of one strip (virtual copies) then share a single decode
+/// instead of one each.
 fn quick_full(path: &Path, size: u32) -> Result<Rgb32FImage, String> {
-    let mut last = QUICK.lock().unwrap_or_else(|e| e.into_inner());
     let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-    if let Some((p, m, s, img)) = last.as_ref()
-        && p == path
-        && *m == modified
-        && *s >= size
+    if let Some(img) = quick_cached(path, modified, size) {
+        return Ok(img);
+    }
+    let cost = decode_cost(path).min(QUICK_BUDGET);
+    let (lock, room) = &IN_FLIGHT;
     {
-        return Ok(fit(img, size));
+        let mut used = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *used > 0 && *used + cost > QUICK_BUDGET {
+            used = room.wait(used).unwrap_or_else(|e| e.into_inner());
+        }
+        *used += cost;
+    }
+    // Hands the room back however the decode ends.
+    struct Release(u64);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            let (lock, room) = &IN_FLIGHT;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) -= self.0;
+            room.notify_all();
+        }
+    }
+    let _release = Release(cost);
+    // Another copy of the same strip may have decoded it while this one waited.
+    if let Some(img) = quick_cached(path, modified, size) {
+        return Ok(img);
     }
     let small = std::sync::Arc::new(fit(&load(path)?, size));
-    *last = Some((path.to_path_buf(), modified, size, small.clone()));
+    *QUICK.lock().unwrap_or_else(|e| e.into_inner()) = Some((path.to_path_buf(), modified, size, small.clone()));
     Ok(std::sync::Arc::unwrap_or_clone(small))
 }
 
@@ -434,6 +489,15 @@ pub fn raw_stats(path: &Path) -> Option<RawStats> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nan_and_infinite_pixels_are_made_finite() {
+        let mut img = Rgb32FImage::from_pixel(4, 4, image::Rgb([0.5; 3]));
+        img.put_pixel(1, 1, image::Rgb([f32::NAN, f32::INFINITY, f32::NEG_INFINITY]));
+        finite(&mut img);
+        assert_eq!(img.get_pixel(1, 1).0, [0.0, 65504.0, -65504.0]);
+        assert_eq!(img.get_pixel(0, 0).0, [0.5; 3]);
+    }
 
     #[test]
     fn integer_files_linearize_as_before() {

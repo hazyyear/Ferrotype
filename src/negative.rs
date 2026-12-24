@@ -407,7 +407,10 @@ impl CustomStock {
     }
 
     pub fn from_file(path: &std::path::Path) -> Result<Self, String> {
-        let c: CustomStock = serde_json::from_str(&std::fs::read_to_string(path).map_err(|e| e.to_string())?).map_err(|e| format!("not a stock profile: {e}"))?;
+        let mut c: CustomStock = serde_json::from_str(&std::fs::read_to_string(path).map_err(|e| e.to_string())?).map_err(|e| format!("not a stock profile: {e}"))?;
+        let mut p = crate::develop::Params { neg: c.neg, ..Default::default() };
+        p.sanitize();
+        c.neg = p.neg;
         if !STOCKS.iter().any(|s| s.id == c.neg.stock) {
             return Err(format!("it builds on a stock this version doesn't have ({})", c.neg.stock));
         }

@@ -433,6 +433,29 @@ impl Params {
         p
     }
 
+    /// A built-in preset applied as Lightroom applies one: only the settings it changes from the defaults, so a
+    /// contrast-and-grain look keeps the photo's exposure, white balance, sharpening and noise reduction (picking one
+    /// used to put them all back to the defaults). A preset that changes nothing ("Ferro Natural") is a full reset
+    /// of the look.
+    pub fn with_preset(&self, preset: &Params) -> Params {
+        let (Ok(serde_json::Value::Object(mut me)), Ok(serde_json::Value::Object(them)), Ok(serde_json::Value::Object(d))) =
+            (serde_json::to_value(self), serde_json::to_value(preset), serde_json::to_value(Params::default())) else { return self.with_look_of(preset) };
+        let mut any = false;
+        for k in PASTE_GROUPS.iter().flat_map(|g| g.1.iter()) {
+            if them.get(*k) != d.get(*k) {
+                any = true;
+                match them.get(*k) {
+                    Some(v) => { me.insert(k.to_string(), v.clone()); }
+                    None => { me.remove(*k); }
+                }
+            }
+        }
+        if !any {
+            return self.with_look_of(preset);
+        }
+        serde_json::from_value(serde_json::Value::Object(me)).unwrap_or_else(|_| self.with_look_of(preset))
+    }
+
     /// These settings with the chosen groups of `other`'s (see PASTE_GROUPS; `on[i]` for group i). Everything
     /// else, including the rating, keywords and lens profile, stays as it is. Used by Paste and Sync.
     pub fn with_parts_of(&self, other: &Params, on: &[bool]) -> Params {
@@ -491,6 +514,123 @@ impl Params {
         }
     }
 
+    /// Keep every setting in the range its slider allows, and replace NaN or infinite values with the default.
+    /// Settings come from files anyone can write (sidecars, Lightroom presets, XMPs beside a RAW): one with
+    /// `SharpenRadius="1e9"` asked for a 24 GB blur and aborted the app. Called wherever settings are read.
+    pub fn sanitize(&mut self) {
+        self.sanitize_ex(false);
+    }
+
+    /// `offsets`: a mask's settings, which are added to the photo's, so they may also go below the slider's minimum.
+    fn sanitize_ex(&mut self, offsets: bool) {
+        let d = Params::default();
+        let fix = |v: &mut f32, lo: f32, hi: f32, def: f32| {
+            let lo = if offsets { lo.min(-hi.abs().max(lo.abs())) } else { lo };
+            *v = if v.is_finite() { v.clamp(lo, hi) } else { def };
+        };
+        macro_rules! clamp {
+            ($lo:expr, $hi:expr; $($f:ident),*) => { $( fix(&mut self.$f, $lo, $hi, d.$f); )* };
+        }
+        clamp!(-100.0, 100.0; contrast, highlights, shadows, whites, blacks, texture, clarity, dehaze, vibrance, saturation, c_hi, c_li, c_da, c_sh, g_bal,
+            cal_sh, o_dist, o_vig, t_vert, t_hor, vig, vig_round);
+        clamp!(0.0, 100.0; g_blend, sh_det, sh_mask, nr_lum, nr_det, nr_col, vig_mid, vig_fea, vig_hi, gr_amt, gr_size, gr_rough, gr_hi, hal_amt, hal_size,
+            hal_thr, gr_color, fs_dir, lut_amt, ai_nr, ir_clean);
+        clamp!(0.0, 200.0; lens_dist, lens_vig);
+        clamp!(0.0, 150.0; sh_amt);
+        clamp!(0.5, 3.0; sh_rad);
+        clamp!(0.0, 20.0; o_fringe);
+        clamp!(-5.0, 5.0; exposure);
+        clamp!(-45.0, 45.0; t_rot);
+        clamp!(50.0, 150.0; t_scale);
+        clamp!(-150.0, 150.0; tint);
+        clamp!(1000.0, 50000.0; temp);
+        clamp!(0.0, 2000.0; lens_focal);
+        clamp!(0.0, 100.0; lens_f, lens_crop);
+        for b in self.hsl.iter_mut().chain(self.grade.iter_mut()) {
+            for v in b.iter_mut() {
+                fix(v, -360.0, 360.0, 0.0);
+            }
+        }
+        for v in self.bw_mix.iter_mut().chain(self.cal.iter_mut().flatten()) {
+            fix(v, -100.0, 100.0, 0.0);
+        }
+        for c in self.crop.iter_mut() {
+            *c = if c.is_finite() { c.clamp(0.0, 0.95) } else { 0.0 };
+        }
+        for pt in self.curves.iter_mut().flatten().flatten().chain(self.cam_curve.iter_mut().flatten()) {
+            *pt = if pt.is_finite() { pt.clamp(0.0, 64.0) } else { 0.0 };
+        }
+        self.rot90 %= 4;
+        self.rating = self.rating.min(5);
+        self.flag = self.flag.clamp(-1, 1);
+        self.label = self.label.min(5);
+        let b = &mut self.border;
+        b.width = if b.width.is_finite() { b.width.clamp(0.0, 20.0) } else { 0.0 };
+        // 0 = follow the photo; otherwise no narrower than 1:4 or wider than 4:1.
+        b.aspect = if b.aspect.is_finite() && b.aspect > 0.0 { b.aspect.clamp(0.25, 4.0) } else { 0.0 };
+        let n = &mut self.neg;
+        let dn = crate::negative::NegParams::default();
+        for (v, def) in [(&mut n.density, dn.density), (&mut n.contrast, dn.contrast), (&mut n.cy, dn.cy), (&mut n.mg, dn.mg), (&mut n.yb, dn.yb), (&mut n.toe, dn.toe), (&mut n.shoulder, dn.shoulder)] {
+            *v = if v.is_finite() { v.clamp(-200.0, 200.0) } else { def };
+        }
+        n.grade = if n.grade.is_finite() { n.grade.clamp(0.0, 5.0) } else { dn.grade };
+        n.print_exp = if n.print_exp.is_finite() { n.print_exp.clamp(-10.0, 10.0) } else { 0.0 };
+        let fine = |c: &[f32; 3]| c.iter().all(|v| v.is_finite() && *v > 0.0);
+        if n.base.as_ref().is_some_and(|b| !fine(b)) {
+            n.base = None;
+        }
+        if n.levels.as_ref().is_some_and(|l| !l.iter().flatten().all(|v| v.is_finite())) {
+            n.levels = None;
+        }
+        n.greys.retain(fine);
+        // Marks: positions are frame fractions, sizes fractions of the long side.
+        let pos = |v: &mut f32| *v = if v.is_finite() { v.clamp(-4.0, 5.0) } else { 0.5 };
+        let size = |v: &mut f32| *v = if v.is_finite() { v.clamp(0.0, 2.0) } else { 0.05 };
+        for s in &mut self.spots {
+            (pos(&mut s.x), pos(&mut s.y), pos(&mut s.sx), pos(&mut s.sy), size(&mut s.r));
+            s.path.iter_mut().flatten().for_each(pos);
+            if !s.angle.is_finite() {
+                s.angle = 0.0;
+            }
+        }
+        for m in &mut self.masks {
+            fix(&mut m.opacity, 0.0, 100.0, 100.0);
+            fix(&mut m.feather, 0.0, 100.0, 0.0);
+            for part in &mut m.parts {
+                match &mut part.shape {
+                    Shape::Linear { a, b } => a.iter_mut().chain(b.iter_mut()).for_each(pos),
+                    Shape::Radial { c, rx, ry, angle, feather } => {
+                        c.iter_mut().for_each(pos);
+                        (size(rx), size(ry));
+                        *angle = if angle.is_finite() { *angle % 360.0 } else { 0.0 };
+                        *feather = if feather.is_finite() { feather.clamp(0.0, 100.0) } else { 50.0 };
+                    }
+                    Shape::Brush { dabs } => {
+                        for d in dabs {
+                            (pos(&mut d[0]), pos(&mut d[1]), size(&mut d[2]));
+                            d[3] = if d[3] < 0.0 { -1.0 } else { 1.0 };
+                        }
+                    }
+                    Shape::Luminance { lo, hi, soft } => {
+                        for v in [lo, hi, soft] {
+                            *v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.5 };
+                        }
+                    }
+                    Shape::Color { rgb, range } => {
+                        rgb.iter_mut().for_each(|v| *v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.5 });
+                        *range = if range.is_finite() { range.clamp(0.0, 100.0) } else { 30.0 };
+                    }
+                    Shape::All => {}
+                }
+            }
+            m.adj.masks.clear();
+            m.adj.sanitize_ex(true);
+        }
+        for s in &mut self.snapshots {
+            s.params.sanitize();
+        }
+    }
+
     /// These settings with a mask's changes added: what the photo looks like where the mask is fully on.
     pub fn with_mask(&self, a: &Params) -> Params {
         let d = Params::default();
@@ -522,7 +662,20 @@ impl Params {
 
     /// True when the photo has edits, ignoring its rating, flag, label and snapshots.
     pub fn is_edited(&self) -> bool {
-        Params { rating: 0, flag: 0, label: 0, snapshots: vec![], cam_curve: vec![], process: 2, keywords: vec![], title: String::new(), caption: String::new(), gps: None, strip_frame: false, ..self.clone() } != Params::default()
+        let bare = Params { rating: 0, flag: 0, label: 0, snapshots: vec![], cam_curve: vec![], process: 2, keywords: vec![], title: String::new(), caption: String::new(), gps: None, strip_frame: false, ..self.clone() };
+        bare != Params::default() && bare != Params::rendered_default()
+    }
+
+    /// Where a photo starts. A RAW gets capture sharpening and colour noise reduction, as in Lightroom; a file that
+    /// is already a finished picture (JPEG, TIFF, PNG, a lab scan) gets neither, as Lightroom does too: an untouched
+    /// JPEG used to come out crunchier, with its noise sharpened and its fine colour smoothed away.
+    pub fn for_file(path: &std::path::Path) -> Params {
+        if crate::load::is_raw_photo(path) { Params::default() } else { Params::rendered_default() }
+    }
+
+    /// `for_file` for a file that isn't a RAW.
+    pub fn rendered_default() -> Params {
+        Params { sh_amt: 0.0, nr_col: 0.0, ..Params::default() }
     }
 
     /// Turn a quarter clockwise (or back), carrying the crop, spots, filters and brush strokes along.
@@ -945,6 +1098,7 @@ fn exp2_fast(y: f32) -> f32 {
 
 /// `fpow(x, p)` on every value of `xs`, the same result bit for bit. When all of them are normal, finite and
 /// positive (nearly always) it is one pass with no branches, so it runs on all SIMD lanes; otherwise one by one.
+#[cfg(test)]
 pub(crate) fn fpow_slice(xs: &mut [f32], p: f32) {
     if xs.iter().fold(true, |ok, v| ok & (*v >= f32::MIN_POSITIVE) & (*v <= f32::MAX)) {
         xs.iter_mut().for_each(|x| *x = exp2_fast(p * log2_normal(*x)));
@@ -1092,6 +1246,7 @@ pub fn hue_rotate(c: [f32; 3], deg: f32) -> [f32; 3] {
 type M3 = [[f32; 3]; 3];
 
 #[inline]
+#[cfg(test)]
 fn mul(m: &M3, c: [f32; 3]) -> [f32; 3] {
     [0, 1, 2].map(|i| m[i][0] * c[0] + m[i][1] * c[1] + m[i][2] * c[2])
 }
@@ -1641,6 +1796,7 @@ fn agx_curve(x: f32) -> f32 {
 /// AgX tone mapping (Troy Sobotka's, as in Blender and darktable): linear scene light in, display-encoded colour
 /// out (like `linear_to_srgb` gives). Primaries in, per-channel log2 encoding around mid grey, the S-curve, then
 /// primaries out. Highlights several stops past white still roll off to white without a hue shift.
+#[cfg(test)]
 pub fn agx(c: [f32; 3]) -> [f32; 3] {
     let c = mul(&AGX_IN, c.map(|v| v.max(1e-10)));
     let c = c.map(|v| {
@@ -2870,6 +3026,17 @@ mod tests {
         // A preset or paste never drops the scanner profile the conversion was measured with.
         let profiled = Params { profile: Some(Default::default()), ..scan.clone() };
         assert!(profiled.with_look_of(&digital).profile.is_some());
+    }
+
+    #[test]
+    fn a_built_in_preset_changes_only_what_it_sets() {
+        let photo = Params { exposure: 1.5, temp: 6200.0, sh_amt: 70.0, contrast: -10.0, ..Default::default() };
+        let look = Params { contrast: 25.0, blacks: -10.0, gr_amt: 20.0, ..Default::default() };
+        let p = photo.with_preset(&look);
+        assert_eq!((p.exposure, p.temp, p.sh_amt), (1.5, 6200.0, 70.0));
+        assert_eq!((p.contrast, p.blacks, p.gr_amt), (25.0, -10.0, 20.0));
+        // All defaults ("Ferro Natural") resets the look.
+        assert_eq!(photo.with_preset(&Params::default()).exposure, 0.0);
     }
 
     #[test]

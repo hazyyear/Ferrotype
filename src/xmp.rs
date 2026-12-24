@@ -105,6 +105,7 @@ pub fn parse(x: &str) -> (Option<String>, Params) {
     let (r, l) = rating_label(x);
     apply_rating_label(&mut p, r, l);
     p.keywords = keywords(x).unwrap_or_default();
+    p.sanitize();
     (name, p)
 }
 
@@ -178,7 +179,11 @@ pub(crate) fn escape(s: &str) -> String {
 
 /// Replace (or add, or remove when empty) the dc:subject keywords on the first rdf:Description.
 fn set_keywords(x: &mut String, kws: &[String]) {
-    if let (Some(i), Some(j)) = (x.find("<dc:subject"), x.find("</dc:subject>")) {
+    // The closing tag after the opening one: one that comes first (in a comment, or text another app wrote) made
+    // this an end-before-start range and closed the app.
+    if let Some(i) = x.find("<dc:subject")
+        && let Some(j) = x[i..].find("</dc:subject>").map(|j| i + j)
+    {
         let mut start = i;
         // Take the line's leading whitespace with it.
         while start > 0 && matches!(x.as_bytes()[start - 1], b' ' | b'\t') {
@@ -272,6 +277,13 @@ pub fn with_rating_label(existing: Option<&str>, p: &Params) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keywords_rewrite_survives_a_stray_closing_tag() {
+        let mut x = "<!-- </dc:subject> --><rdf:Description xmlns:dc=\"x\"><dc:subject><rdf:Bag><rdf:li>old</rdf:li></rdf:Bag></dc:subject></rdf:Description>".to_string();
+        set_keywords(&mut x, &["new".into()]);
+        assert!(x.contains("new") && !x.contains(">old<"));
+    }
 
     #[test]
     fn reads_lightroom_settings() {

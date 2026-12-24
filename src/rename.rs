@@ -24,7 +24,7 @@ pub fn plan(files: &[PathBuf], pattern: &str, roll: &str) -> Vec<(PathBuf, PathB
     let mut listings: std::collections::HashMap<PathBuf, Vec<(String, PathBuf)>> = Default::default();
     for (n, (dir, stem, members)) in groups.iter().enumerate() {
         let first = &members[0];
-        let p = crate::read_params(first).unwrap_or_default();
+        let p = crate::params_for(first);
         let shot = crate::lens::shot(first).unwrap_or_default();
         let base = crate::output::file_name(pattern, first, n + 1, roll, &p, &shot);
         // A free stem: no member's new name may clash with a file that stays, or with another new name.

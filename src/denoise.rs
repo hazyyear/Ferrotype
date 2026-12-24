@@ -97,7 +97,10 @@ fn download(url: &str, dest: &Path, sha256: Option<&str>, progress: &dyn Fn(u64,
     let sha256 = sha256.map(str::to_string).or(linked);
     let total: u64 = resp.headers().get("content-length").and_then(|v| v.to_str().ok()?.parse().ok()).unwrap_or(0);
     let mut body = resp.into_body().into_reader();
-    let tmp = dest.with_extension("part");
+    // `x.onnx` and `x.onnx.data` would both be `x.onnx.part` with `with_extension`.
+    let mut tmp = dest.as_os_str().to_owned();
+    tmp.push(".part");
+    let tmp = std::path::PathBuf::from(tmp);
     let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
     let (mut buf, mut got, mut hash) = (vec![0u8; 1 << 16], 0u64, Sha256::new());
     loop {

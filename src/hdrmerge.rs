@@ -31,8 +31,10 @@ fn ratio(a: &Rgb32FImage, b: &Rgb32FImage) -> Option<f32> {
 }
 
 /// Merge `imgs` (linear, same size) into one image at the exposure of the middle one. `shots` gives each one's
-/// capture settings, used for the order and as a fallback for the exposure ratios.
-pub fn merge(imgs: &[Rgb32FImage], shots: &[Shot], progress: &dyn Fn(&str)) -> Result<Rgb32FImage, String> {
+/// capture settings, used for the order and as a fallback for the exposure ratios. The frames are aligned in
+/// place, one at a time, so a bracket takes about one frame more than its frames (it took twice as many plus one:
+/// 8 GB for seven 45 MP RAWs).
+pub fn merge(mut imgs: Vec<Rgb32FImage>, shots: &[Shot], progress: &dyn Fn(&str)) -> Result<Rgb32FImage, String> {
     if imgs.len() < 2 {
         return Err("choose at least two photos of the same scene at different exposures".into());
     }
@@ -51,17 +53,21 @@ pub fn merge(imgs: &[Rgb32FImage], shots: &[Shot], progress: &dyn Fn(&str)) -> R
     let exif_gain = |i: usize| Some(2f32.powf(shots.get(i)?.ev100()? - shots.get(r)?.ev100()?));
     let rough: Vec<f32> = (0..imgs.len()).map(|i| exif_gain(i).unwrap_or(means[r] / means[i].max(1e-6))).collect();
     progress("Aligning");
-    let warped: Vec<Rgb32FImage> = (0..imgs.len()).into_par_iter().map(|i| {
+    let shifts: Vec<Option<[[f64; 3]; 3]>> = (0..imgs.len()).into_par_iter().map(|i| {
         if i == r {
-            return imgs[i].clone();
+            return None;
         }
-        match crate::pano::align_pair(&imgs[r], &imgs[i], rough[i]) {
-            // Only a small shift or turn is expected; anything bigger is a false match.
-            Some(hm) if (hm[0][0] - 1.0).abs() < 0.05 && (hm[1][1] - 1.0).abs() < 0.05 && hm[0][2].abs() < w as f64 * 0.1 && hm[1][2].abs() < h as f64 * 0.1 => warp(&imgs[i], &hm),
-            _ => imgs[i].clone(),
-        }
+        // Only a small shift or turn is expected; anything bigger is a false match.
+        crate::pano::align_pair(&imgs[r], &imgs[i], rough[i])
+            .filter(|hm| (hm[0][0] - 1.0).abs() < 0.05 && (hm[1][1] - 1.0).abs() < 0.05 && hm[0][2].abs() < w as f64 * 0.1 && hm[1][2].abs() < h as f64 * 0.1)
     }).collect();
-    let gain: Vec<f32> = (0..imgs.len()).map(|i| if i == r { 1.0 } else { ratio(&warped[r], &warped[i]).unwrap_or(rough[i]) }).collect();
+    for (i, hm) in shifts.iter().enumerate() {
+        if let Some(hm) = hm {
+            imgs[i] = warp(&imgs[i], hm);
+        }
+    }
+    let warped = imgs;
+    let gain: Vec<f32> = (0..warped.len()).map(|i| if i == r { 1.0 } else { ratio(&warped[r], &warped[i]).unwrap_or(rough[i]) }).collect();
     progress("Merging");
     let mut out = Rgb32FImage::new(w, h);
     let (darkest, brightest) = (order[0], order[order.len() - 1]);
@@ -161,9 +167,13 @@ fn group(shots: Vec<(PathBuf, Shot)>) -> Vec<Vec<PathBuf>> {
 /// Merge the photos in `files` and save `<first>-hdr.exr` next to them (linear 32-bit float, opened like any photo).
 pub fn merge_files(files: &[PathBuf], progress: &dyn Fn(&str)) -> Result<PathBuf, String> {
     progress("Loading photos");
-    let imgs: Vec<Rgb32FImage> = files.par_iter().map(|f| crate::load::load(f)).collect::<Result<_, _>>()?;
+    // Two at a time: each decode already uses several cores, and a RAW's decode needs a few copies of the frame.
+    let mut imgs: Vec<Rgb32FImage> = Vec::with_capacity(files.len());
+    for pair in files.chunks(2) {
+        imgs.extend(pair.par_iter().map(|f| crate::load::load(f)).collect::<Result<Vec<_>, _>>()?);
+    }
     let shots: Vec<Shot> = files.iter().map(|f| crate::lens::shot(f).unwrap_or_default()).collect();
-    let hdr = merge(&imgs, &shots, progress)?;
+    let hdr = merge(imgs, &shots, progress)?;
     progress("Saving");
     let dir = files[0].parent().unwrap_or(Path::new("."));
     let out = crate::claim_output(dir, &format!("{}-hdr", crate::export_stem(&files[0])), "exr")?;
@@ -207,7 +217,7 @@ mod tests {
         };
         let shot = |ev: f32| Rgb32FImage::from_fn(w, h, |x, y| image::Rgb(scene(x, y).map(|v| (v * 2f32.powf(ev)).min(1.0))));
         let imgs = vec![shot(-2.0), shot(0.0), shot(2.0)];
-        let out = merge(&imgs, &[Shot::default(), Shot::default(), Shot::default()], &|_| {}).unwrap();
+        let out = merge(imgs, &[Shot::default(), Shot::default(), Shot::default()], &|_| {}).unwrap();
         for x in [5u32, 60, 120, 200, 235] {
             let (got, want) = (out.get_pixel(x, 80)[0], scene(x, 80)[0]);
             assert!((got / want - 1.0).abs() < 0.08, "x {x}: {got} vs {want}");

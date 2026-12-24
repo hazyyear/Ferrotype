@@ -8,7 +8,7 @@
 use super::*;
 use crate::develop::Spot;
 use std::collections::HashMap;
-use crate::{scanfile, scanner};
+use crate::{params_for, scanfile, scanner};
 
 /// Pages of the Scan view, in the order of its switch.
 pub(super) const PAGES: [&str; 4] = ["Light table", "Capture", "Roll sheet", "Scanner"];
@@ -400,7 +400,7 @@ impl App {
             self.scan.info.insert(f.to_path_buf(), FrameInfo::of(&self.params));
             return;
         }
-        let mut p = read_params(f).unwrap_or_default();
+        let mut p = params_for(f);
         change(&mut p);
         match write_params(f, &p) {
             Ok(()) => {
@@ -1579,7 +1579,7 @@ impl App {
         let tx = self.scan.tx.clone();
         std::thread::spawn(move || {
             let edits: Vec<(PathBuf, Edit)> = files.par_iter().filter_map(|f| {
-                let p = match &cur { Some((c, p)) if c == f => p.clone(), _ => read_params(f).unwrap_or_default() };
+                let p = match &cur { Some((c, p)) if c == f => p.clone(), _ => params_for(f) };
                 job(f, &p).map(|e| (f.clone(), e))
             }).collect();
             let n = edits.len();
@@ -1679,7 +1679,7 @@ impl App {
         }
         if match_roll {
             let src = self.scan.sel[0].clone();
-            let p0 = if self.current.as_ref() == Some(&src) { self.params.clone() } else { read_params(&src).unwrap_or_default() };
+            let p0 = if self.current.as_ref() == Some(&src) { self.params.clone() } else { params_for(&src) };
             match load::load_quick(&src, 1400) {
                 Ok(img) => {
                     let mut np = p0.neg.clone();
@@ -1727,7 +1727,7 @@ impl App {
         self.scan.busy = Some("Evening out exposure…".into());
         std::thread::spawn(move || {
             let small: Vec<(PathBuf, Rgb32FImage, Params)> = files.par_iter().filter_map(|f| {
-                let p = match &cur { Some((c, p)) if c == f => p.clone(), _ => read_params(f).unwrap_or_default() };
+                let p = match &cur { Some((c, p)) if c == f => p.clone(), _ => params_for(f) };
                 Some((f.clone(), load::load_quick(f, 360).ok()?, p))
             }).collect();
             // Median brightness of the centre of the rendered frame.
