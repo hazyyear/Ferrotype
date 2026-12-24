@@ -15,6 +15,13 @@ struct Gpu {
 }
 
 static BROKEN: AtomicBool = AtomicBool::new(false);
+/// Switched off in Settings.
+static OFF: AtomicBool = AtomicBool::new(false);
+
+/// Render on the CPU from now on (or on the GPU again), for a graphics driver that shows wrong pictures.
+pub fn switch_off(off: bool) {
+    OFF.store(off, Ordering::Relaxed);
+}
 /// Successful GPU passes, so tests can tell the GPU really ran.
 static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Below this many pixels, the copy to and from the GPU costs more than it saves.
@@ -50,7 +57,7 @@ pub fn warm_up() {
 }
 
 fn gpu() -> Option<&'static Gpu> {
-    if BROKEN.load(Ordering::Relaxed) || CPU_ONLY.with(|c| c.get()) {
+    if BROKEN.load(Ordering::Relaxed) || OFF.load(Ordering::Relaxed) || CPU_ONLY.with(|c| c.get()) {
         return None;
     }
     if let Some(g) = G.get() {
@@ -124,6 +131,7 @@ async fn init(allow_software: bool) -> Option<Gpu> {
 pub fn status() -> String {
     match G.get() {
         _ if BROKEN.load(Ordering::Relaxed) => "CPU (the GPU reported an error)".into(),
+        _ if OFF.load(Ordering::Relaxed) => "CPU (the GPU is switched off in Settings)".into(),
         Some(Some(g)) => format!("GPU: {}", g.name),
         Some(None) => "CPU (no usable GPU)".into(),
         None => "Not started yet".into(),
@@ -301,5 +309,9 @@ mod tests {
         check(&p);
         p.agx = true;
         check(&p);
+        // Past white, and every slider that bends the tones at its end.
+        let hard = Params { exposure: 2.0, highlights: -100.0, shadows: 100.0, whites: 60.0, blacks: -60.0, dehaze: 100.0, vibrance: 100.0, c_sh: 100.0, c_da: -100.0, c_li: 100.0, c_hi: -100.0, ..Default::default() };
+        check(&hard);
+        check(&Params { shadows: -100.0, dehaze: -100.0, vibrance: -100.0, ..hard });
     }
 }

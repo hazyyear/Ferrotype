@@ -353,6 +353,12 @@ pub fn layouts(model: &ScannerModel) -> Vec<(String, HolderLayout)> {
     out
 }
 
+/// The holder to start on: strips of 35 mm, which is what most rolls come back as. The scanner's own list
+/// starts with mounted slides.
+pub fn first_layout(model: &ScannerModel) -> usize {
+    layouts(model).iter().position(|(name, _)| name.contains("35 mm") && name.contains("Strip")).unwrap_or(0)
+}
+
 /// `FERROTYPE_DEMO_SCANNER=1` lists a pretend V800 (its recorded identity), so the Scanner page can be tried and
 /// shown without one. It can't scan.
 fn demo() -> bool {
@@ -390,6 +396,13 @@ mod tests {
     use super::*;
     use epscan::transport::Transport;
     use std::collections::VecDeque;
+
+    #[test]
+    fn the_page_starts_on_a_strip_of_35_mm() {
+        let s = demo_session().and_then(|s| Scanner::of(&s, "demo")).unwrap();
+        let name = &layouts(s.model)[first_layout(s.model)].0;
+        assert!(name.contains("Strip Holder") && name.contains("24 x 36"), "{name}");
+    }
 
     #[test]
     fn infrared_limit_and_focus_edges() {

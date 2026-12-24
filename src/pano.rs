@@ -414,9 +414,18 @@ fn align(sm: &[Small], focal_hint: Option<f64>, progress: &dyn Fn(&str)) -> Resu
             rot[p.i] = Some(mul(&m, &rj));
         }
     }
+    if found.is_empty() {
+        return Err("no overlap found between these photos. Each needs to share about a third of its view with the next".into());
+    }
     let missing: Vec<usize> = (0..n).filter(|k| rot[*k].is_none()).collect();
     if !missing.is_empty() {
         return Err(format!("no overlap found for photo {} (photos need about a third overlapping)", missing.iter().map(|k| (k + 1).to_string()).collect::<Vec<_>>().join(", ")));
+    }
+    // A bracket or a burst: with no turn between the photos there is no telling how wide the view is, and the result
+    // was a huge, stretched copy of one photo.
+    let moved = |p: &Pair| (p.h[0][2] / p.h[2][2]).hypot(p.h[1][2] / p.h[2][2]) / sm[p.i].w.max(sm[p.i].h) as f64;
+    if found.iter().map(moved).fold(0.0, f64::max) < 0.05 {
+        return Err("these photos all show the same view. A panorama needs photos that each show a little more of the scene".into());
     }
     let mut rot: Vec<M3> = rot.into_iter().flatten().collect();
 
@@ -606,7 +615,7 @@ pub fn boundary_warp(img: &Rgb32FImage, mask: &[bool], lw: usize, lh: usize) -> 
             let fx = l + (r - l) * (x as f32 + 0.5) / w as f32;
             let (t, b) = (sample(&top, fx), sample(&bot, fx));
             let sy = (t + (b - t) * fy) * h as f32 - 0.5;
-            let c = crate::develop::bilinear(img, fx * w as f32 - 0.5, sy);
+            let c = crate::develop::cubic(img, (fx * w as f32 - 0.5).clamp(0.0, (w - 1) as f32), sy.clamp(0.0, (h - 1) as f32));
             row[x * 3..x * 3 + 3].copy_from_slice(&c);
         }
     });
@@ -777,7 +786,7 @@ pub fn stitch(imgs: &[Rgb32FImage], focal_hint: Option<f64>, proj: Projection, m
                 }
                 if let Some((px, py)) = to_img(k, d) {
                     let wgt = feather(k, px, py);
-                    let c = crate::develop::bilinear(&imgs[k], px, py);
+                    let c = crate::develop::cubic(&imgs[k], px, py);
                     (0..3).for_each(|ch| acc[ch] += c[ch] * gains[k] * wgt);
                     wsum += wgt;
                 }
@@ -841,6 +850,10 @@ mod tests {
         let (cx, cy) = (pano.width() / 2, pano.height() / 2);
         let (a, b) = (pano.get_pixel(cx, cy).0, views[1].get_pixel(w / 2, h / 2).0);
         assert!((a[0] - b[0]).abs() < 0.08, "{a:?} {b:?}");
+        // The same view three times over, at three exposures, is a bracket: say so instead of stretching it.
+        let same: Vec<Rgb32FImage> = [0.5f32, 1.0, 1.6].iter().map(|g| { let mut v = views[1].clone(); v.iter_mut().for_each(|c| *c *= g); v }).collect();
+        let err = stitch(&same, None, Projection::Auto, 50.0, false, &|_| {}).unwrap_err();
+        assert!(err.contains("the same view"), "{err}");
     }
 
     /// A picture covering a slanted band of the frame is stretched out to fill all of it.

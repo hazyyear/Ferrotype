@@ -7,6 +7,10 @@ use std::path::{Path, PathBuf};
 /// The size every photo is brought to before measuring.
 pub const SIZE: u32 = 1024;
 
+/// The size of the preview scores start from: the one Cull shows. A preview made smaller first scores higher, so frames
+/// you had looked at used to lose to the ones beside them.
+pub const PREVIEW: u32 = 2560;
+
 /// Score a linear picture. Takes the strongest 1% of edges (Laplacian of gamma-encoded luma): one sharp
 /// subject on a blurred background still scores high, a frame missed everywhere scores low.
 pub fn score(img: &Rgb32FImage) -> u8 {
@@ -44,7 +48,7 @@ pub fn edges(img: &Rgb32FImage) -> f32 {
 
 /// Score a file from its fast preview (the JPEG a RAW carries), or None when it can't be read.
 pub fn score_file(f: &Path) -> Option<u8> {
-    crate::load::load_quick(f, SIZE).ok().map(|img| score(&img))
+    crate::load::load_quick(f, PREVIEW).ok().map(|img| score(&img))
 }
 
 /// Score many files in parallel, reporting each as it finishes.

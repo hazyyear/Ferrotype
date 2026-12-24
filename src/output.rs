@@ -60,10 +60,26 @@ pub fn fit_canvas(img: Rgb32FImage, mut w: u32, mut h: u32, turn: bool, white: b
     }
     let k = if fill { (w as f32 / iw as f32).max(h as f32 / ih as f32) } else { (w as f32 / iw as f32).min(h as f32 / ih as f32) };
     let (sw, sh) = (((iw as f32 * k).round() as u32).max(1), ((ih as f32 * k).round() as u32).max(1));
+    // A long panorama filling a small print is mostly cut off: do that first, or the whole of it is enlarged.
+    if fill && sw as u64 * sh as u64 > 8 * w as u64 * h as u64 {
+        let (cw, ch) = (((w as f32 / k).ceil() as u32).clamp(1, iw), ((h as f32 / k).ceil() as u32).clamp(1, ih));
+        let part = image::imageops::crop_imm(&img, (iw - cw) / 2, (ih - ch) / 2, cw, ch).to_image();
+        return fit_canvas(part, w, h, false, white, fill);
+    }
     let scaled = image::imageops::resize(&img, sw, sh, image::imageops::FilterType::CatmullRom);
     let mut out = Rgb32FImage::from_pixel(w, h, image::Rgb([if white { 1.0 } else { 0.0 }; 3]));
     image::imageops::replace(&mut out, &scaled, (w as i64 - sw as i64) / 2, (h as i64 - sh as i64) / 2);
     out
+}
+
+/// The watermark's logo, if there is one, can be read. Without this a mistyped name printed a whole roll unmarked.
+pub fn check_logo(logo: &str) -> Result<(), String> {
+    let logo = logo.trim();
+    if logo.is_empty() {
+        return Ok(());
+    }
+    let r = image::ImageReader::open(logo).and_then(|r| r.with_guessed_format()).map_err(|e| e.to_string()).and_then(|r| r.into_dimensions().map_err(|e| e.to_string()));
+    r.map(drop).map_err(|e| format!("the watermark's logo {logo} can't be read ({e})"))
 }
 
 /// Text or logo in a corner (0 bottom right, 1 bottom left, 2 top right, 3 top left, 4 centre).
@@ -128,7 +144,7 @@ pub fn watermark(img: &mut Rgb32FImage, text: &str, logo: &str, pos: u8, size: f
 
 /// The film stock's full name when the photo is a converted negative.
 pub fn stock_name(p: &Params) -> Option<String> {
-    p.neg.enabled.then(|| crate::negative::STOCKS.iter().find(|s| s.id == p.neg.stock).map(|s| format!("{} {}", s.brand, s.name))).flatten()
+    p.neg.enabled.then(|| crate::negative::STOCKS.iter().find(|s| s.id == p.neg.stock).map(crate::negative::full_name)).flatten()
 }
 
 /// Tokens for file-name patterns, with what each one gives.
@@ -348,7 +364,9 @@ pub fn exif_tiff_with(shot: &Shot, description: &str, r: &Rights) -> Vec<u8> {
     let mut ifd0: Vec<(u16, Val)> = vec![];
     for (tag, v) in [(0x010Eu16, description), (0x010F, shot.make.as_str()), (0x0110, shot.model.as_str()), (0x0131, "Ferrotype"), (0x013B, r.creator.as_str()), (0x8298, r.copyright.as_str())] {
         if !v.trim().is_empty() {
-            ifd0.push((tag, Val::Ascii(v.trim().to_string())));
+            // A JPEG has room for 64 KB of all this together. The XMP next to it holds the long version.
+            let v = v.trim();
+            ifd0.push((tag, Val::Ascii(v[..v.floor_char_boundary(8000)].to_string())));
         }
     }
     let mut exif: Vec<(u16, Val)> = vec![];
@@ -568,7 +586,8 @@ pub fn jpeg_segments(e: &Embed) -> Vec<u8> {
         body.extend_from_slice(e.xmp.as_bytes());
         out.extend(segment(0xE1, &body));
     }
-    if !e.icc.is_empty() {
+    // (No profile is over 16 MB; the pieces are numbered in one byte.)
+    if !e.icc.is_empty() && e.icc.len() <= 255 * 65_519 {
         let chunks: Vec<&[u8]> = e.icc.chunks(65_519).collect();
         for (i, c) in chunks.iter().enumerate() {
             let mut body = b"ICC_PROFILE\0".to_vec();
@@ -585,8 +604,8 @@ pub fn jpeg_segments(e: &Embed) -> Vec<u8> {
 pub fn write_tiff(img: &image::ImageBuffer<image::Rgb<u16>, Vec<u16>>, path: &Path, e: &Embed) -> Result<(), String> {
     use tiff::encoder::{Rational, TiffEncoder, colortype::RGB16};
     use tiff::tags::{ResolutionUnit, Tag};
-    let f = std::fs::File::create(path).map_err(|e| e.to_string())?;
-    let mut enc = TiffEncoder::new(std::io::BufWriter::new(f)).map_err(|e| e.to_string())?;
+    let mut f = std::io::BufWriter::new(std::fs::File::create(path).map_err(|e| e.to_string())?);
+    let mut enc = TiffEncoder::new(&mut f).map_err(|e| e.to_string())?;
     let mut im = enc.new_image::<RGB16>(img.width(), img.height()).map_err(|e| e.to_string())?;
     let err = |e: tiff::TiffError| e.to_string();
     {
@@ -602,7 +621,23 @@ pub fn write_tiff(img: &image::ImageBuffer<image::Rgb<u16>, Vec<u16>>, path: &Pa
     if let Some(dpi) = e.dpi {
         im.resolution(ResolutionUnit::Inch, Rational { n: dpi as u32, d: 1 });
     }
-    im.write_data(img.as_raw()).map_err(err)
+    im.write_data(img.as_raw()).map_err(err)?;
+    // What is still in the buffer may be what a full disk has no room for: dropping it would say nothing.
+    std::io::Write::flush(&mut f).map_err(|e| e.to_string())
+}
+
+/// A 32-bit float EXR, what merged photos are kept as. A file that can't be finished is removed.
+pub fn write_exr(img: Rgb32FImage, path: &Path) -> Result<(), String> {
+    let _out = crate::saver::output(path);
+    let write = || {
+        let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
+        image::DynamicImage::ImageRgb32F(img).write_to(&mut f, image::ImageFormat::OpenExr).map_err(std::io::Error::other)?;
+        std::io::Write::flush(&mut f)
+    };
+    write().map_err(|e| {
+        let _ = std::fs::remove_file(path);
+        crate::saver::why(&e)
+    })
 }
 
 /// An 8-bit PNG with an eXIf chunk, the XMP packet (iTXt) and the ICC profile from `e` (an sRGB chunk when none).

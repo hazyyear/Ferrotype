@@ -22,6 +22,41 @@ fn bare_light(c: &[f32], base: [f32; 3]) -> bool {
 /// `negative::auto_base` would take, since it is brighter still). Holes are near neutral, so when the film without
 /// near-neutral highlights is orange, that is the base; otherwise (black and white film, slides) the plain auto base.
 pub fn film_base(img: &Rgb32FImage) -> [f32; 3] {
+    if img.width().max(img.height()) > 1600 { film_and_light(&crate::load::fit(img, 1400)).0 } else { film_and_light(img).0 }
+}
+
+/// `film_base`, and which pixels are near-neutral highlights: bare light on a scan, white things in a photo.
+fn film_and_light(img: &Rgb32FImage) -> ([f32; 3], Vec<bool>) {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let light: Vec<bool> = img.chunks(3).map(|c| {
+        let (lo, hi) = (c[0].min(c[1]).min(c[2]), c[0].max(c[1]).max(c[2]));
+        lo > 0.5 && hi < lo * 1.3
+    }).collect();
+    // The edges of each hole blend light with base: leave out a margin around them too.
+    let r = (w.max(h) / 700).max(2);
+    let mut near_light = vec![false; light.len()];
+    for i in (0..light.len()).filter(|i| light[*i]) {
+        let (x, y) = (i % w, i / w);
+        for row in y.saturating_sub(r)..(y + r + 1).min(h) {
+            near_light[row * w + x.saturating_sub(r)..row * w + (x + r + 1).min(w)].fill(true);
+        }
+    }
+    let film: Vec<f32> = img.chunks(3).zip(&near_light).filter(|(_, near)| !**near).flat_map(|(c, _)| [c[0], c[1], c[2]]).collect();
+    if film.len() >= 300 {
+        let n = (film.len() / 3) as u32;
+        let b = crate::negative::auto_base(&Rgb32FImage::from_raw(n, 1, film).unwrap());
+        if crate::negative::orange_mask(b) {
+            return (b, light);
+        }
+    }
+    (crate::negative::auto_base(img), light)
+}
+
+/// Whether a scan is a colour negative beyond doubt, so it may be converted without asking. A warm photo has an
+/// orange highlight somewhere too, and converting one of those on sight inverted ordinary photos: so the orange
+/// has to be as strong as a film's mask (three to eight times more red than blue on the C-41 and ECN-2 films that
+/// have one), and what is white in the picture has to be bare light, which is flat, not a shaded white thing.
+pub fn is_colour_negative(img: &Rgb32FImage) -> bool {
     let small;
     let img = if img.width().max(img.height()) > 1600 {
         small = crate::load::fit(img, 1400);
@@ -29,45 +64,66 @@ pub fn film_base(img: &Rgb32FImage) -> [f32; 3] {
     } else {
         img
     };
-    let (w, h) = (img.width() as usize, img.height() as usize);
-    let light: Vec<bool> = img.chunks(3).map(|c| {
-        let (lo, hi) = (c[0].min(c[1]).min(c[2]), c[0].max(c[1]).max(c[2]));
-        lo > 0.5 && hi < lo * 1.3
-    }).collect();
-    // The edges of each hole blend light with base: leave out a margin around them too.
-    let r = (w.max(h) / 700).max(2) as isize;
-    let near_light = |i: usize| {
-        let (x, y) = ((i % w) as isize, (i / w) as isize);
-        (-r..=r).any(|dy| (-r..=r).any(|dx| {
-            let (nx, ny) = (x + dx, y + dy);
-            nx >= 0 && ny >= 0 && (nx as usize) < w && (ny as usize) < h && light[ny as usize * w + nx as usize]
-        }))
-    };
-    let film: Vec<f32> = img.chunks(3).enumerate().filter(|(i, _)| !near_light(*i)).flat_map(|(_, c)| [c[0], c[1], c[2]]).collect();
-    if film.len() >= 300 {
-        let n = (film.len() / 3) as u32;
-        let b = crate::negative::auto_base(&Rgb32FImage::from_raw(n, 1, film).unwrap());
-        if crate::negative::orange_mask(b) {
-            return b;
-        }
+    let (base, light) = film_and_light(img);
+    if !crate::negative::orange_mask(base) || base[0] < base[2] * 2.8 {
+        return false;
     }
-    crate::negative::auto_base(img)
+    let mut l: Vec<f32> = img.chunks(3).zip(&light).filter(|(_, on)| **on).map(|(c, _)| luma([c[0], c[1], c[2]])).collect();
+    if l.len() * 1000 < light.len() {
+        return true;
+    }
+    l.sort_unstable_by(f32::total_cmp);
+    let top = l[l.len() * 9 / 10];
+    l.iter().filter(|v| **v > top * 0.8).count() * 4 > l.len() * 3
 }
 
 /// Per pixel: is this picture (not the dark holder, not bare film base, not light through a sprocket hole)?
-fn content_mask(img: &Rgb32FImage, neg: bool) -> Vec<bool> {
-    let base = film_base(img);
+fn content_mask(img: &Rgb32FImage, neg: bool, base: [f32; 3]) -> Vec<bool> {
     let bl = luma(base);
-    img.chunks(3).map(|c| {
+    // The holder is near black and grey. The densest parts of a negative (its highlights) are dark too, but keep
+    // the film's colour cast, so only very dark grey counts as holder.
+    let dark: Vec<bool> = img.chunks(3).map(|c| {
         let l = luma([c[0], c[1], c[2]]);
-        // The holder is near black and grey. The densest parts of a negative (its highlights) are dark too,
-        // but keep the film's colour cast, so only very dark grey counts as holder.
         let (lo, hi) = (c[0].min(c[1]).min(c[2]), c[0].max(c[1]).max(c[2]));
-        let holder = l < 0.02 * bl || (l < 0.15 * bl && hi < lo.max(1e-5) * 1.6) || (!neg && l < 0.3 * bl);
+        l < 0.02 * bl || (l < 0.15 * bl && hi < lo.max(1e-5) * 1.6)
+    }).collect();
+    // And it is outside the film. A dense, greyish part of the picture with rebate round it is not the holder,
+    // and counting it as one cut frames short or in two.
+    let holder = reached_from_edge(&dark, img.width() as usize, img.height() as usize);
+    img.chunks(3).zip(holder).map(|(c, holder)| {
         // Bare film (rebate, gaps between frames) is close to the base colour; only negatives have one.
-        let bare = neg && ((0..3).all(|k| (c[k] / base[k] - 1.0).abs() < 0.08) || bare_light(c, base));
+        // The light falls off to the sides of a camera scan: a bit darker is still bare if its colour is the same.
+        let r = [c[0] / base[0], c[1] / base[1], c[2] / base[2]];
+        let m = (r[0] + r[1] + r[2]) / 3.0;
+        let bare = neg && (r.iter().all(|r| (r - 1.0).abs() < 0.08) || (m > 0.85 && m < 1.0 && r.iter().all(|r| (r / m - 1.0).abs() < 0.04)) || bare_light(c, base));
         !holder && !bare
     }).collect()
+}
+
+/// Whether a scan has next to no colour, as one of black and white film has: most of it is close to grey.
+pub fn is_grey(img: &Rgb32FImage) -> bool {
+    let grey = img.chunks(3).filter(|c| {
+        let (lo, hi) = (c[0].min(c[1]).min(c[2]), c[0].max(c[1]).max(c[2]));
+        hi - lo < hi * 0.12 + 0.004
+    }).count();
+    grey * 10 > img.len() / 3 * 9
+}
+
+/// The parts of a mask joined to the picture's edge.
+fn reached_from_edge(mask: &[bool], w: usize, h: usize) -> Vec<bool> {
+    let mut out = vec![false; mask.len()];
+    let mut todo: Vec<usize> = (0..w).flat_map(|x| [x, (h - 1) * w + x]).chain((0..h).flat_map(|y| [y * w, y * w + w - 1])).filter(|i| mask[*i]).collect();
+    todo.iter().for_each(|i| out[*i] = true);
+    while let Some(i) = todo.pop() {
+        let (x, y) = (i % w, i / w);
+        for j in [(x > 0).then(|| i - 1), (x + 1 < w).then(|| i + 1), (y > 0).then(|| i - w), (y + 1 < h).then(|| i + w)].into_iter().flatten() {
+            if mask[j] && !out[j] {
+                out[j] = true;
+                todo.push(j);
+            }
+        }
+    }
+    out
 }
 
 /// Longest run of indices where `on` holds.
@@ -106,59 +162,190 @@ fn fill_gaps(mut on: Vec<bool>, max_gap: usize) -> Vec<bool> {
     on
 }
 
-/// Crop [left, top, right, bottom] that trims the holder and film rebate around a single frame.
+/// The longest stretch of picture along a line of shares (how much of each row or column is picture), with short
+/// gaps closed. Its ends reach out over lines with only a little picture in them: a frame's edge that is mostly
+/// black in the scene is nearly bare film.
+fn picture_run(share: &[f32], gap: usize) -> Option<(usize, usize)> {
+    let run = longest_run(fill_gaps(share.iter().map(|s| *s > 0.2).collect(), gap).into_iter())?;
+    Some(reach(share, run, (0, share.len())))
+}
+
+fn reach(share: &[f32], (mut a, mut b): (usize, usize), (from, to): (usize, usize)) -> (usize, usize) {
+    while a > from && share[a - 1] > 0.05 {
+        a -= 1;
+    }
+    while b < to && share[b] > 0.05 {
+        b += 1;
+    }
+    (a, b)
+}
+
+/// Crop [left, top, right, bottom] that trims the holder and film rebate around a single frame. None when there
+/// is nothing around it to trim: the scan is the picture already, or its edges can't be told.
 pub fn auto_crop(frame: &Rgb32FImage, neg: bool) -> Option<[f32; 4]> {
     let (w, h) = (frame.width() as usize, frame.height() as usize);
-    let m = content_mask(frame, neg);
+    let m = content_mask(frame, neg, film_base(frame));
     let gap = w.min(h) / 50;
-    let rows = longest_run(fill_gaps((0..h).map(|y| m[y * w..(y + 1) * w].iter().filter(|v| **v).count() as f32 > 0.2 * w as f32).collect(), gap).into_iter())?;
-    let cols = longest_run(fill_gaps((0..w).map(|x| (rows.0..rows.1).filter(|y| m[y * w + x]).count() as f32 > 0.2 * (rows.1 - rows.0) as f32).collect(), gap).into_iter())?;
-    // A little inset so no sliver of edge survives.
-    let (ix, iy) = (0.006 * w as f32, 0.006 * h as f32);
-    let c = [
-        (cols.0 as f32 + ix) / w as f32,
-        (rows.0 as f32 + iy) / h as f32,
-        (w as f32 - cols.1 as f32 + ix) / w as f32,
-        (h as f32 - rows.1 as f32 + iy) / h as f32,
-    ];
-    (c[0] + c[2] < 0.9 && c[1] + c[3] < 0.9).then_some(c.map(|v| v.max(0.0)))
+    let rows = picture_run(&(0..h).map(|y| m[y * w..(y + 1) * w].iter().filter(|v| **v).count() as f32 / w as f32).collect::<Vec<_>>(), gap)?;
+    let cols = picture_run(&(0..w).map(|x| (rows.0..rows.1).filter(|y| m[y * w + x]).count() as f32 / (rows.1 - rows.0) as f32).collect::<Vec<_>>(), gap)?;
+    // A little inset so no sliver of edge survives, on the sides that have an edge.
+    let side = |cut: usize, of: usize| if cut == 0 { 0.0 } else { cut as f32 / of as f32 + 0.006 };
+    let c = [side(cols.0, w), side(rows.0, h), side(w - cols.1, w), side(h - rows.1, h)];
+    (c != [0.0; 4] && c[0] + c[2] < 0.9 && c[1] + c[3] < 0.9).then_some(c)
 }
 
 /// Crops for each frame of a strip scan, in order along its long side. Gaps are runs of bare film or holder.
 pub fn split_strip(frame: &Rgb32FImage, neg: bool) -> Vec<[f32; 4]> {
+    let base = film_base(frame);
+    let found = split_at(frame, neg, base);
+    // Black and white film is grey, so light through the sprocket holes is taken for its base and the film itself
+    // for picture. When that finds no strip, look again with the next tone down as the base.
+    if neg && found.len() < 2 && !crate::negative::orange_mask(base) {
+        if let Some(b) = clear_grey(frame, luma(base) * 0.85) {
+            let again = split_at(frame, neg, b);
+            if again.len() >= 2 {
+                return again;
+            }
+        }
+    }
+    found
+}
+
+/// The clear film of a black and white strip: the brightest tone below `light` that a good part of the scan has,
+/// which on a strip is the rebate and the gaps.
+fn clear_grey(img: &Rgb32FImage, light: f32) -> Option<[f32; 3]> {
+    let mut l: Vec<f32> = img.chunks(3).map(|c| luma([c[0], c[1], c[2]])).filter(|l| *l < light).collect();
+    l.sort_unstable_by(f32::total_cmp);
+    let many = l.len() / 12;
+    // Down from the top until this many pixels lie within an eighth of each other.
+    let at = (many..l.len()).rev().find(|i| l[i - many] > l[*i] * 0.88)?;
+    Some([l[at - many / 2]; 3])
+}
+
+fn split_at(frame: &Rgb32FImage, neg: bool, base: [f32; 3]) -> Vec<[f32; 4]> {
     let (w, h) = (frame.width() as usize, frame.height() as usize);
-    let m = content_mask(frame, neg);
+    let m = content_mask(frame, neg, base);
     let horizontal = w >= h;
     let (long, short) = if horizontal { (w, h) } else { (h, w) };
     let at = |i: usize, j: usize| if horizontal { m[j * w + i] } else { m[i * w + j] };
+    let share: Vec<f32> = (0..long).map(|i| (0..short).filter(|j| at(i, *j)).count() as f32 / short as f32).collect();
+    let runs = |gap: usize| {
+        let filled = fill_gaps(share.iter().map(|s| *s > 0.2).collect(), gap);
+        let mut frames: Vec<(usize, usize)> = vec![];
+        let mut i = 0;
+        while i < long {
+            if !filled[i] {
+                i += 1;
+                continue;
+            }
+            let s = i;
+            while i < long && filled[i] {
+                i += 1;
+            }
+            // Anything much narrower than a frame is a light leak or the strip's edge, not a frame.
+            if (i - s) as f32 > 0.4 * short as f32 {
+                frames.push((s, i));
+            }
+        }
+        frames
+    };
     // Gaps between frames are about a tenth of the frame's height; anything much shorter is inside a frame.
-    let filled = fill_gaps((0..long).map(|i| (0..short).filter(|j| at(i, *j)).count() as f32 > 0.2 * short as f32).collect(), short / 40);
-    let mut frames = vec![];
-    let mut i = 0;
-    while i < long {
-        if !filled[i] {
-            i += 1;
-            continue;
-        }
-        let s = i;
-        while i < long && filled[i] {
-            i += 1;
-        }
-        // Anything much narrower than a frame is a light leak or the strip's edge, not a frame.
-        if (i - s) as f32 > 0.4 * short as f32 {
-            frames.push((s, i));
+    let mut frames = runs(short / 40);
+    // Some cameras leave hardly any gap. When that gives a run of several frames in one, every sliver counts,
+    // as long as what it splits into is even.
+    if frames.iter().any(|f| f.1 - f.0 > short * 3 / 2) {
+        let fine = runs(1);
+        let most = fine.iter().map(|f| f.1 - f.0).max().unwrap_or(0) as f32;
+        if fine.len() > frames.len() && fine.iter().all(|f| (f.1 - f.0) as f32 > most * 0.94) {
+            frames = fine;
         }
     }
-    frames.iter().map(|&(a, b)| {
-        // The frame's extent across the strip.
-        let rows = fill_gaps((0..short).map(|j| (a..b).filter(|i| at(*i, j)).count() as f32 > 0.2 * (b - a) as f32).collect(), short / 50);
-        let across = longest_run(rows.into_iter()).unwrap_or((0, short));
+    for k in 0..frames.len() {
+        let from = if k == 0 { 0 } else { frames[k - 1].1 };
+        let to = frames.get(k + 1).map_or(long, |n| n.0);
+        frames[k] = reach(&share, frames[k], (from, to));
+    }
+    // Each frame's extent across the strip. The film lies straight, so one that differs from the others' was
+    // misread (a black sky looks like rebate) and takes theirs.
+    let across = |&(a, b): &(usize, usize)| {
+        let share: Vec<f32> = (0..short).map(|j| (a..b).filter(|i| at(*i, j)).count() as f32 / (b - a) as f32).collect();
+        picture_run(&share, short / 50).unwrap_or((0, short))
+    };
+    let mut cross: Vec<(usize, usize)> = frames.iter().map(across).collect();
+    if cross.len() > 2 {
+        let mid = |mut v: Vec<usize>| { v.sort_unstable(); v[v.len() / 2] };
+        let (s, e) = (mid(cross.iter().map(|c| c.0).collect()), mid(cross.iter().map(|c| c.1).collect()));
+        for c in &mut cross {
+            if c.0.abs_diff(s) > short / 30 || c.1.abs_diff(e) > short / 30 {
+                *c = (s, e);
+            }
+        }
+    }
+    let tall = cross.iter().map(|c| c.1 - c.0).max().unwrap_or(short);
+    let even = even_out(&frames, tall, long);
+    even.iter().map(|&(a, b)| {
+        // A frame that was made whole or divided takes the extent of the one it came from.
+        let k = frames.iter().position(|f| f.0 < b && a < f.1).unwrap_or(0);
+        let across = cross[k];
         // A few pixels in from each edge (the same number on both axes), so no sliver of gap or rebate survives.
         let inset = 0.008 * short as f32;
         let (l0, l1) = ((a as f32 + inset) / long as f32, (long as f32 - b as f32 + inset) / long as f32);
         let (s0, s1) = ((across.0 as f32 + inset) / short as f32, (short as f32 - across.1 as f32 + inset) / short as f32);
         if horizontal { [l0, s0, l1, s1] } else { [s0, l0, s1, l1] }
     }).collect()
+}
+
+/// Frame lengths over heights of the common formats on a strip: half frame, 6x6, 6x4.5 lying, 6x7, 35 mm and 6x9,
+/// XPan.
+const FORMATS: [f32; 6] = [0.75, 1.0, 1.33, 1.22, 1.5, 2.7];
+
+/// The frames of one strip are all as long as the camera's gate, and evenly spaced by its film advance. A frame
+/// that came out short (its edge is black in the scene, so it reads as bare film) is made whole from its
+/// neighbours, and one that came out long (two frames with no clear film between them) is divided. Left as they
+/// are when the frames don't agree on a length.
+fn even_out(frames: &[(usize, usize)], tall: usize, long: usize) -> Vec<(usize, usize)> {
+    let len = |f: &(usize, usize)| (f.1 - f.0) as f32;
+    let alike = |x: f32, y: f32| (x / y - 1.0).abs() < 0.05;
+    let agree = |x: f32| frames.iter().filter(|f| alike(len(f), x)).count();
+    let format = |x: f32| FORMATS.iter().any(|f| alike(x / tall.max(1) as f32, *f));
+    // The length most frames share; between lengths with as many, a known format's, then the longer.
+    let Some(one) = frames.iter().map(len).filter(|x| agree(*x) > 1 || format(*x)).max_by(|x, y| (agree(*x), format(*x)).cmp(&(agree(*y), format(*y))).then(x.total_cmp(y))) else { return frames.to_vec() };
+    let good: Vec<&(usize, usize)> = frames.iter().filter(|f| alike(len(f), one)).collect();
+    let one = good.iter().map(|f| len(f)).sum::<f32>() / good.len() as f32;
+    // From frame to frame: measured between good neighbours, else a frame and the narrowest gap seen.
+    let mut steps: Vec<f32> = good.windows(2).map(|p| (p[1].0 - p[0].0) as f32).filter(|d| *d < one * 1.4).collect();
+    steps.sort_by(f32::total_cmp);
+    let gap = frames.windows(2).map(|p| p[1].0.saturating_sub(p[0].1) as f32).fold(f32::MAX, f32::min);
+    let step = steps.get(steps.len() / 2).copied().unwrap_or(one + if gap < one * 0.2 { gap } else { one * 0.05 });
+    let mut out: Vec<(usize, usize)> = vec![];
+    for (k, f) in frames.iter().enumerate() {
+        let l = len(f);
+        if alike(l, one) {
+            out.push(*f);
+        } else if l > one * 1.5 {
+            let n = ((l + step - one) / step).round().max(1.0) as usize;
+            // Spread over what was found, so a slightly wrong step doesn't add up.
+            let each = (l - one) / (n - 1).max(1) as f32;
+            out.extend((0..n).map(|i| f.0 as f32 + each * i as f32).map(|a| (a as usize, (a + one) as usize)));
+        } else if l < one {
+            // Where the neighbour before or after puts it; it has to cover what was found and touch no other frame.
+            let before = out.last().map(|p: &(usize, usize)| p.0 as f32 + step);
+            let after = frames.get(k + 1).filter(|n| alike(len(n), one)).map(|n| n.0 as f32 - step);
+            let lowest = (f.1 as f32 - one).max(out.last().map_or(0.0, |p| p.1 as f32));
+            let highest = (f.0 as f32).min(frames.get(k + 1).map_or(long as f32, |n| n.0 as f32) - one);
+            let near = one * 0.04;
+            match before.into_iter().chain(after).find(|a| *a > lowest - near && *a < highest + near) {
+                Some(a) if lowest <= highest + near => {
+                    let a = a.max(0.0);
+                    out.push((a as usize, ((a + one) as usize).min(long)));
+                }
+                _ => out.push(*f),
+            }
+        } else {
+            out.push(*f);
+        }
+    }
+    out
 }
 
 /// Dust and specks: small blobs much darker than their surroundings on the scan (dust blocks light, so it is dark
@@ -561,6 +748,102 @@ mod tests {
         let h = img.height() as f32;
         // Top of each frame: the border, the rebate with its holes, then the picture.
         assert!((f[2][1] * h - (16.0 + 24.0)).abs() < 3.0, "{:?}", f[2]);
+    }
+
+    /// A strip whose frames are awkward: a grey, dense stretch right across one (it looks like the holder), one
+    /// with a black edge (it looks like bare film), and two with no clear film between them.
+    fn awkward_strip(touching: bool) -> (Rgb32FImage, Vec<u32>) {
+        let (fw, fh, gap, reb) = (180u32, 120u32, 10u32, 26u32);
+        let starts: Vec<u32> = (0..5).map(|k| 14 + k * (fw + gap)).collect();
+        let base = [0.76, 0.40, 0.21];
+        let s = starts.clone();
+        let img = Rgb32FImage::from_fn(14 * 2 + 5 * fw + 4 * gap, fh + 2 * reb, |x, y| {
+            if (6..16).contains(&(y % (fh + reb + 4))) && x % 30 < 12 {
+                return image::Rgb([0.98; 3]); // a sprocket hole
+            }
+            let Some(k) = s.iter().position(|a| (*a..*a + fw).contains(&x)).filter(|_| (reb..reb + fh).contains(&y)) else {
+                // Between the last two: fogged, so not clear film.
+                let fogged = touching && x > s[3] && x < s[4] + fw && (reb..reb + fh).contains(&y);
+                return image::Rgb(if fogged { base.map(|b| b * 0.5) } else { base });
+            };
+            let (u, v) = (x - s[k], y - reb);
+            match k {
+                1 if (60..110).contains(&u) => image::Rgb([0.012, 0.011, 0.010]),
+                2 if u > 150 => image::Rgb(base),
+                _ => image::Rgb(base.map(|b| b * (0.1 + 0.5 * ((u / 9 + v / 7) % 5) as f32 / 5.0))),
+            }
+        });
+        (img, starts)
+    }
+
+    #[test]
+    fn frames_with_dense_or_black_parts_are_found_whole() {
+        for touching in [false, true] {
+            let (img, starts) = awkward_strip(touching);
+            let f = split_strip(&img, true);
+            let w = img.width() as f32;
+            let got: Vec<(f32, f32)> = f.iter().map(|c| (c[0] * w, w - c[2] * w)).collect();
+            assert_eq!(f.len(), 5, "touching {touching}: {got:?}");
+            for (g, s) in got.iter().zip(&starts) {
+                assert!((g.0 - *s as f32).abs() < 6.0 && (g.1 - (*s + 180) as f32).abs() < 6.0, "touching {touching}: {got:?} for {starts:?}");
+            }
+        }
+    }
+
+    /// Black and white film: its base is grey, and only light through the sprocket holes is brighter.
+    #[test]
+    fn a_black_and_white_strip_splits_too() {
+        let (mut img, starts) = awkward_strip(false);
+        img.pixels_mut().for_each(|p| if p.0[2] < 0.9 { p.0 = [p.0[1] * 1.5; 3] });
+        let f = split_strip(&img, true);
+        assert_eq!(f.len(), 5, "{f:?}");
+        assert!((f[3][0] * img.width() as f32 - starts[3] as f32).abs() < 6.0);
+    }
+
+    #[test]
+    fn hardly_any_gap_still_splits() {
+        let base = [0.76, 0.40, 0.21];
+        let img = Rgb32FImage::from_fn(20 + 4 * 183, 160, |x, y| {
+            let u = x.wrapping_sub(10);
+            image::Rgb(if u < 4 * 183 && u % 183 < 180 && (20..140).contains(&y) { base.map(|b| b * (0.1 + 0.5 * ((u / 9 + y / 7) % 5) as f32 / 5.0)) } else { base })
+        });
+        assert_eq!(split_strip(&img, true).len(), 4);
+    }
+
+    #[test]
+    fn a_picture_with_nothing_round_it_is_not_cropped() {
+        // Tight crop of a negative: dense at the top, nearly bare at the bottom.
+        let base = [0.76, 0.40, 0.21];
+        let img = Rgb32FImage::from_fn(240, 160, |x, y| image::Rgb(base.map(|b| b * (0.05 + 0.8 * y as f32 / 160.0 * (0.8 + 0.2 * ((x / 8) % 2) as f32)))));
+        assert_eq!(auto_crop(&img, true), None);
+    }
+
+    #[test]
+    fn negatives_are_told_from_warm_photos() {
+        assert!(is_colour_negative(&strip_with_holes(5)));
+        assert!(is_colour_negative(&awkward_strip(true).0));
+        // A white cup on a wooden table: orange once the white is left out, but the white is shaded.
+        let cup = Rgb32FImage::from_fn(300, 200, |x, y| {
+            let d = ((x as f32 - 150.0).powi(2) + (y as f32 - 100.0).powi(2)).sqrt() / 60.0;
+            image::Rgb(if d < 1.0 { [1.0 - 0.45 * d, 0.97 - 0.43 * d, 0.92 - 0.42 * d] } else { [0.6, 0.3, 0.12].map(|v| v * (0.4 + 0.6 * ((x / 11 + y / 3) % 4) as f32 / 3.0)) })
+        });
+        assert!(crate::negative::orange_mask(film_base(&cup)), "this is what fooled it before");
+        assert!(!is_colour_negative(&cup));
+        // Skin and warm light: an orange highlight, but nowhere near a film's mask.
+        let warm = Rgb32FImage::from_fn(300, 200, |x, _| image::Rgb([0.95, 0.68, 0.52].map(|v| v * x as f32 / 300.0)));
+        assert!(!is_colour_negative(&warm));
+    }
+
+    /// `FT_SCANS="a.tif b.jpg" cargo test --release try_scans -- --ignored --nocapture`: what is made of real files.
+    #[test]
+    #[ignore]
+    fn try_scans() {
+        for f in std::env::var("FT_SCANS").unwrap_or_default().split_whitespace() {
+            let img = crate::load::load_quick(Path::new(f), 1800).unwrap();
+            let t = std::time::Instant::now();
+            let neg = is_colour_negative(&img) || f.contains("bw");
+            println!("{f} {:?}\n  negative {neg}, base {:.2?}\n  crop {:.3?}\n  strip {:.3?}  ({:.0} ms)", img.dimensions(), film_base(&img), auto_crop(&img, neg), split_strip(&img, neg), t.elapsed().as_secs_f64() * 1e3);
+        }
     }
 
     #[test]

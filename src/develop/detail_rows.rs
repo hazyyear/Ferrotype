@@ -16,6 +16,9 @@
 //! (`COL_BAND`), and the sum's rounding depends on where it started, so a chain here starts its sums at the same
 //! rows: the picture is cut into tasks of whole bands, and a task first runs its column passes over the bands
 //! just above its own to arrive at its first row with the same sums.
+//!
+//! A box under three pixels wide (`r` is 0), which is what sharpening and noise reduction come to in the preview and
+//! in small prints, has no running sum: its rows skip the turning, and its tasks need only the three rows either side.
 
 use super::tone_block::{hue_of, Smooth};
 use super::*;
@@ -35,20 +38,27 @@ type Across = [f32; LANES];
 /// apart in one loop, so the processor works on all three sums while each waits. Each row's sums are the same
 /// adds in the same order as `box_row` makes.
 #[inline(always)]
-fn rows3(t0: &[Across], t: &mut [Vec<Across>; 3], w: usize, r: usize) {
-    let inv = 1.0 / (2 * r + 1) as f32;
+fn rows3(t0: &[Across], t: &mut [Vec<Across>; 3], w: usize, b: BoxWidth) {
+    // (Two loops of their own, so that a box of whole pixels does no more work than it needs.)
+    if b.edge > 0.0 { rows3_with::<true>(t0, t, w, b) } else { rows3_with::<false>(t0, t, w, b) }
+}
+
+#[inline(always)]
+fn rows3_with<const EDGE: bool>(t0: &[Across], t: &mut [Vec<Across>; 3], w: usize, b: BoxWidth) {
+    let (r, edge, inv) = (b.r, b.edge, b.inv());
     let [t1, t2, t3] = t;
     let (t0, t1, t2, t3) = (&t0[..w], &mut t1[..w], &mut t2[..w], &mut t3[..w]);
     // The sum a pass starts with, added up as `box_row` does.
     let start = |s: &[Across]| -> Across { std::array::from_fn(|j| (0..=2 * r).map(|i| s[i.saturating_sub(r).min(w - 1)][j]).sum()) };
-    let ends = |x: usize| ((x + r + 1).min(w - 1), x.saturating_sub(r));
+    let ends = |x: usize| ((x + r + 1).min(w - 1), x.saturating_sub(r), x.saturating_sub(r + 1));
     #[inline(always)]
-    fn step(o: &mut Across, acc: &mut Across, inv: f32, add: &Across, sub: &Across) {
+    fn step<const EDGE: bool>(o: &mut Across, acc: &mut Across, (edge, inv): (f32, f32), add: &Across, sub: &Across, out: &Across) {
         for j in 0..LANES {
-            o[j] = acc[j] * inv;
+            o[j] = if EDGE { (acc[j] + edge * (out[j] + add[j])) * inv } else { acc[j] * inv };
             acc[j] += add[j] - sub[j];
         }
     }
+    let k = (edge, inv);
     // The second pass runs r + 1 columns behind the first, where the columns it reads are finished, and the
     // third as far behind the second.
     let lag = r + 1;
@@ -56,26 +66,26 @@ fn rows3(t0: &[Across], t: &mut [Vec<Across>; 3], w: usize, r: usize) {
     let (mut a2, mut a3) = ([0f32; LANES], [0f32; LANES]);
     for v in 0..w + 2 * lag {
         if v < w {
-            let (add, sub) = ends(v);
-            step(&mut t1[v], &mut a1, inv, &t0[add], &t0[sub]);
+            let (add, sub, out) = ends(v);
+            step::<EDGE>(&mut t1[v], &mut a1, k, &t0[add], &t0[sub], &t0[out]);
         }
         if v >= lag && v - lag < w {
             if v == lag {
                 a2 = start(t1);
             }
             let x = v - lag;
-            let (add, sub) = ends(x);
-            let (p, q) = (t1[add], t1[sub]);
-            step(&mut t2[x], &mut a2, inv, &p, &q);
+            let (add, sub, out) = ends(x);
+            let (p, q, o) = (t1[add], t1[sub], t1[out]);
+            step::<EDGE>(&mut t2[x], &mut a2, k, &p, &q, &o);
         }
         if v >= 2 * lag {
             if v == 2 * lag {
                 a3 = start(t2);
             }
             let x = v - 2 * lag;
-            let (add, sub) = ends(x);
-            let (p, q) = (t2[add], t2[sub]);
-            step(&mut t3[x], &mut a3, inv, &p, &q);
+            let (add, sub, out) = ends(x);
+            let (p, q, o) = (t2[add], t2[sub], t2[out]);
+            step::<EDGE>(&mut t3[x], &mut a3, k, &p, &q, &o);
         }
     }
 }
@@ -198,11 +208,18 @@ struct Scratch {
     t0: [Vec<Across>; 2],
     t: [Vec<Across>; 3],
     rows: [Vec<f32>; 2],
+    /// Two rows for `Chain::take_near`.
+    near: [Vec<f32>; 2],
 }
 
 impl Scratch {
     fn new(w: usize) -> Scratch {
-        Scratch { t0: std::array::from_fn(|_| vec![[0f32; LANES]; w]), t: std::array::from_fn(|_| vec![[0f32; LANES]; w]), rows: std::array::from_fn(|_| vec![0f32; 4 * w]) }
+        Scratch { t0: std::array::from_fn(|_| vec![[0f32; LANES]; w]), t: std::array::from_fn(|_| vec![[0f32; LANES]; w]), rows: std::array::from_fn(|_| vec![0f32; 4 * w]), near: std::array::from_fn(|_| vec![0f32; w]) }
+    }
+
+    fn near(&mut self) -> [&mut [f32]; 2] {
+        let [a, b] = &mut self.near;
+        [a, b]
     }
 }
 
@@ -211,8 +228,7 @@ impl Scratch {
 struct ColPass {
     w: usize,
     h: usize,
-    r: usize,
-    inv: f32,
+    b: BoxWidth,
     /// The ring of input rows: row `y` is at `(y - base) % cap`.
     ring: Vec<f32>,
     base: usize,
@@ -228,18 +244,18 @@ struct ColPass {
 impl ColPass {
     /// A pass that gives rows `first..=last` (`first` is where a band starts), with room in its ring for
     /// `batch` rows put in at a time.
-    fn new(w: usize, h: usize, r: usize, base: usize, batch: usize, first: usize, last: usize) -> ColPass {
-        debug_assert!(first % COL_BAND == 0 && r >= 1);
-        // A row's window is the 2r + 2 rows from y - 1 - r to y + r; a batch arrives when the last of those is
-        // missing, so at most batch - 1 rows past the window are held. A whole number of batches, so that a
-        // batch's rows lie together in the ring.
-        let cap = (2 * r + 1 + batch).next_multiple_of(batch);
-        ColPass { w, h, r, inv: 1.0 / (2 * r + 1) as f32, ring: vec![0.0; cap * w], base, cap, acc: vec![0.0; w], have: 0, out: first, last }
+    fn new(w: usize, h: usize, b: BoxWidth, base: usize, batch: usize, first: usize, last: usize) -> ColPass {
+        debug_assert!(first == start_row(first, b) && !b.is_none());
+        // A row's window is the 2r + 2 rows from y - 1 - r to y + r (one more, y + r + 1, for a box with part of a
+        // pixel at its ends); a batch arrives when the last of those is missing, so at most batch - 1 rows past the
+        // window are held. A whole number of batches, so that a batch's rows lie together in the ring.
+        let cap = (b.r + 1 + b.reach() + batch).next_multiple_of(batch);
+        ColPass { w, h, b, ring: vec![0.0; cap * w], base, cap, acc: vec![0.0; w], have: 0, out: first, last }
     }
 
     /// The first input row a pass starting at `first` reads.
-    fn first_in(first: usize, r: usize) -> usize {
-        first.saturating_sub(r)
+    fn first_in(first: usize, b: BoxWidth) -> usize {
+        first.saturating_sub(b.reach())
     }
 
     #[inline(always)]
@@ -249,18 +265,23 @@ impl ColPass {
 
     #[inline(always)]
     fn ready(&self) -> bool {
-        self.out <= self.last && self.have > (self.out + self.r).min(self.h - 1)
+        self.out <= self.last && self.have > (self.out + self.b.reach()).min(self.h - 1)
     }
 
     /// Give the next row into `o`.
     #[inline(always)]
     fn give(&mut self, o: &mut [f32]) {
-        let (y, r, w) = (self.out, self.r, self.w);
+        let (y, r, w) = (self.out, self.b.r, self.w);
         let (ring, base, cap, h) = (&self.ring, self.base, self.cap, self.h);
         let row = |i: usize| {
             let s = (i.min(h - 1) - base) % cap * w;
             &ring[s..s + w]
         };
+        if r == 0 {
+            near_pass(&mut o[..w], row(y.saturating_sub(1)), row(y), row(y + 1), self.b);
+            self.out += 1;
+            return;
+        }
         let acc = &mut self.acc[..w];
         if y % COL_BAND == 0 {
             acc.fill(0.0);
@@ -272,17 +293,28 @@ impl ColPass {
             let (gone, next) = (row((y - 1).saturating_sub(r)), row(y + r));
             acc.iter_mut().zip(next.iter().zip(gone)).for_each(|(a, (n, g))| *a += *n - *g);
         }
-        let inv = self.inv;
-        o[..w].iter_mut().zip(acc.iter()).for_each(|(o, a)| *o = *a * inv);
+        let (edge, inv) = (self.b.edge, self.b.inv());
+        if edge > 0.0 {
+            let (out, next) = (row(y.saturating_sub(r + 1)), row(y + r + 1));
+            o[..w].iter_mut().zip(acc.iter()).zip(out.iter().zip(next)).for_each(|((o, a), (p, n))| *o = (*a + edge * (*p + *n)) * inv);
+        } else {
+            o[..w].iter_mut().zip(acc.iter()).for_each(|(o, a)| *o = *a * inv);
+        }
         self.out += 1;
     }
 }
 
-/// `blur_full` of radius `r` as a stream: it gives the blurred rows `ya..yb` in order, asking for the rows of
-/// its plane as it comes to need them (each blurred row depends on the plane's rows up to 3r further on).
+/// The row a column pass has to start at to give row `y` on: the first of its band, where the running sum starts
+/// afresh, or the row itself for a box that has no sum.
+fn start_row(y: usize, b: BoxWidth) -> usize {
+    if b.r == 0 { y } else { y / COL_BAND * COL_BAND }
+}
+
+/// `blur_full` with box `b` as a stream: it gives the blurred rows `ya..yb` in order, asking for the rows of its
+/// plane as it comes to need them (each blurred row depends on the plane's rows up to three reaches further on).
 struct Chain {
     w: usize,
-    r: usize,
+    b: BoxWidth,
     v: [ColPass; 3],
     /// The next row of the plane to take in, and the last one needed.
     i: usize,
@@ -291,25 +323,25 @@ struct Chain {
 
 impl Chain {
     /// The first row of the plane a chain for rows from `ya` on reads.
-    fn first_in(ya: usize, r: usize) -> usize {
-        let s2 = ColPass::first_in(ya, r) / COL_BAND * COL_BAND;
-        let s1 = ColPass::first_in(s2, r) / COL_BAND * COL_BAND;
-        ColPass::first_in(s1, r)
+    fn first_in(ya: usize, b: BoxWidth) -> usize {
+        let s2 = start_row(ColPass::first_in(ya, b), b);
+        let s1 = start_row(ColPass::first_in(s2, b), b);
+        ColPass::first_in(s1, b)
     }
 
-    fn new(w: usize, h: usize, r: usize, (ya, yb): (usize, usize)) -> Chain {
+    fn new(w: usize, h: usize, b: BoxWidth, (ya, yb): (usize, usize)) -> Chain {
         // Each pass starts at the band that holds the first row the next one reads, and ends with the last.
-        let s2 = ColPass::first_in(ya, r) / COL_BAND * COL_BAND;
-        let s1 = ColPass::first_in(s2, r) / COL_BAND * COL_BAND;
-        let e2 = (yb - 1 + r).min(h - 1);
-        let e1 = (e2 + r).min(h - 1);
-        let base = ColPass::first_in(s1, r);
+        let s2 = start_row(ColPass::first_in(ya, b), b);
+        let s1 = start_row(ColPass::first_in(s2, b), b);
+        let e2 = (yb - 1 + b.reach()).min(h - 1);
+        let e1 = (e2 + b.reach()).min(h - 1);
+        let base = ColPass::first_in(s1, b);
         Chain {
             w,
-            r,
-            v: [ColPass::new(w, h, r, base, LANES, s1, e1), ColPass::new(w, h, r, base, 1, s2, e2), ColPass::new(w, h, r, base, 1, ya, yb - 1)],
+            b,
+            v: [ColPass::new(w, h, b, base, LANES, s1, e1), ColPass::new(w, h, b, base, 1, s2, e2), ColPass::new(w, h, b, base, 1, ya, yb - 1)],
             i: base,
-            i_last: (e1 + r).min(h - 1),
+            i_last: (e1 + b.reach()).min(h - 1),
         }
     }
 
@@ -342,12 +374,28 @@ impl Chain {
     #[inline(always)]
     fn take(&mut self, t0: &[Across], t: &mut [Vec<Across>; 3]) {
         let (w, n) = (self.w, self.batch());
-        rows3(t0, t, w, self.r);
+        rows3(t0, t, w, self.b);
         let s = self.v[0].slot(self.i);
         let ring = &mut self.v[0].ring[s..s + n * w];
         turn_out(&t[2][..w], 0, ring, n.min(4));
         if n > 4 {
             turn_out(&t[2][..w], 4, &mut ring[4 * w..], n - 4);
+        }
+        self.i += n;
+        self.v[0].have = self.i;
+    }
+}
+
+impl Chain {
+    /// `take` for a box that has no running sum, with the next `n` rows as they are, one after another in `rows`.
+    #[inline(always)]
+    fn take_near(&mut self, rows: &[f32], n: usize, [t1, t2]: [&mut [f32]; 2]) {
+        let w = self.w;
+        for (j, s) in rows.chunks(w).take(n).enumerate() {
+            near_row(s, t1, self.b);
+            near_row(t1, t2, self.b);
+            let o = self.v[0].slot(self.i + j);
+            near_row(t2, &mut self.v[0].ring[o..o + w], self.b);
         }
         self.i += n;
         self.v[0].have = self.i;
@@ -402,26 +450,26 @@ impl Build {
     }
 }
 
-/// `blur_full` with radius `r` (1 or more) a row at a time, or `None` when the plane is so small that a task's
+/// `blur_full` with box `b` a row at a time, or `None` when the plane is so small that a task's
 /// warm-up would cost more than the passes over memory it saves: the plain passes do those.
-pub(super) fn blur(src: &[f32], w: usize, h: usize, r: usize) -> Option<Vec<f32>> {
+pub(super) fn blur(src: &[f32], w: usize, h: usize, b: BoxWidth) -> Option<Vec<f32>> {
     let bands = task_bands(h);
-    (bands >= BLUR_MIN_BANDS).then(|| blur_with(src, w, h, r, bands, Build::best()))
+    (bands >= BLUR_MIN_BANDS).then(|| blur_with(src, w, h, b, bands, Build::best()))
 }
 
 /// The fewest bands in a task for which a lone blur is done a row at a time.
 const BLUR_MIN_BANDS: usize = 3;
 
-pub(super) fn blur_with(src: &[f32], w: usize, h: usize, r: usize, bands: usize, build: Build) -> Vec<f32> {
+pub(super) fn blur_with(src: &[f32], w: usize, h: usize, b: BoxWidth, bands: usize, build: Build) -> Vec<f32> {
     let mut out = vec![0f32; w * h];
     let rows = bands * COL_BAND;
     out.par_chunks_mut(rows * w).enumerate().for_each(|(t, o)| {
         let ya = t * rows;
         match build {
-            Build::Plain => blur_task(src, w, h, r, ya, o),
+            Build::Plain => blur_task(src, w, h, b, ya, o),
             // SAFETY: `Build::Avx2` is only made when the processor has it.
             #[cfg(target_arch = "x86_64")]
-            Build::Avx2 => unsafe { blur_task_avx2(src, w, h, r, ya, o) },
+            Build::Avx2 => unsafe { blur_task_avx2(src, w, h, b, ya, o) },
         }
     });
     out
@@ -429,17 +477,22 @@ pub(super) fn blur_with(src: &[f32], w: usize, h: usize, r: usize, bands: usize,
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-fn blur_task_avx2(src: &[f32], w: usize, h: usize, r: usize, ya: usize, o: &mut [f32]) {
-    blur_task(src, w, h, r, ya, o)
+fn blur_task_avx2(src: &[f32], w: usize, h: usize, b: BoxWidth, ya: usize, o: &mut [f32]) {
+    blur_task(src, w, h, b, ya, o)
 }
 
 /// Rows `ya..` of the blurred plane into `o`.
 #[inline(always)]
-fn blur_task(src: &[f32], w: usize, h: usize, r: usize, ya: usize, o: &mut [f32]) {
-    let mut chain = Chain::new(w, h, r, (ya, ya + o.len() / w));
+fn blur_task(src: &[f32], w: usize, h: usize, b: BoxWidth, ya: usize, o: &mut [f32]) {
+    let mut chain = Chain::new(w, h, b, (ya, ya + o.len() / w));
     let mut s = Scratch::new(w);
     for o in o.chunks_mut(w) {
         while !chain.give(o) {
+            if b.r == 0 {
+                let (i, n) = (chain.i, chain.batch());
+                chain.take_near(&src[i * w..(i + n) * w], n, s.near());
+                continue;
+            }
             turn_rows(&mut s.t0[0][..w], chain.i, chain.batch(), |i| &src[i * w..(i + 1) * w]);
             chain.take(&s.t0[0], &mut s.t);
         }
@@ -451,12 +504,12 @@ pub(super) struct Detail<'a> {
     p: &'a Params,
     w: usize,
     h: usize,
-    /// Each blur's radius: the edge measure's, the two colour planes' (if they are blurred), the noise
-    /// reduction's and the sharpening's (if they are on). At radius 0 a blur is the plane itself.
-    r_edge: usize,
-    r_col: Option<usize>,
-    r_nr: Option<usize>,
-    r_sh: Option<usize>,
+    /// Each blur's box: the edge measure's, the two colour planes' (if they are blurred), the noise reduction's
+    /// and the sharpening's (if they are on). With a box of one pixel a blur is the plane itself.
+    r_edge: BoxWidth,
+    r_col: Option<BoxWidth>,
+    r_nr: Option<BoxWidth>,
+    r_sh: Option<BoxWidth>,
     /// The clamp at the end of the stage.
     lo: f32,
     mask: Smooth,
@@ -472,30 +525,30 @@ impl<'a> Detail<'a> {
         if w == 0 || h == 0 || (!sharpen && p.nr_lum == 0.0 && p.nr_col == 0.0 && p.o_fringe == 0.0) {
             return None;
         }
-        let radius = |sigma: f32| (!blur_is_wide(sigma, w, h)).then(|| blur_radius(sigma));
-        let r_edge = radius(1.0 * scale.max(0.5))?;
-        let col_sigma = (1.0 + p.nr_col / 12.0) * scale.max(0.25);
-        let r_col = if p.nr_col > 0.0 || p.o_fringe > 0.0 { Some(radius(col_sigma)?) } else { None };
-        let r_nr = if p.nr_lum > 0.0 { Some(radius((0.6 + p.nr_lum / 60.0) * scale.max(0.25))?) } else { None };
-        let r_sh = if sharpen { Some(radius(p.sh_rad * scale)?) } else { None };
+        let width = |sigma: f32| (!blur_is_wide(sigma, w, h)).then(|| BoxWidth::new(sigma));
+        let sig = DetailSigmas::new(p, scale);
+        let r_edge = width(sig.edge)?;
+        let r_col = if p.nr_col > 0.0 || p.o_fringe > 0.0 { Some(width(sig.colour)?) } else { None };
+        let r_nr = if p.nr_lum > 0.0 { Some(width(sig.noise)?) } else { None };
+        let r_sh = if sharpen { Some(width(sig.sharpen)?) } else { None };
         let m0 = p.sh_mask / 100.0 * 0.3;
         Some(Detail { p, w, h, r_edge, r_col, r_nr, r_sh, lo, mask: Smooth::new(m0, m0 + 0.02), halo: 0.9 + (p.sh_det / 100.0 - 0.25) * 0.4, t_col: (p.nr_col / 100.0).min(1.0) })
     }
 
-    /// The radii of the blurs that are made from rows.
-    fn radii(&self) -> impl Iterator<Item = usize> {
-        [Some(self.r_edge), self.r_col, self.r_nr, self.r_sh].into_iter().flatten().filter(|r| *r >= 1)
+    /// The boxes of the blurs that are made from rows.
+    fn widths(&self) -> impl Iterator<Item = BoxWidth> {
+        [Some(self.r_edge), self.r_col, self.r_nr, self.r_sh].into_iter().flatten().filter(|b| !b.is_none())
     }
 
     /// The first row a task for rows `ya..yb` reads, and one past the last.
     fn reach(&self, ya: usize, yb: usize) -> (usize, usize) {
-        (self.radii().map(|r| Chain::first_in(ya, r)).min().unwrap_or(ya), (yb + 3 * self.radii().max().unwrap_or(0)).min(self.h))
+        (self.widths().map(|b| Chain::first_in(ya, b)).min().unwrap_or(ya), (yb + 3 * self.widths().map(|b| b.reach()).max().unwrap_or(0)).min(self.h))
     }
 
     /// How many bands a task should take.
     pub fn bands(&self) -> usize {
-        // With no blur to warm up, small tasks cost nothing: a few for each thread.
-        if self.radii().next().is_none() { (task_bands(self.h) / 4).max(1) } else { task_bands(self.h) }
+        // With no blur to warm up, small tasks cost next to nothing: a few for each thread.
+        if self.widths().all(|b| b.r == 0) { (task_bands(self.h) / 4).max(1) } else { task_bands(self.h) }
     }
 
     /// The stage on `img`, in place, in tasks of `bands` bands.
@@ -531,18 +584,21 @@ impl<'a> Detail<'a> {
         let (w, h) = (self.w, self.h);
         let yb = ya + own.len() / (w * 3);
         let (i0, _) = self.reach(ya, yb);
-        // The blurs of the luminance: one chain for each radius in use (the edge measure, the noise reduction
-        // and the sharpening often share one, and then it is the same blur). At radius 0 a blur is the plane
-        // itself: no chain.
-        let mut luma_radii: Vec<usize> = [Some(self.r_edge), self.r_nr, self.r_sh].into_iter().flatten().filter(|r| *r >= 1).collect();
-        luma_radii.sort_unstable();
-        luma_radii.dedup();
-        let chain = |r: usize| (Chain::new(w, h, r, (ya, yb)), vec![0f32; w]);
-        let mut lumas: Vec<(Chain, Vec<f32>)> = luma_radii.iter().map(|r| chain(*r)).collect();
-        let which = |r: Option<usize>| r.map(|r| luma_radii.iter().position(|q| *q == r));
+        // The blurs of the luminance: one chain for each width in use (the edge measure, the noise reduction
+        // and the sharpening often share one, and then it is the same blur). With a box of one pixel a blur is the
+        // plane itself: no chain.
+        let mut luma_widths: Vec<BoxWidth> = vec![];
+        for b in [Some(self.r_edge), self.r_nr, self.r_sh].into_iter().flatten().filter(|b| !b.is_none()) {
+            if !luma_widths.contains(&b) {
+                luma_widths.push(b);
+            }
+        }
+        let chain = |b: BoxWidth| (Chain::new(w, h, b, (ya, yb)), vec![0f32; w]);
+        let mut lumas: Vec<(Chain, Vec<f32>)> = luma_widths.iter().map(|b| chain(*b)).collect();
+        let which = |b: Option<BoxWidth>| b.map(|b| luma_widths.iter().position(|q| *q == b));
         let (edge_i, nr_i, sh_i) = (which(Some(self.r_edge)).flatten(), which(self.r_nr), which(self.r_sh));
         // The two colour planes' blurs, which go through the same steps at the same times.
-        let mut colour = self.r_col.filter(|r| *r >= 1).map(|r| (chain(r), chain(r)));
+        let mut colour = self.r_col.filter(|b| !b.is_none()).map(|b| (chain(b), chain(b)));
         let mut s = Scratch::new(w);
         for y in ya..yb {
             {
@@ -554,6 +610,17 @@ impl<'a> Detail<'a> {
                 for (c, o) in lumas.iter_mut() {
                     while !c.give(o) {
                         let (i, n) = (c.i, c.batch());
+                        if c.b.r == 0 {
+                            let n = n.min(4);
+                            for j in 0..n {
+                                for (l, c) in s.rows[0][j * w..(j + 1) * w].iter_mut().zip(px3(row(i + j))) {
+                                    *l = luma(*c);
+                                }
+                            }
+                            let Scratch { rows, near: [t1, t2], .. } = &mut s;
+                            c.take_near(&rows[0], n, [t1, t2]);
+                            continue;
+                        }
                         for half in 0..n.div_ceil(4) {
                             let Scratch { t0, rows, .. } = &mut s;
                             let ls = &mut rows[0][..4 * w];
@@ -577,6 +644,20 @@ impl<'a> Detail<'a> {
                         }
                         let (i, n) = (blue.i, blue.batch());
                         debug_assert!((red.i, red.batch()) == (i, n));
+                        if blue.b.r == 0 {
+                            let n = n.min(4);
+                            let Scratch { rows: [bs, rs], near: [t1, t2], .. } = &mut s;
+                            for j in 0..n {
+                                let (b, r) = (&mut bs[j * w..(j + 1) * w], &mut rs[j * w..(j + 1) * w]);
+                                for ((b, r), c) in b.iter_mut().zip(r.iter_mut()).zip(px3(row(i + j))) {
+                                    let l = luma(*c);
+                                    (*b, *r) = (c[2] - l, c[0] - l);
+                                }
+                            }
+                            blue.take_near(bs, n, [&mut *t1, &mut *t2]);
+                            red.take_near(rs, n, [&mut *t1, &mut *t2]);
+                            continue;
+                        }
                         for half in 0..n.div_ceil(4) {
                             let Scratch { t0, rows, .. } = &mut s;
                             let [bs, rs] = rows;
@@ -766,12 +847,13 @@ mod tests {
         let mut cases = 0;
         // Heights around the band size and task sizes, radii from 1 to past a band, tasks of one band and of several.
         for (w, h) in [(1, 1), (5, 3), (9, 63), (33, 64), (17, 65), (40, 130), (3, 257), (301, 200), (64, 449)] {
-            for r in [1, 2, 3, 5, 9, 31, 64, 70] {
+            for r in [(0, 0.3), (1, 0.0), (1, 0.7), (2, 0.0), (3, 0.0), (5, 0.99), (9, 0.0), (31, 0.0), (63, 0.4), (64, 0.0), (70, 0.0)] {
+                let r = BoxWidth { r: r.0, edge: r.1 };
                 let src = plane(&mut rng, w, h, false);
                 let want = blur_planes(&src, w, h, r);
                 for bands in [1, 2, 3, 8] {
                     for build in builds() {
-                        same(&blur_with(&src, w, h, r, bands, build), &want, w, &format!("{w}x{h}, radius {r}, tasks of {bands} bands, {build:?}"));
+                        same(&blur_with(&src, w, h, r, bands, build), &want, w, &format!("{w}x{h}, {r:?}, tasks of {bands} bands, {build:?}"));
                         cases += 1;
                     }
                 }
@@ -781,10 +863,10 @@ mod tests {
         // With values that are not numbers in the plane.
         let (w, h) = (50, 300);
         let src = plane(&mut rng, w, h, true);
-        for r in [1, 4] {
+        for r in [BoxWidth { r: 1, edge: 0.0 }, BoxWidth { r: 0, edge: 0.4 }, BoxWidth { r: 4, edge: 0.0 }] {
             let want = blur_planes(&src, w, h, r);
             for build in builds() {
-                same(&blur_with(&src, w, h, r, 2, build), &want, w, &format!("odd values, radius {r}, {build:?}"));
+                same(&blur_with(&src, w, h, r, 2, build), &want, w, &format!("odd values, {r:?}, {build:?}"));
             }
         }
     }
@@ -893,19 +975,19 @@ mod tests {
                     let rows = time(&|img| d.run(img, bands, Build::best()));
                     print!("  {bands} bands {rows:>6.2}");
                 }
-                println!("   (radii {:?} {:?} {:?} {:?})", d.r_edge, d.r_col, d.r_nr, d.r_sh);
+                println!("   (boxes {:?} {:?} {:?} {:?})", d.r_edge, d.r_col, d.r_nr, d.r_sh);
             }
             if !plain_too {
                 continue;
             }
             let one = plane(&mut rng, w, h, false);
-            for r in [1, 3] {
+            for r in [BoxWidth { r: 1, edge: 0.0 }, BoxWidth { r: 1, edge: 0.4 }, BoxWidth { r: 3, edge: 0.0 }] {
                 let time = |f: &dyn Fn() -> Vec<f32>| (0..7).map(|_| {
                     let s = std::time::Instant::now();
                     std::hint::black_box(f());
                     s.elapsed().as_secs_f64() * 1e3
                 }).fold(f64::MAX, f64::min);
-                print!("{w}x{h} blur radius {r}: plain {:>6.2} ms   rows:", time(&|| blur_planes(&one, w, h, r)));
+                print!("{w}x{h} blur {r:?}: plain {:>6.2} ms   rows:", time(&|| blur_planes(&one, w, h, r)));
                 for bands in [1, 2, 4, 8, 12, task_bands(h)] {
                     print!("  {bands} bands {:>6.2}", time(&|| blur_with(&one, w, h, r, bands, Build::best())));
                 }

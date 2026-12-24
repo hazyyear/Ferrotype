@@ -124,6 +124,11 @@ pub fn stock(id: &str) -> &'static Stock {
     STOCKS.iter().find(|s| s.id == id).unwrap_or(&STOCKS[0])
 }
 
+/// Brand and name as they are said together. The generic profiles have no brand to say.
+pub fn full_name(s: &Stock) -> String {
+    if s.brand == "Generic" { s.name.to_string() } else { format!("{} {}", s.brand, s.name) }
+}
+
 /// Box speed of a stock, if it has one.
 pub fn iso(s: &Stock) -> Option<f32> {
     (s.iso > 0).then_some(s.iso as f32)
@@ -307,11 +312,22 @@ pub struct NegParams {
     /// cast; two of different brightness also match each channel's contrast, so shadows and highlights both come
     /// out neutral (RawTherapee's way of calibrating a roll). Copied with the roll.
     pub greys: Vec<[f32; 3]>,
+    /// The conversion was turned off by hand, or undone: opening the frame again doesn't turn it back on.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub kept_off: bool,
+    /// How much of Contrast is the roll's push or pull, so that noting another film or speed replaces it instead
+    /// of adding to it.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub push: f32,
+}
+
+fn is_zero(v: &f32) -> bool {
+    *v == 0.0
 }
 
 impl Default for NegParams {
     fn default() -> Self {
-        Self { enabled: false, stock: "portra400".into(), look: Look::Neutral, base: None, levels: None, density: 0.0, contrast: 0.0, cy: 0.0, mg: 0.0, yb: 0.0, toe: 40.0, shoulder: 55.0, grade: NEUTRAL_GRADE, print_exp: 0.0, greys: vec![] }
+        Self { enabled: false, stock: "portra400".into(), look: Look::Neutral, base: None, levels: None, density: 0.0, contrast: 0.0, cy: 0.0, mg: 0.0, yb: 0.0, toe: 40.0, shoulder: 55.0, grade: NEUTRAL_GRADE, print_exp: 0.0, greys: vec![], kept_off: false, push: 0.0 }
     }
 }
 
@@ -387,9 +403,19 @@ pub fn custom_stocks() -> Vec<(std::path::PathBuf, CustomStock)> {
     v
 }
 
+fn file_name(name: &str) -> String {
+    let safe: String = name.trim().chars().map(|c| if c.is_alphanumeric() || " -_".contains(c) { c } else { '_' }).collect();
+    format!("{}.{CUSTOM_EXT}", if safe.trim().is_empty() { "stock" } else { safe.trim() })
+}
+
+/// The file a profile of this name is kept in.
+pub fn custom_file(name: &str) -> Option<std::path::PathBuf> {
+    Some(custom_dir()?.join(file_name(name)))
+}
+
 impl CustomStock {
     pub fn new(name: &str, neg: &NegParams) -> Self {
-        CustomStock { name: name.trim().to_string(), neg: NegParams { enabled: true, base: None, levels: None, ..neg.clone() } }
+        CustomStock { name: name.trim().to_string(), neg: NegParams { enabled: true, base: None, levels: None, kept_off: false, push: 0.0, ..neg.clone() } }
     }
 
     pub fn to_file(&self, path: &std::path::Path) -> Result<(), String> {
@@ -398,12 +424,20 @@ impl CustomStock {
 
     /// Keep it in the profiles folder (named after the profile).
     pub fn install(&self) -> Result<std::path::PathBuf, String> {
-        let dir = custom_dir().ok_or("no config folder")?;
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let safe: String = self.name.chars().map(|c| if c.is_alphanumeric() || " -_".contains(c) { c } else { '_' }).collect();
-        let path = dir.join(format!("{}.{CUSTOM_EXT}", if safe.trim().is_empty() { "stock" } else { safe.trim() }));
+        let path = custom_file(&self.name).ok_or("no config folder")?;
+        path.parent().map(std::fs::create_dir_all).transpose().map_err(|e| e.to_string())?;
         self.to_file(&path)?;
         Ok(path)
+    }
+
+    /// This profile under a name none of `mine` has: "Matte 2" when there is a Matte already.
+    pub fn unused_name(mut self, mine: &[(std::path::PathBuf, CustomStock)]) -> Self {
+        let own = self.name.clone();
+        let taken = |n: &str| mine.iter().any(|(f, _)| f.file_name().is_some_and(|f| f == file_name(n).as_str()));
+        if let Some(n) = std::iter::once(own.clone()).chain((2..1000).map(|k| format!("{own} {k}"))).find(|n| !taken(n)) {
+            self.name = n;
+        }
+        self
     }
 
     pub fn from_file(path: &std::path::Path) -> Result<Self, String> {
@@ -919,12 +953,29 @@ mod custom_tests {
     use super::*;
 
     #[test]
+    fn a_second_film_of_the_same_name_gets_its_own() {
+        let c = CustomStock::new("Matte", &NegParams::default());
+        let mine = vec![(std::path::PathBuf::from("/x/Matte.ferrostock"), c.clone())];
+        assert_eq!(c.clone().unused_name(&mine).name, "Matte 2");
+        assert_eq!(c.unused_name(&[]).name, "Matte");
+    }
+
+    #[test]
+    fn an_untouched_frame_is_saved_as_before() {
+        // The marks for a conversion turned off by hand, and for a push, are only written when set.
+        let plain = serde_json::to_string(&NegParams::default()).unwrap();
+        assert!(!plain.contains("kept_off") && !plain.contains("push"), "{plain}");
+        let off = NegParams { kept_off: true, push: 12.0, ..Default::default() };
+        assert!(serde_json::from_str::<NegParams>(&serde_json::to_string(&off).unwrap()).unwrap() == off);
+    }
+
+    #[test]
     fn shared_stock_drops_the_scan_and_keeps_the_look() {
         let neg = NegParams { stock: STOCKS[3].id.to_string(), base: Some([0.8, 0.5, 0.3]), levels: Some([[0.1, 0.9]; 3]), contrast: 12.0, ..Default::default() };
         let c = CustomStock::new("  My Portra  ", &neg);
         assert_eq!(c.name, "My Portra");
         assert!(c.neg.base.is_none() && c.neg.levels.is_none());
-        let f = std::env::temp_dir().join("ferrotype-test.ferrostock");
+        let f = std::env::temp_dir().join(format!("ferrotype-test-{}.ferrostock", std::process::id()));
         c.to_file(&f).unwrap();
         let back = CustomStock::from_file(&f).unwrap();
         let other = NegParams { base: Some([0.7, 0.4, 0.2]), ..Default::default() };

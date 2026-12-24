@@ -68,8 +68,22 @@ pub fn installed() -> bool {
     runtime_path().is_some_and(|p| p.exists()) && dir().is_some_and(|d| [MODEL, MODEL_DATA, RAWNIND].iter().all(|m| d.join(m).exists()))
 }
 
+/// Set to end a download that is running (Stop in the app).
+pub static STOP_DOWNLOAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Download to `dest` (via a temporary file, so a broken download never looks finished).
 fn download(url: &str, dest: &Path, sha256: Option<&str>, progress: &dyn Fn(u64, u64)) -> Result<(), String> {
+    let r = download_part(url, dest, sha256, progress);
+    if r.is_err() {
+        // A connection lost half way used to leave up to 100 MB behind.
+        let mut tmp = dest.as_os_str().to_owned();
+        tmp.push(".part");
+        let _ = std::fs::remove_file(tmp);
+    }
+    r
+}
+
+fn download_part(url: &str, dest: &Path, sha256: Option<&str>, progress: &dyn Fn(u64, u64)) -> Result<(), String> {
     // The system's certificates, so downloads also work behind company proxies.
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .tls_config(ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build())
@@ -104,6 +118,9 @@ fn download(url: &str, dest: &Path, sha256: Option<&str>, progress: &dyn Fn(u64,
     let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
     let (mut buf, mut got, mut hash) = (vec![0u8; 1 << 16], 0u64, Sha256::new());
     loop {
+        if STOP_DOWNLOAD.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("stopped".into());
+        }
         let n = body.read(&mut buf).map_err(|e| format!("download failed: {e}"))?;
         if n == 0 {
             break;
@@ -115,13 +132,11 @@ fn download(url: &str, dest: &Path, sha256: Option<&str>, progress: &dyn Fn(u64,
     }
     drop(f);
     if total > 0 && got != total {
-        let _ = std::fs::remove_file(&tmp);
         return Err(format!("download was cut off ({got} of {total} bytes)"));
     }
     if let Some(want) = sha256 {
         let have: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
         if have != want.to_ascii_lowercase() {
-            let _ = std::fs::remove_file(&tmp);
             return Err("download was corrupted (checksum mismatch)".into());
         }
     }
@@ -153,6 +168,23 @@ pub fn install(progress: &dyn Fn(f32, &str)) -> Result<(), String> {
     if !d.join(RAWNIND).exists() {
         download(RAWNIND_URL, &d.join(RAWNIND), Some(RAWNIND_SHA), &|g, t| progress(0.8 + 0.2 * g as f32 / t.max(1) as f32, "RawNIND model"))?;
     }
+    Ok(())
+}
+
+/// Delete the downloaded runtime and models. They can be downloaded again.
+pub fn uninstall() -> Result<(), String> {
+    let d = dir().ok_or("no data folder")?;
+    if let Ok(mut s) = SESSIONS.lock() {
+        s.clear();
+    }
+    // Only the files it put there: FERROTYPE_AI_DIR can be any folder.
+    for f in [MODEL, MODEL_DATA, RAWNIND].iter().map(|m| d.join(m)).chain(runtime_path()) {
+        match std::fs::remove_file(&f) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
+            _ => {}
+        }
+    }
+    let _ = std::fs::remove_dir(&d); // when nothing else is in it
     Ok(())
 }
 
@@ -265,7 +297,11 @@ fn cache_file(path: &Path) -> Option<PathBuf> {
     // the model again (its own path doesn't exist on disk).
     let real = crate::load::copy_of(path).unwrap_or_else(|| path.to_path_buf());
     let m = std::fs::metadata(&real).ok()?;
-    let key = format!("{}|{}|{:?}", std::fs::canonicalize(&real).unwrap_or(real.clone()).display(), m.len(), m.modified().ok());
+    let mut key = format!("{}|{}|{:?}", std::fs::canonicalize(&real).unwrap_or(real.clone()).display(), m.len(), m.modified().ok());
+    // Results for RAWs from before they opened upright lie on their side.
+    if crate::load::raw_turns(&real) != 0 {
+        key += "|upright";
+    }
     Some(crate::keys::dirs_cache()?.join("denoise").join(format!("{}.bin", crate::keys::cache_name(&key))))
 }
 
@@ -317,6 +353,45 @@ pub fn is_raw(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stopped_or_broken_download_leaves_nothing_behind() {
+        use std::io::{Read, Write};
+        let d = std::env::temp_dir().join(format!("ferrotype-dl-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        // A server that says 1 MB is coming and sends `sent` bytes.
+        let serve = |sent: usize| {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/model", l.local_addr().unwrap());
+            let t = std::thread::spawn(move || {
+                let (mut c, _) = l.accept().unwrap();
+                let _ = c.read(&mut [0; 4096]);
+                let _ = c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\nConnection: close\r\n\r\n");
+                for _ in 0..sent / 1000 {
+                    if c.write_all(&[7; 1000]).is_err() {
+                        break;
+                    }
+                }
+            });
+            (url, t)
+        };
+        let left = || std::fs::read_dir(&d).unwrap().count();
+        let (url, t) = serve(400_000);
+        assert!(download(&url, &d.join("m"), None, &|_, _| {}).is_err(), "cut off");
+        t.join().unwrap();
+        assert_eq!(left(), 0);
+        let (url, t) = serve(1_000_000);
+        let r = download(&url, &d.join("m"), None, &|got, _| if got > 100_000 { STOP_DOWNLOAD.store(true, std::sync::atomic::Ordering::Relaxed) });
+        STOP_DOWNLOAD.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(r, Err("stopped".into()));
+        t.join().unwrap();
+        assert_eq!(left(), 0);
+        let (url, t) = serve(1_000_000);
+        download(&url, &d.join("m"), None, &|_, _| {}).unwrap();
+        t.join().unwrap();
+        assert_eq!((left(), std::fs::metadata(d.join("m")).unwrap().len()), (1, 1_000_000));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     /// Needs FERROTYPE_AI_DIR with the runtime and a model in it; `cargo test -- --ignored`.
     #[test]

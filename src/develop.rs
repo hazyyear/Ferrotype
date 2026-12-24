@@ -583,6 +583,8 @@ impl Params {
             n.levels = None;
         }
         n.greys.retain(fine);
+        n.kept_off &= !n.enabled;
+        n.push = if n.push.is_finite() { n.push.clamp(-100.0, 100.0) } else { 0.0 };
         // Marks: positions are frame fractions, sizes fractions of the long side.
         let pos = |v: &mut f32| *v = if v.is_finite() { v.clamp(-4.0, 5.0) } else { 0.5 };
         let size = |v: &mut f32| *v = if v.is_finite() { v.clamp(0.0, 2.0) } else { 0.05 };
@@ -608,7 +610,8 @@ impl Params {
                     Shape::Brush { dabs } => {
                         for d in dabs {
                             (pos(&mut d[0]), pos(&mut d[1]), size(&mut d[2]));
-                            d[3] = if d[3] < 0.0 { -1.0 } else { 1.0 };
+                            // ±2 is Auto mask: read back as ±1, its strokes ran over the edges they stopped at.
+                            d[3] = if d[3].abs() > 1.5 { 2f32 } else { 1.0 }.copysign(d[3]);
                         }
                     }
                     Shape::Luminance { lo, hi, soft } => {
@@ -656,13 +659,13 @@ impl Params {
     }
 
     /// The settings that move pixels around (what spots, filters and brush strokes are positioned against).
-    fn geometry_key(&self) -> (f32, f32, f32, f32, bool, f32, &str, f32, f32, f32) {
+    pub fn geometry_key(&self) -> (f32, f32, f32, f32, bool, f32, &str, f32, f32, f32) {
         (self.t_vert, self.t_hor, self.t_rot, self.t_scale, self.flip_h, self.o_dist, self.lens.as_str(), self.lens_focal, self.lens_crop, self.lens_dist)
     }
 
     /// True when the photo has edits, ignoring its rating, flag, label and snapshots.
     pub fn is_edited(&self) -> bool {
-        let bare = Params { rating: 0, flag: 0, label: 0, snapshots: vec![], cam_curve: vec![], process: 2, keywords: vec![], title: String::new(), caption: String::new(), gps: None, strip_frame: false, ..self.clone() };
+        let bare = Params { rating: 0, flag: 0, label: 0, snapshots: vec![], cam_curve: vec![], process: 2, keywords: vec![], title: String::new(), caption: String::new(), gps: None, strip_frame: false, neg: NegParams { kept_off: false, ..self.neg.clone() }, ..self.clone() };
         bare != Params::default() && bare != Params::rendered_default()
     }
 
@@ -678,6 +681,42 @@ impl Params {
         Params { sh_amt: 0.0, nr_col: 0.0, ..Params::default() }
     }
 
+    /// Mirror the photo left to right as you see it, with its crop, straightening, spots, filters and brush strokes.
+    /// Toggling the flip alone left the crop where it was, over another part of the picture, and tilted a
+    /// straightened horizon the other way twice over.
+    pub fn mirror(&mut self) {
+        self.flip_h = !self.flip_h;
+        self.crop.swap(0, 2);
+        // (`0.0 - v`, so that none stays 0 and not -0.)
+        (self.t_rot, self.t_hor) = (0.0 - self.t_rot, 0.0 - self.t_hor);
+        let f = |x: &mut f32| *x = 1.0 - *x;
+        for s in &mut self.spots {
+            f(&mut s.x);
+            f(&mut s.sx);
+            s.path.iter_mut().for_each(|q| f(&mut q[0]));
+            s.angle = 0.0 - s.angle;
+        }
+        for g in &mut self.grads {
+            f(&mut g.a[0]);
+            f(&mut g.b[0]);
+        }
+        self.brushes.iter_mut().flat_map(|b| b.dabs.iter_mut()).for_each(|d| f(&mut d[0]));
+        for part in self.masks.iter_mut().flat_map(|m| m.parts.iter_mut()) {
+            match &mut part.shape {
+                Shape::Linear { a, b } => {
+                    f(&mut a[0]);
+                    f(&mut b[0]);
+                }
+                Shape::Radial { c, angle, .. } => {
+                    f(&mut c[0]);
+                    *angle = 0.0 - *angle;
+                }
+                Shape::Brush { dabs } => dabs.iter_mut().for_each(|d| f(&mut d[0])),
+                _ => {}
+            }
+        }
+    }
+
     /// Turn a quarter clockwise (or back), carrying the crop, spots, filters and brush strokes along.
     pub fn rotate(&mut self, cw: bool) {
         // The flip is applied after the quarter turns, so on a flipped photo turning the source one way turns
@@ -687,6 +726,8 @@ impl Params {
         let f = |x: f32, y: f32| if cw { (1.0 - y, x) } else { (y, 1.0 - x) };
         let [l, t, r, b] = self.crop;
         self.crop = if cw { [b, l, t, r] } else { [t, r, b, l] };
+        // What was corrected from top to bottom is now corrected from side to side.
+        (self.t_vert, self.t_hor) = if cw { (self.t_hor, 0.0 - self.t_vert) } else { (0.0 - self.t_hor, self.t_vert) };
         for s in &mut self.spots {
             (s.x, s.y) = f(s.x, s.y);
             (s.sx, s.sy) = f(s.sx, s.sy);
@@ -860,14 +901,13 @@ fn stroke_dist(pts: &[[f32; 2]], x: f32, y: f32) -> (f32, usize) {
 
 /// Replace each spot or stroke with texture from its source (turned by its angle), feathered in. Healing also
 /// matches the source to the colour around each part of the stroke; cloning copies it unchanged.
-/// `full` is the whole output's size and `off` where this image sits in it (they differ only for 1:1 zoom).
-fn heal(img: &mut Rgb32FImage, p: &Params, full: (usize, usize), off: (f32, f32)) {
+/// `frame` is the uncropped photo's size and `off` where this image starts in it.
+fn heal(img: &mut Rgb32FImage, p: &Params, frame: (u32, u32), off: (u32, u32)) {
     if p.spots.is_empty() {
         return;
     }
     let (w, h) = img.dimensions();
-    let (fw, fh, ox, oy) = frame_of(p, full.0, full.1);
-    let (ox, oy) = (ox + off.0, oy + off.1);
+    let (fw, fh, ox, oy) = (frame.0 as f32, frame.1 as f32, off.0 as f32, off.1 as f32);
     let src = img.clone();
     let to_px = |s: &Spot| -> (Vec<[f32; 2]>, f32) { (s.points().map(|q| [q[0] * fw - ox, q[1] * fh - oy]).collect(), (s.r * fw.max(fh)).max(1.5)) };
     let avoid: Vec<(Vec<[f32; 2]>, f32)> = p.spots.iter().filter(|s| s.avoid).map(to_px).collect();
@@ -886,7 +926,9 @@ fn heal(img: &mut Rgb32FImage, p: &Params, full: (usize, usize), off: (f32, f32)
             crate::fill::fill_avoiding(img, &pts, r, seed, &avoid);
             continue;
         }
-        let (tx, ty, sx, sy) = (pts[0][0], pts[0][1], s.sx * fw - ox, s.sy * fh - oy);
+        // Whole pixels away: a patch from between pixels is mixed from several, and shows as a soft spot in the grain.
+        let (tx, ty) = (pts[0][0], pts[0][1]);
+        let (sx, sy) = (tx + ((s.sx - s.x) * fw).round(), ty + ((s.sy - s.y) * fh).round());
         let (sin, cos) = s.angle.to_radians().sin_cos();
         let source = |x: f32, y: f32| {
             let (dx, dy) = (x - tx, y - ty);
@@ -934,33 +976,67 @@ fn heal(img: &mut Rgb32FImage, p: &Params, full: (usize, usize), off: (f32, f32)
                     continue;
                 }
                 let (qx, qy) = source(xf, yf);
-                let v = bilinear_clamped(&src, qx, qy);
+                let (qx, qy) = (qx.clamp(0.0, (w - 1) as f32), qy.clamp(0.0, (h - 1) as f32));
+                let v = if s.angle == 0.0 {
+                    src.get_pixel(qx.round() as u32, qy.round() as u32).0
+                } else {
+                    cubic(&src, qx, qy)
+                };
                 *px = [0, 1, 2].map(|k| px[k] + ((v[k] + fix[near][k]).max(0.0) - px[k]) * a);
             }
         });
     }
 }
 
+/// How far a spot or stroke reaches from where it starts, and its radius, for a frame of `fw`×`fh` pixels.
+fn spot_reach(s: &Spot, fw: f32, fh: f32) -> (f32, f32) {
+    let path = s.path.iter().map(|q| ((q[0] - s.x) * fw).hypot((q[1] - s.y) * fh)).fold(0.0, f32::max);
+    (path, (s.r * fw.max(fh)).max(1.5))
+}
+
+/// Whether healing the part of a `w`×`h` photo that the crop leaves (`shown`) needs some that it hides: a spot's
+/// source, or what surrounds a spot at the crop's edge.
+fn heals_from_past_crop(p: &Params, (w, h): (u32, u32), shown: Window) -> bool {
+    let (fw, fh) = (w as f32, h as f32);
+    let [x0, y0, x1, y1] = [shown[0], shown[1], shown[0] + shown[2], shown[1] + shown[3]].map(|v| v as f32);
+    let hidden = |x: f32, y: f32, d: f32| (x - d).max(0.0) < x0 || (y - d).max(0.0) < y0 || (x + d).min(fw) > x1 || (y + d).min(fh) > y1;
+    p.spots.iter().filter(|s| !s.avoid && !s.red_eye).any(|s| {
+        let (path, r) = spot_reach(s, fw, fh);
+        let (x, y, d) = (s.x * fw, s.y * fh, path + r);
+        let seen = x + d > x0 && y + d > y0 && x - d < x1 && y - d < y1;
+        seen && if s.fill { hidden(x, y, path + r * 4.0 + 8.0) } else { hidden(x, y, path + r * 1.2) || hidden(s.sx * fw, s.sy * fh, path + r * 1.2) }
+    })
+}
+
 /// The (geometry-corrected) source for `win`, healed. Heal, clone and fill read around each spot (its source, the
 /// texture a fill searches), so a window is healed with a margin that holds all of that, then cut back:
-/// otherwise a source just off screen at 1:1 zoom would read the window's edge.
+/// otherwise a source just off screen at 1:1 zoom would read the window's edge. The margin goes past the crop, so
+/// that cropping a photo doesn't change what its healed spots look like.
 fn heal_window(src: &Rgb32FImage, p: &Params, win: Option<Window>, (full_w, full_h): (u32, u32)) -> Rgb32FImage {
-    let Some([x0, y0, ww, wh]) = win.filter(|_| !p.spots.is_empty()) else {
-        let mut base = geometry_window(src, p, win);
-        heal(&mut base, p, (full_w as usize, full_h as usize), (0.0, 0.0));
+    if p.spots.is_empty() {
+        return geometry_window(src, p, win);
+    }
+    // In pixels of the whole frame, where the crop starts at (cx, cy) (see `reshape`).
+    let (w, h) = oriented(src.width(), src.height(), p);
+    let [cl, ct, ..] = crop_of(p);
+    let (cx, cy) = ((w as f32 * cl) as u32, (h as f32 * ct) as u32);
+    if win.is_none() && !heals_from_past_crop(p, (w, h), [cx, cy, full_w, full_h]) {
+        let mut base = geometry_window(src, p, None);
+        heal(&mut base, p, (w, h), (cx, cy));
         return base;
-    };
-    let (fw, fh, _, _) = frame_of(p, full_w as usize, full_h as usize);
-    let long = fw.max(fh);
+    }
+    let [x0, y0, ww, wh] = win.unwrap_or([0, 0, full_w, full_h]);
+    let (x0, y0) = (cx + x0, cy + y0);
+    let (fw, fh) = (w as f32, h as f32);
     let m = p.spots.iter().filter(|s| !s.avoid).map(|s| {
-        let r = (s.r * long).max(1.5);
-        let reach = if s.fill { r * 4.0 + 8.0 } else { ((s.sx - s.x) * fw).hypot((s.sy - s.y) * fh) + r * 1.2 };
-        reach + s.path.iter().map(|q| ((q[0] - s.x) * fw).hypot((q[1] - s.y) * fh)).fold(0.0, f32::max)
+        let (path, r) = spot_reach(s, fw, fh);
+        path + if s.fill { r * 4.0 + 8.0 } else { ((s.sx - s.x) * fw).hypot((s.sy - s.y) * fh) + r * 1.2 }
     }).fold(0.0, f32::max).ceil() as u32 + 2;
     let (px0, py0) = (x0.saturating_sub(m), y0.saturating_sub(m));
-    let (px1, py1) = ((x0 + ww + m).min(full_w), (y0 + wh + m).min(full_h));
-    let mut base = geometry_window(src, p, Some([px0, py0, px1 - px0, py1 - py0]));
-    heal(&mut base, p, (full_w as usize, full_h as usize), (px0 as f32, py0 as f32));
+    let (px1, py1) = ((x0 + ww + m).min(w), (y0 + wh + m).min(h));
+    let whole = Params { crop: [0.0; 4], ..p.clone() };
+    let mut base = geometry_window(src, &whole, Some([px0, py0, px1 - px0, py1 - py0]));
+    heal(&mut base, p, (w, h), (px0, py0));
     let (cw, ch) = (ww.min(base.width().saturating_sub(x0 - px0)), wh.min(base.height().saturating_sub(y0 - py0)));
     image::imageops::crop_imm(&base, x0 - px0, y0 - py0, cw.max(1), ch.max(1)).to_image()
 }
@@ -1269,14 +1345,90 @@ fn calibration_matrix(p: &Params) -> M3 {
 
 // ---------- blur helpers (3x box ≈ gaussian, O(n) in radius) ----------
 
-/// One horizontal box pass of radius `r` over a row, edges clamped (running sum, O(1) per pixel).
-fn box_row(s: &[f32], o: &mut [f32], r: usize) {
+/// The width of a blur's box: `r` whole pixels either side of the middle one, and `edge` (0 up to 1) of the next
+/// pixel out on each side. Three passes with whole pixels only come in steps (a sigma of 0, 1.4, 2.4, 3.5…), so a
+/// small blur was either not there at all or far too wide: Sharpening's Radius did nothing below 0.87 and the same
+/// from there to 1.93, Luminance noise reduction nothing below 16, and neither showed in the preview or in an
+/// export made smaller, where their radii shrink with the picture.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct BoxWidth {
+    r: usize,
+    edge: f32,
+}
+
+impl BoxWidth {
+    /// The box that, passed three times, spreads as far as a gaussian of `sigma`: each pass adds a third of its
+    /// variance.
+    fn new(sigma: f32) -> BoxWidth {
+        // (A quarter of a pixel or less shows nowhere: not worth its passes.)
+        if sigma < 0.25 {
+            return BoxWidth { r: 0, edge: 0.0 };
+        }
+        let v = (sigma as f64).powi(2) / 3.0;
+        // Of the boxes with whole pixels only: the radius, with its fraction, whose variance is v.
+        let whole = ((1.0 + 12.0 * v).sqrt() - 1.0) / 2.0;
+        if (whole - whole.round()).abs() < 1e-4 {
+            return BoxWidth { r: whole.round() as usize, edge: 0.0 };
+        }
+        let r = whole.floor();
+        let n = 2.0 * r + 1.0;
+        let edge = (v * n - r * (r + 1.0) * n / 3.0) / (2.0 * ((r + 1.0) * (r + 1.0) - v));
+        BoxWidth { r: r as usize, edge: edge.clamp(0.0, 1.0) as f32 }
+    }
+
+    /// `new`, to the nearest whole pixel.
+    fn nearest(sigma: f32) -> BoxWidth {
+        BoxWidth { r: (((4.0 * sigma * sigma + 1.0).sqrt() - 1.0) / 2.0).round() as usize, edge: 0.0 }
+    }
+
+    /// True when it changes nothing.
+    fn is_none(self) -> bool {
+        self.r == 0 && self.edge == 0.0
+    }
+
+    /// How far out a pass reads.
+    fn reach(self) -> usize {
+        self.r + (self.edge > 0.0) as usize
+    }
+
+    /// One over the box's width.
+    fn inv(self) -> f32 {
+        1.0 / ((2 * self.r + 1) as f32 + 2.0 * self.edge)
+    }
+}
+
+/// A pass with a box under three pixels wide (`r` is 0): each value and part of the one on either side, `before` and
+/// `after`. There is nothing for a running sum to save here, so each value is worked out on its own.
+#[inline(always)]
+fn near_pass(o: &mut [f32], before: &[f32], s: &[f32], after: &[f32], b: BoxWidth) {
+    let (edge, inv) = (b.edge, b.inv());
+    o.iter_mut().zip(s).zip(before.iter().zip(after)).for_each(|((o, s), (p, n))| *o = (*s + edge * (*p + *n)) * inv);
+}
+
+/// `near_pass` along a row, edges clamped.
+#[inline(always)]
+fn near_row(s: &[f32], o: &mut [f32], b: BoxWidth) {
     let w = s.len();
-    let inv = 1.0 / (2 * r + 1) as f32;
+    let o = &mut o[..w];
+    near_pass(&mut o[..1], &s[..1], &s[..1], &s[1.min(w - 1)..], b);
+    if w > 1 {
+        near_pass(&mut o[1..w - 1], &s[..w - 2], &s[1..w - 1], &s[2..], b);
+        near_pass(&mut o[w - 1..], &s[w - 2..], &s[w - 1..], &s[w - 1..], b);
+    }
+}
+
+/// One horizontal box pass over a row, edges clamped (running sum, O(1) per pixel).
+fn box_row(s: &[f32], o: &mut [f32], b: BoxWidth) {
+    if b.r == 0 {
+        return near_row(s, o, b);
+    }
+    let w = s.len();
+    let (r, edge, inv) = (b.r, b.edge, b.inv());
     let mut acc: f32 = (0..=2 * r).map(|i| s[i.saturating_sub(r).min(w - 1)]).sum();
     for x in 0..w {
-        o[x] = acc * inv;
-        acc += s[(x + r + 1).min(w - 1)] - s[x.saturating_sub(r)];
+        let next = s[(x + r + 1).min(w - 1)];
+        o[x] = if edge > 0.0 { (acc + edge * (s[x.saturating_sub(r + 1)] + next)) * inv } else { acc * inv };
+        acc += next - s[x.saturating_sub(r)];
     }
 }
 
@@ -1284,16 +1436,19 @@ fn box_row(s: &[f32], o: &mut [f32], r: usize) {
 const ROWS: usize = 4;
 
 /// `box_row` on `ROWS` rows of width `w` at once (`s` and `o` hold them one after another), interleaved.
-fn box_rows(s: &[f32], o: &mut [f32], w: usize, r: usize) {
-    let inv = 1.0 / (2 * r + 1) as f32;
+fn box_rows(s: &[f32], o: &mut [f32], w: usize, b: BoxWidth) {
+    if b.r == 0 {
+        return s.chunks(w).zip(o.chunks_mut(w)).for_each(|(s, o)| near_row(s, o, b));
+    }
+    let (r, edge, inv) = (b.r, b.edge, b.inv());
     let s: [&[f32]; ROWS] = std::array::from_fn(|j| &s[j * w..(j + 1) * w]);
     let mut acc: [f32; ROWS] = std::array::from_fn(|j| (0..=2 * r).map(|i| s[j][i.saturating_sub(r).min(w - 1)]).sum());
     let mut outs = o.chunks_exact_mut(w);
     let o: [&mut [f32]; ROWS] = std::array::from_fn(|_| outs.next().unwrap());
     for x in 0..w {
-        let (add, sub) = ((x + r + 1).min(w - 1), x.saturating_sub(r));
+        let (add, sub, out) = ((x + r + 1).min(w - 1), x.saturating_sub(r), x.saturating_sub(r + 1));
         for j in 0..ROWS {
-            o[j][x] = acc[j] * inv;
+            o[j][x] = if edge > 0.0 { (acc[j] + edge * (s[j][out] + s[j][add])) * inv } else { acc[j] * inv };
             acc[j] += s[j][add] - s[j][sub];
         }
     }
@@ -1303,13 +1458,16 @@ fn box_rows(s: &[f32], o: &mut [f32], w: usize, r: usize) {
 /// `detail_rows`, which makes the same sums a row at a time, starts them at the same rows.
 const COL_BAND: usize = 64;
 
-/// One vertical box pass of radius `r`, edges clamped. Works on whole rows, so it reads memory in order and
+/// One vertical box pass, edges clamped. Works on whole rows, so it reads memory in order and
 /// vectorises. Each band of rows keeps a running sum of the rows in its window: one row in and one out per
 /// output row, instead of adding up all 2r + 1 again.
-fn box_cols(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize) {
+fn box_cols(src: &[f32], dst: &mut [f32], w: usize, h: usize, b: BoxWidth) {
     const BAND: usize = COL_BAND;
-    let inv = 1.0 / (2 * r + 1) as f32;
+    let (r, edge, inv) = (b.r, b.edge, b.inv());
     let row = |y: usize| &src[y.min(h - 1) * w..][..w];
+    if r == 0 {
+        return dst.par_chunks_mut(w).enumerate().with_min_len(BAND).for_each(|(y, o)| near_pass(o, row(y.saturating_sub(1)), row(y), row(y + 1), b));
+    }
     dst.par_chunks_mut(w * BAND).enumerate().for_each(|(band, out)| {
         let y0 = band * BAND;
         let mut acc = vec![0f32; w];
@@ -1318,8 +1476,13 @@ fn box_cols(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize) {
         }
         for (j, o) in out.chunks_mut(w).enumerate() {
             let y = y0 + j;
-            o.iter_mut().zip(&acc).for_each(|(o, a)| *o = *a * inv);
             let (gone, next) = (row(y.saturating_sub(r)), row(y + r + 1));
+            if edge > 0.0 {
+                let out = row(y.saturating_sub(r + 1));
+                o.iter_mut().zip(&acc).zip(out.iter().zip(next)).for_each(|((o, a), (p, n))| *o = (*a + edge * (*p + *n)) * inv);
+            } else {
+                o.iter_mut().zip(&acc).for_each(|(o, a)| *o = *a * inv);
+            }
             acc.iter_mut().zip(next.iter().zip(gone)).for_each(|(a, (n, g))| *a += *n - *g);
         }
     });
@@ -1331,18 +1494,24 @@ fn blur_is_wide(sigma: f32, w: usize, h: usize) -> bool {
     f >= 2 && w > 2 * f && h > 2 * f
 }
 
-/// The radius of the box that, passed three times, is nearest a gaussian of `sigma`.
-fn blur_radius(sigma: f32) -> usize {
-    (((4.0 * sigma * sigma + 1.0).sqrt() - 1.0) / 2.0).round() as usize
+/// A blur exactly as wide as asked: for whatever goes into the picture, which has to look the same at any size.
+pub fn blur_exact(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
+    blur_as(src, w, h, sigma, BoxWidth::new)
 }
 
+/// A blur to the nearest whole pixel, for finding things (dust, what is in focus, how photos of a panorama
+/// overlap): their limits were set with it.
 pub fn blur(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
+    blur_as(src, w, h, sigma, BoxWidth::nearest)
+}
+
+fn blur_as(src: &[f32], w: usize, h: usize, sigma: f32, width: fn(f32) -> BoxWidth) -> Vec<f32> {
     // Wide blurs (clarity, dehaze, halation) are smooth: blur a smaller copy and scale it back up.
     let f = (sigma / 4.0) as usize;
     if blur_is_wide(sigma, w, h) {
-        return blur_from_small(&wide::shrink(src, w, h, f), w, h, sigma);
+        return blur_from_small(&wide::shrink(src, w, h, f), w, h, sigma, width);
     }
-    blur_full(src, w, h, sigma)
+    blur_full(src, w, h, width(sigma))
 }
 
 /// The copy of a plane `f` times smaller a side: each value the average of `f` by `f` (fewer at the right and
@@ -1353,44 +1522,43 @@ pub fn shrink(src: &[f32], w: usize, h: usize, f: usize) -> Vec<f32> {
 
 /// The rest of a wide `blur` once the small copy (every `f` by `f` values averaged) is made: the blur there,
 /// and back to full size.
-fn blur_from_small(small: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
+fn blur_from_small(small: &[f32], w: usize, h: usize, sigma: f32, width: fn(f32) -> BoxWidth) -> Vec<f32> {
     let f = (sigma / 4.0) as usize;
     let (sw, sh) = (w.div_ceil(f), h.div_ceil(f));
-    let b = blur_full(small, sw, sh, ((sigma / f as f32).powi(2) - 1.0 / 12.0).sqrt()); // the averaging already blurred a little
+    let b = blur_full(small, sw, sh, width(((sigma / f as f32).powi(2) - 1.0 / 12.0).sqrt())); // the averaging already blurred a little
     wide::grow(&b, sw, sh, f, w, h, tone_block::Build::best())
 }
 
-fn blur_full(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
-    let r = blur_radius(sigma);
-    if r == 0 || w == 0 || h == 0 {
+fn blur_full(src: &[f32], w: usize, h: usize, b: BoxWidth) -> Vec<f32> {
+    if b.is_none() || w == 0 || h == 0 {
         return src.to_vec();
     }
     // A large plane a row at a time, so that it is read and written once (the same sums, the same results).
-    detail_rows::blur(src, w, h, r).unwrap_or_else(|| blur_planes(src, w, h, r))
+    detail_rows::blur(src, w, h, b).unwrap_or_else(|| blur_planes(src, w, h, b))
 }
 
 /// `blur_full` as six passes over the whole plane.
-fn blur_planes(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
+fn blur_planes(src: &[f32], w: usize, h: usize, width: BoxWidth) -> Vec<f32> {
     // Three box passes each way ≈ a gaussian. Rows go four at a time: each row's running sum waits on its last
     // add, and four independent sums keep the core busy in the meantime (same sums, same order, same results).
     let mut a = vec![0f32; w * h];
     a.par_chunks_mut(w * ROWS).zip(src.par_chunks(w * ROWS)).for_each_init(|| (vec![0f32; w * ROWS], vec![0f32; w * ROWS]), |(t1, t2), (o, s)| {
         if s.len() == w * ROWS {
-            box_rows(s, t1, w, r);
-            box_rows(t1, t2, w, r);
-            box_rows(t2, o, w, r);
+            box_rows(s, t1, w, width);
+            box_rows(t1, t2, w, width);
+            box_rows(t2, o, w, width);
         } else {
             for (o, s) in o.chunks_mut(w).zip(s.chunks(w)) {
-                box_row(s, &mut t1[..w], r);
-                box_row(&t1[..w], &mut t2[..w], r);
-                box_row(&t2[..w], o, r);
+                box_row(s, &mut t1[..w], width);
+                box_row(&t1[..w], &mut t2[..w], width);
+                box_row(&t2[..w], o, width);
             }
         }
     });
     let mut b = vec![0f32; w * h];
-    box_cols(&a, &mut b, w, h, r);
-    box_cols(&b, &mut a, w, h, r);
-    box_cols(&a, &mut b, w, h, r);
+    box_cols(&a, &mut b, w, h, width);
+    box_cols(&b, &mut a, w, h, width);
+    box_cols(&a, &mut b, w, h, width);
     b
 }
 
@@ -1407,6 +1575,44 @@ pub fn bilinear(img: &Rgb32FImage, x: f32, y: f32) -> [f32; 3] {
     let p = |x, y| img.get_pixel(x, y).0;
     let (a, b, c, d) = (p(x0, y0), p(x1, y0), p(x0, y1), p(x1, y1));
     [0, 1, 2].map(|i| (a[i] * (1.0 - fx) + b[i] * fx) * (1.0 - fy) + (c[i] * (1.0 - fx) + d[i] * fx) * fy)
+}
+
+/// How much the four pixels in a row around a place `f` of the way from the second to the third count
+/// (Catmull-Rom). On a pixel (`f` = 0) it is that pixel alone.
+#[inline(always)]
+fn cubic_weights(f: f32) -> [f32; 4] {
+    [((2.0 - f) * f - 1.0) * f * 0.5, ((3.0 * f - 5.0) * f * f + 2.0) * 0.5, ((4.0 - 3.0 * f) * f + 1.0) * f * 0.5, (f - 1.0) * f * f * 0.5]
+}
+
+/// The limits for a value sampled between four pixels, `lo` and `hi` the least and greatest of them: past them by
+/// no more than a quarter of their difference, or the sampling would draw dark rings around lamps, and not below
+/// zero unless the photo is there already (a colour outside sRGB).
+#[inline(always)]
+fn cubic_limits(lo: f32, hi: f32) -> (f32, f32) {
+    let room = (hi - lo) * 0.25;
+    let (under, floor) = (lo - room, if lo < 0.0 { lo } else { 0.0 });
+    (if under > floor { under } else { floor }, hi + room)
+}
+
+/// The picture at (x, y), which must be inside it, from the sixteen pixels around: `bilinear` mixes only four, which
+/// softens a photo that is turned a little or has its lens corrected.
+pub fn cubic(img: &Rgb32FImage, x: f32, y: f32) -> [f32; 3] {
+    let (w, h) = (img.width() as i64, img.height() as i64);
+    let (x0, y0) = (x as u32 as i64, y as u32 as i64);
+    let (wx, wy) = (cubic_weights(x - x0 as f32), cubic_weights(y - y0 as f32));
+    let raw = img.as_raw();
+    let tap = |i: i64, j: i64, c: usize| raw[(((y0 + j - 1).clamp(0, h - 1) * w + (x0 + i - 1).clamp(0, w - 1)) * 3) as usize + c];
+    [0, 1, 2].map(|c| {
+        let column = |i: i64| tap(i, 0, c) * wy[0] + tap(i, 1, c) * wy[1] + tap(i, 2, c) * wy[2] + tap(i, 3, c) * wy[3];
+        let v = column(0) * wx[0] + column(1) * wx[1] + column(2) * wx[2] + column(3) * wx[3];
+        let (mut lo, mut hi) = (tap(1, 1, c), tap(1, 1, c));
+        for t in [tap(2, 1, c), tap(1, 2, c), tap(2, 2, c)] {
+            lo = if t < lo { t } else { lo };
+            hi = if t > hi { t } else { hi };
+        }
+        let (least, most) = cubic_limits(lo, hi);
+        if v < least { least } else if v > most { most } else { v }
+    })
 }
 
 /// A part of the output to render, for 1:1 zoom: x, y, width, height in output pixels.
@@ -1432,8 +1638,14 @@ pub fn geometry(src: &Rgb32FImage, p: &Params) -> Rgb32FImage {
 /// Inverse map from the uncropped output frame to the (quarter-turned) source: straighten, perspective, scale,
 /// flip, manual distortion and the lens profile, all in pixels.
 pub struct Mapper {
+    /// Half the size, which the sliders work in.
     hw: f32,
     hh: f32,
+    /// The middle, which everything turns, mirrors and scales about: between the first pixel and the last.
+    cx: f32,
+    cy: f32,
+    /// How far past the last pixel still counts as that pixel. Corrections that just fill the frame land there.
+    slack: f32,
     diag2: f32,
     sin: f32,
     cos: f32,
@@ -1481,6 +1693,8 @@ impl Mapper {
         let (ac, as_) = (cos.abs(), sin.abs());
         let cover = ((wf * ac + hf * as_) / wf).max((wf * as_ + hf * ac) / hf);
         let diag2 = hw * hw + hh * hh;
+        // A pixel reaches half its width past its middle, and `fits` below lets a lens profile a little further.
+        let slack = 0.5 + if p.lens.is_empty() { 0.0 } else { diag2.sqrt() * 0.0005 };
         let lens = (!p.lens.is_empty()).then(|| crate::lens::profile(&p.lens, p.lens_focal, p.lens_f, p.lens_crop)).flatten().map(|pr| {
             let half = diag2.sqrt();
             let mut l = LensMap { dist: pr.dist, tca: pr.tca, vig: pr.vig, hugin: pr.hugin / half, vscale: pr.vig_scale / half, da: p.lens_dist / 100.0, va: p.lens_vig / 100.0, auto: 1.0 };
@@ -1499,12 +1713,12 @@ impl Mapper {
             }
             l
         });
-        Mapper { hw, hh, diag2, sin, cos, scale: 100.0 / p.t_scale.max(1.0) / cover, kv: p.t_vert / 100.0 * 0.4, kh: p.t_hor / 100.0 * 0.4, flip: p.flip_h, k: -p.o_dist / 100.0 * 0.25, lens }
+        Mapper { hw, hh, cx: (wf - 1.0) / 2.0, cy: (hf - 1.0) / 2.0, slack, diag2, sin, cos, scale: 100.0 / p.t_scale.max(1.0) / cover, kv: p.t_vert / 100.0 * 0.4, kh: p.t_hor / 100.0 * 0.4, flip: p.flip_h, k: -p.o_dist / 100.0 * 0.25, lens }
     }
 
     /// Source position (for green) of frame pixel (fx, fy), the radial scale for red and blue, and the vignetting gain.
     pub fn map(&self, fx: f32, fy: f32) -> (f32, f32, f32, f32, f32) {
-        let (mut x, mut y) = ((fx - self.hw) * self.scale, (fy - self.hh) * self.scale);
+        let (mut x, mut y) = ((fx - self.cx) * self.scale, (fy - self.cy) * self.scale);
         (x, y) = (x * self.cos - y * self.sin, x * self.sin + y * self.cos);
         // keystone: vertical slider widens the top or bottom, horizontal the left or right side
         x *= 1.0 + self.kv * y / self.hh;
@@ -1530,7 +1744,7 @@ impl Mapper {
                 gain = 1.0 / (1.0 + l.va * (c - 1.0)).max(0.05);
             }
         }
-        (x + self.hw, y + self.hh, sr, sb, gain)
+        (x + self.cx, y + self.cy, sr, sb, gain)
     }
 
     pub fn is_identity(p: &Params) -> bool {
@@ -1562,7 +1776,13 @@ impl Mapper {
 
 /// After a geometry change from `old` to `new`, move heal spots, graduated filters and brush strokes so they stay
 /// on the same part of the photo. `w`×`h` is any size with the photo's shape (before quarter turns).
+/// A flip mirrors the picture as it was, so it takes the straightening and the crop along too.
 pub fn remap_marks(old: &Params, new: &mut Params, w: u32, h: u32) {
+    if old.flip_h != new.flip_h && (old.t_rot, old.t_hor, old.crop, old.rot90) == (new.t_rot, new.t_hor, new.crop, new.rot90) {
+        let [l, t, r, b] = new.crop;
+        // (`0.0 - v`, so that none stays 0 and not -0.)
+        (new.t_rot, new.t_hor, new.crop) = (0.0 - new.t_rot, 0.0 - new.t_hor, [r, t, l, b]);
+    }
     if old.geometry_key() == new.geometry_key() || old.rot90 != new.rot90 || (new.spots.is_empty() && new.grads.is_empty() && new.brushes.is_empty() && new.masks.is_empty()) {
         return;
     }
@@ -1579,8 +1799,21 @@ pub fn remap_marks(old: &Params, new: &mut Params, w: u32, h: u32) {
         let (p, q) = (m.map(x * wf, y * hf), m.map(x * wf + 1.0, y * hf));
         ((q.0 - p.0).powi(2) + (q.1 - p.1).powi(2)).sqrt().max(1e-3)
     };
+    // A step in the frame, from one place to a nearby one, as it is after the change.
+    let step = |c: [f32; 2], d: (f32, f32)| {
+        let (mut c1, mut e) = (c, [c[0] + d.0 / wf, c[1] + d.1 / hf]);
+        for q in [&mut c1, &mut e] {
+            let [x, y] = q;
+            mv(x, y);
+        }
+        ((e[0] - c1[0]) * wf, (e[1] - c1[1]) * hf)
+    };
+    let mirrored = old.flip_h != new.flip_h;
     for s in &mut new.spots {
         let before = mag(&a, s.x, s.y);
+        if mirrored {
+            s.angle = -s.angle;
+        }
         mv(&mut s.x, &mut s.y);
         mv(&mut s.sx, &mut s.sy);
         for q in &mut s.path {
@@ -1611,12 +1844,17 @@ pub fn remap_marks(old: &Params, new: &mut Params, w: u32, h: u32) {
                     mv(x, y);
                 }
             }
-            Shape::Radial { c, rx, ry, .. } => {
-                let before = mag(&a, c[0], c[1]);
+            Shape::Radial { c, rx, ry, angle, .. } => {
+                // The oval turns and stretches with the photo under it: follow its two axes.
+                const FAR: f32 = 8.0;
+                let (sin, cos) = angle.to_radians().sin_cos();
+                let (u, v) = (step(*c, (cos * FAR, sin * FAR)), step(*c, (-sin * FAR, cos * FAR)));
+                (*rx, *ry) = (*rx * u.0.hypot(u.1) / FAR, *ry * v.0.hypot(v.1) / FAR);
+                let turned = u.1.atan2(u.0).to_degrees();
+                // (An oval looks the same half a turn round: the nearer of the two, so that the number stays put.)
+                *angle += (turned - *angle + 90.0).rem_euclid(180.0) - 90.0;
                 let [x, y] = c;
                 mv(x, y);
-                let k = before / mag(&b, c[0], c[1]);
-                (*rx, *ry) = (*rx * k, *ry * k);
             }
             Shape::Brush { dabs } => dabs.iter_mut().for_each(dab),
             _ => {}
@@ -1669,7 +1907,7 @@ fn reshape(src: &Rgb32FImage, p: &Params, win: Option<Window>) -> Rgb32FImage {
     }
     let m = Mapper::new(p, w, h);
     let mut out = Rgb32FImage::new(ow, oh);
-    let at = resample::Place { x0, y0, dx: w as f32 * cl, dy: h as f32 * ct };
+    let at = resample::Place { x0, y0, dx: (w as f32 * cl).floor(), dy: (h as f32 * ct).floor() };
     if !resample::run(src, &m, &at, &mut out) {
         resample_plain(src, &m, &at, &mut out);
     }
@@ -1681,15 +1919,21 @@ fn reshape(src: &Rgb32FImage, p: &Params, win: Option<Window>) -> Rgb32FImage {
 fn resample_plain(src: &Rgb32FImage, m: &Mapper, at: &resample::Place, out: &mut Rgb32FImage) {
     let (w, h) = src.dimensions();
     let ow = out.width();
-    let (hw, hh) = (w as f32 / 2.0, h as f32 / 2.0);
+    // `cubic`, with the picture's last pixels reaching `slack` further out.
+    let inside = |x: f32, y: f32| !(x < -m.slack || y < -m.slack || x > (w - 1) as f32 + m.slack || y > (h - 1) as f32 + m.slack);
+    let sample = |x: f32, y: f32| cubic(src, resample::hold(x, (w - 1) as f32), resample::hold(y, (h - 1) as f32));
     out.par_chunks_mut(ow as usize * 3).enumerate().for_each(|(oy, row)| {
         for ox in 0..ow as usize {
             let (x, y, sr, sb, gain) = m.map((ox as u32 + at.x0) as f32 + at.dx, (oy as u32 + at.y0) as f32 + at.dy);
-            let mut v = bilinear(src, x, y);
-            // Lateral chromatic aberration: red and blue are sampled a little further in or out.
-            if sr != 1.0 || sb != 1.0 {
-                v[0] = bilinear(src, hw + (x - hw) * sr, hh + (y - hh) * sr)[0];
-                v[2] = bilinear(src, hw + (x - hw) * sb, hh + (y - hh) * sb)[2];
+            let mut v = [0.0; 3];
+            if inside(x, y) {
+                v = sample(x, y);
+                // Lateral chromatic aberration: red and blue are sampled a little further in or out. Never out of
+                // the picture, where they would leave a coloured line along its edge.
+                if sr != 1.0 || sb != 1.0 {
+                    v[0] = sample(m.cx + (x - m.cx) * sr, m.cy + (y - m.cy) * sr)[0];
+                    v[2] = sample(m.cx + (x - m.cx) * sb, m.cy + (y - m.cy) * sb)[2];
+                }
             }
             row[ox * 3..ox * 3 + 3].copy_from_slice(&v.map(|c| c * gain));
         }
@@ -1808,7 +2052,37 @@ pub fn agx(c: [f32; 3]) -> [f32; 3] {
 
 /// Parametric tone curve (Highlights, Lights, Darks, Shadows regions) on perceptual luminance.
 pub fn tone_curve(l: f32, p: &Params) -> f32 {
-    l + 0.15 * (p.c_sh / 100.0 * bump(l, 0.12, 0.2) + p.c_da / 100.0 * bump(l, 0.35, 0.22) + p.c_li / 100.0 * bump(l, 0.62, 0.22) + p.c_hi / 100.0 * bump(l, 0.88, 0.2))
+    let [sh, da, li, hi] = curve_amounts(p);
+    l + 0.15 * (sh / 100.0 * bump(l, 0.12, 0.2) + da / 100.0 * bump(l, 0.35, 0.22) + li / 100.0 * bump(l, 0.62, 0.22) + hi / 100.0 * bump(l, 0.88, 0.2))
+}
+
+/// The tone curve's four region sliders (Shadows, Darks, Lights, Highlights) as they are applied: as set, or all
+/// a little less where together they would bend the curve so far that it turned back on itself, and a brighter
+/// tone came out darker than the one below it.
+fn curve_amounts(p: &Params) -> [f32; 4] {
+    let c = [p.c_sh, p.c_da, p.c_li, p.c_hi];
+    // How fast each region falls at its steepest is 1.155 (1.05 for the two in the middle) at 100, and only two
+    // regions ever overlap: far from trouble, there is nothing to look for.
+    const FREE: f32 = 0.8;
+    if (0..3).all(|i| (c[i].abs() + c[i + 1].abs()) * 0.01155 <= FREE) {
+        return c;
+    }
+    let bent = |l: f32| c[0] * bump(l, 0.12, 0.2) + c[1] * bump(l, 0.35, 0.22) + c[2] * bump(l, 0.62, 0.22) + c[3] * bump(l, 0.88, 0.2);
+    const STEP: f32 = 1.0 / 128.0;
+    let fall = (-12..140).map(|i| (bent(i as f32 * STEP) - bent((i + 1) as f32 * STEP)) * 0.0015 / STEP).fold(0f32, f32::max);
+    if fall <= FREE {
+        return c;
+    }
+    // Past there the fall nears 1 (a flat curve) but never reaches it, so that every slider still does something
+    // up to its end.
+    let allowed = FREE + (1.0 - FREE) * (1.0 - (-(fall - FREE) / (1.0 - FREE)).exp()) * 0.95;
+    c.map(|v| v * allowed / fall)
+}
+
+/// Where the Shadows slider fades out towards black. Lifting starts from nothing at black itself, so that black
+/// stays black and the deepest shadows are opened by two stops or so, not five.
+fn shadow_toe(shadows: f32) -> (f32, f32) {
+    if shadows > 0.0 { (0.0, 0.18) } else { (-0.05, 0.08) }
 }
 
 /// Global tone on perceptual luminance (0..1-ish). (`tone_block` has it written out a block at a time; this is
@@ -1819,7 +2093,8 @@ fn tone(mut l: f32, p: &Params) -> f32 {
     let wh = 1.0 - p.whites / 100.0 * 0.2;
     l = (l - bk) / (wh - bk);
     l += p.highlights / 100.0 * 0.22 * smooth(0.45, 1.0, l) * (1.0 - smooth(1.0, 1.6, l) * 0.5);
-    l += p.shadows / 100.0 * 0.22 * (1.0 - smooth(0.0, 0.5, l)) * smooth(-0.05, 0.08, l);
+    let toe = shadow_toe(p.shadows);
+    l += p.shadows / 100.0 * 0.22 * (1.0 - smooth(0.0, 0.5, l)) * smooth(toe.0, toe.1, l);
     let k = p.contrast / 100.0;
     let lc = l.clamp(0.0, 1.0);
     l += if k > 0.0 { k * (smooth(0.0, 1.0, lc) - lc) } else { k * (lc - 0.46) * 0.6 };
@@ -1832,8 +2107,51 @@ pub fn render(src: &Rgb32FImage, p: &Params, scale: f32) -> Rgb32FImage {
     render_window(src, p, scale, None)
 }
 
+/// How far around itself a pixel of a finished render reads the photo, in pixels of the output (`full` is its
+/// whole size): what a window needs around it for its edges to come out as they do in a full render. The widest
+/// blurs count for as far as they still matter (at a fifth of a level or so).
+fn reach(p: &Params, scale: f32, full: (u32, u32)) -> u32 {
+    let long = full.0.max(full.1) as f32;
+    let um = long / p.format.long_um();
+    let far = |on: bool, sigma: f32| if on { sigma * 2.4 } else { 0.0 };
+    let of = |p: &Params| {
+        let halation = if p.hal_film { 1.53 * crate::film::HAL_SIGMA_UM * (p.hal_size / 40.0).max(0.05) * um } else { long * (0.002 + p.hal_size / 100.0 * 0.02) };
+        let light = far(p.hal_amt > 0.0, halation) + far(!p.fs_stock.is_empty(), 100.0 * um);
+        let tone = far(p.clarity != 0.0, long / 60.0).max(far(p.texture != 0.0, TEXTURE * scale.max(0.25))).max(far(p.dehaze != 0.0, long / 80.0));
+        let sig = DetailSigmas::new(p, scale);
+        let on = |on: bool, sigma: f32| if on { 3 * BoxWidth::new(sigma).reach() } else { 0 };
+        let detail = on(true, sig.edge).max(on(p.nr_col > 0.0 || p.o_fringe > 0.0, sig.colour)).max(on(p.nr_lum > 0.0, sig.noise)).max(on(p.sh_amt > 0.0, sig.sharpen));
+        light + tone + detail as f32
+    };
+    let (mut widest, mut around) = (of(p), 0f32);
+    let (fw, fh, ..) = frame_of(p, full.0 as usize, full.1 as usize);
+    for m in p.masks.iter().filter(|m| !m.hidden && !m.parts.is_empty() && m.opacity > 0.0) {
+        widest = widest.max(of(&p.with_mask(&m.adj)));
+        // The mask's own soft edge, and the place an Auto mask dab took its colour from.
+        let dabs = m.parts.iter().filter_map(|part| if let Shape::Brush { dabs } = &part.shape { Some(dabs) } else { None }).flatten();
+        let auto = dabs.filter(|d| d[3].abs() > 1.5).map(|d| d[2] * fw.max(fh)).fold(0f32, f32::max);
+        around = around.max(auto + far(m.feather > 0.0, m.feather / 100.0 * fw.max(fh) * 0.04));
+    }
+    // In steps, so that a cached window isn't started afresh with every small change of a slider; and no more
+    // than makes sense for a view of a screen's size.
+    ((widest + around).ceil() as u32).next_multiple_of(32).min(640)
+}
+
+/// `win` with `m` pixels more on every side, as far as the output goes.
+fn widen([x, y, w, h]: Window, m: u32, full: (u32, u32)) -> Window {
+    let (x0, y0) = (x.saturating_sub(m), y.saturating_sub(m));
+    [x0, y0, (x + w + m).min(full.0).max(x0 + 1) - x0, (y + h + m).min(full.1).max(y0 + 1) - y0]
+}
+
+/// `win` out of a render of the wider window `wide`.
+fn cut(img: &Rgb32FImage, win: Window, wide: Window) -> Rgb32FImage {
+    let (x, y) = (win[0] - wide[0], win[1] - wide[1]);
+    crop_copy(img, x.min(img.width() - 1), y.min(img.height() - 1), win[2].max(1), win[3].max(1))
+}
+
 /// Render only `win` of the output (1:1 zoom). Everything that depends on position (vignettes, filters,
-/// grain, blur sizes) uses the whole output's coordinates, so the window matches the same part of a full render.
+/// grain, blur sizes) uses the whole output's coordinates, and what the effects read around the window is
+/// rendered with it, so the window matches the same part of a full render.
 /// A negative needs `p.neg.base` and `levels` set, since a window alone can't be analysed.
 pub fn render_window(src: &Rgb32FImage, p: &Params, scale: f32, win: Option<Window>) -> Rgb32FImage {
     // Old-style filters and brushes (settings from an older version) render as the masks they become.
@@ -1847,6 +2165,8 @@ pub fn render_window(src: &Rgb32FImage, p: &Params, scale: f32, win: Option<Wind
         &migrated
     };
     let (full_w, full_h) = output_size(src.width(), src.height(), p);
+    let asked = win;
+    let win = win.map(|v| widen(v, reach(p, scale, (full_w, full_h)), (full_w, full_h)));
     let (x0, y0) = win.map_or((0, 0), |v| (v[0] as usize, v[1] as usize));
     // before inversion: dust on a scan is healed on the negative
     let mut base = heal_window(src, p, win, (full_w, full_h));
@@ -1871,7 +2191,10 @@ pub fn render_window(src: &Rgb32FImage, p: &Params, scale: f32, win: Option<Wind
             });
         }
     }
-    if win.is_some() { img } else { add_border(img, &p.border) }
+    match (asked, win) {
+        (Some(asked), Some(win)) => cut(&img, asked, win),
+        _ => add_border(img, &p.border),
+    }
 }
 
 // ---------- stage cache (interactive renders) ----------
@@ -1983,7 +2306,8 @@ pub struct Cache {
     /// The photo's own settings, then one per mask that shows.
     slots: Vec<Slot>,
     weights: Vec<Option<(WeightsKey, Vec<f32>)>>,
-    /// The photo with its masks blended in, and with its border: only when there are any.
+    /// The photo with its masks blended in, and with its border (or cut back to the window asked for): only when
+    /// there are any.
     blend: Option<Rgb32FImage>,
     bordered: Option<Rgb32FImage>,
     /// Counts the finished global renders, for mask shapes that read the picture.
@@ -2084,12 +2408,14 @@ pub fn render_cached<'c>(src: &std::sync::Arc<Rgb32FImage>, p: &Params, scale: f
         migrated = q;
         &migrated
     };
+    let (full_w, full_h) = output_size(src.width(), src.height(), p);
+    let asked = win;
+    let win = win.map(|v| widen(v, reach(p, scale, (full_w, full_h)), (full_w, full_h)));
     if !cache.src.as_ref().is_some_and(|(s, sc, w)| std::sync::Arc::ptr_eq(s, src) && *sc == scale.to_bits() && *w == win) {
         cache.recycle();
         cache.src = Some((src.clone(), scale.to_bits(), win));
     }
     let mut ran = Ran::default();
-    let (full_w, full_h) = output_size(src.width(), src.height(), p);
     let at = Place { scale, full: (full_w, full_h), off: win.map_or((0, 0), |v| (v[0] as usize, v[1] as usize)) };
     let keep_gamut = KEEP_GAMUT.with(|k| k.get());
     let keys = p.stage_keys();
@@ -2165,7 +2491,10 @@ pub fn render_cached<'c>(src: &std::sync::Arc<Rgb32FImage>, p: &Params, scale: f
         }
     }
     let b = &p.border;
-    if win.is_none() && !(b.width <= 0.0 && b.aspect <= 0.0 && b.caption.trim().is_empty()) {
+    if let (Some(asked), Some(win)) = (asked, win) {
+        *bordered = (asked != win).then(|| cut(result, asked, win));
+        result = bordered.as_ref().unwrap_or(result);
+    } else if !(b.width <= 0.0 && b.aspect <= 0.0 && b.caption.trim().is_empty()) {
         *bordered = Some(add_border(result.clone(), b));
         result = bordered.as_ref().expect("set above");
     } else {
@@ -2270,7 +2599,7 @@ pub fn mask_weights(m: &Mask, p: &Params, shown: &Rgb32FImage, full: (u32, u32),
         }
     }
     if m.feather > 0.0 {
-        acc = blur(&acc, w, h, m.feather / 100.0 * long * 0.04);
+        acc = blur_exact(&acc, w, h, m.feather / 100.0 * long * 0.04);
     }
     let k = (m.opacity / 100.0).clamp(0.0, 1.0);
     acc.par_iter_mut().for_each(|a| *a = if m.invert { 1.0 - *a } else { *a }.clamp(0.0, 1.0) * k);
@@ -2359,7 +2688,7 @@ fn linear_stage(img: &mut Rgb32FImage, p: &Params, at: Place) {
         let t = 0.15 + p.hal_thr / 100.0 * 0.85;
         let hi = wide::over_plane(img, t, build);
         let sigma = big_w.max(big_h) * (0.002 + p.hal_size / 100.0 * 0.02);
-        let (near, far) = (blur(&hi, w, h, sigma * 0.4), blur(&hi, w, h, sigma));
+        let (near, far) = (blur_exact(&hi, w, h, sigma * 0.4), blur_exact(&hi, w, h, sigma));
         let k = p.hal_amt / 100.0 * 3.0;
         wide::add_glow(img, &near, &far, k, build);
     }
@@ -2379,6 +2708,9 @@ struct Aux {
     haze: Option<Vec<f32>>,
 }
 
+/// How wide Texture reaches in the full picture, in pixels: what a box of four pixels either side is.
+const TEXTURE: f32 = 4.472136;
+
 impl Aux {
     /// Make what `p` needs and isn't here yet (only computed when used). What is here already was made from
     /// the same `img`: the planes depend on which of the three settings are on, not on their amounts.
@@ -2391,19 +2723,19 @@ impl Aux {
             self.lp = Some(wide::bright_plane(img, build));
         }
         if p.clarity != 0.0 && self.big.is_none() {
-            self.big = Some(blur(self.lp.as_deref().unwrap_or(&[]), w, h, big_w.max(big_h) / 60.0));
+            self.big = Some(blur_exact(self.lp.as_deref().unwrap_or(&[]), w, h, big_w.max(big_h) / 60.0));
         }
         if p.texture != 0.0 && self.small.is_none() {
-            self.small = Some(blur(self.lp.as_deref().unwrap_or(&[]), w, h, 4.0 * scale.max(0.25)));
+            self.small = Some(blur_exact(self.lp.as_deref().unwrap_or(&[]), w, h, TEXTURE * scale.max(0.25)));
         }
         if p.dehaze != 0.0 && self.haze.is_none() {
             // The blur of the dark channel (the least of red, green and blue). A wide one is made from a small
             // copy, and that is averaged straight from the picture.
             let sigma = big_w.max(big_h) / 80.0;
             self.haze = Some(if blur_is_wide(sigma, w, h) {
-                blur_from_small(&wide::shrink_dark(img, w, h, (sigma / 4.0) as usize, build), w, h, sigma)
+                blur_from_small(&wide::shrink_dark(img, w, h, (sigma / 4.0) as usize, build), w, h, sigma, BoxWidth::new)
             } else {
-                blur_full(&wide::dark_plane(img, build), w, h, sigma)
+                blur_full(&wide::dark_plane(img, build), w, h, BoxWidth::new(sigma))
             });
         }
     }
@@ -2436,6 +2768,18 @@ struct ToneArgs<'a> {
     grade_on: bool,
     grain_px: f32,
     classic_gr: f32,
+}
+
+/// How much of the classic grain is left in a picture at `scale`: grains smaller than a pixel average out within
+/// it. Measured on full-size pictures made smaller, so that the preview and a small export have as much grain as
+/// the full one seen at their size. (`film::grain` does the same for the film layers' grain.)
+fn grain_left(p: &Params, scale: f32) -> f32 {
+    if scale >= 1.0 {
+        return 1.0;
+    }
+    let left = |cell: f32| { let x = 0.83 * cell; x / (1.0 + x * x).sqrt() };
+    let cell = 1.0 + p.gr_size / 25.0;
+    left(cell * scale.max(0.05)) / left(cell).powf(scale)
 }
 
 impl<'a> ToneArgs<'a> {
@@ -2471,7 +2815,7 @@ impl<'a> ToneArgs<'a> {
             grade_on: p.grade.iter().any(|g| g[1] != 0.0 || g[2] != 0.0),
             grain_px: (1.0 + p.gr_size / 25.0) * scale.max(0.05),
             // Film-layer grain is its own pass after this stage (`film::grain`).
-            classic_gr: if p.gr_type == crate::film::GrainType::Classic { p.gr_amt } else { 0.0 },
+            classic_gr: if p.gr_type == crate::film::GrainType::Classic { p.gr_amt * grain_left(p, scale) } else { 0.0 },
         }
     }
 }
@@ -2497,7 +2841,8 @@ fn tone_stage(img: &mut Rgb32FImage, aux: &Aux, p: &Params, at: Place) {
             flag(a.sat_on), p.saturation, p.vibrance, flag(a.curves.is_some()), flag(p.curve_lum), flag(a.mixer_on), flag(a.grade_on), a.mid, a.g_exp,
             p.vig, p.vig_round / 100.0, p.vig_mid, p.vig_fea, p.vig_hi, a.classic_gr, a.grain_px, p.gr_rough, p.gr_hi,
         ]);
-        prm[33..42].copy_from_slice(&[p.blacks, p.whites, p.highlights, p.shadows, p.contrast, p.c_sh, p.c_da, p.c_li, p.c_hi]);
+        let [c_sh, c_da, c_li, c_hi] = curve_amounts(p);
+        prm[33..42].copy_from_slice(&[p.blacks, p.whites, p.highlights, p.shadows, p.contrast, c_sh, c_da, c_li, c_hi]);
         prm[90] = flag(p.agx);
         for b in 0..8 {
             prm[48 + b * 3..51 + b * 3].copy_from_slice(&p.hsl[b]);
@@ -2679,6 +3024,29 @@ pub fn load_cube(path: &str) -> Option<std::sync::Arc<Lut>> {
     c.entry(key).or_insert_with(|| std::fs::read_to_string(path).ok().and_then(|t| Lut::parse(&t).ok()).map(Arc::new)).clone()
 }
 
+/// How wide the detail stage's blurs are, in pixels of the picture being rendered. Each setting stands for a box of
+/// so many pixels either side in the full-size photo (Sharpening's Radius is that number itself), and `scale`
+/// shrinks its spread with the picture, so a preview or a smaller export shows what is left of the effect at its
+/// size.
+struct DetailSigmas {
+    /// The edge measure's (noise reduction's Detail, sharpening's Masking, defringe). It shrinks more slowly than
+    /// the others: a hard edge is as steep from one pixel to the next in a small copy as in the photo, fine
+    /// texture is not, and this finds about as much of either as the photo has.
+    edge: f32,
+    colour: f32,
+    noise: f32,
+    sharpen: f32,
+}
+
+impl DetailSigmas {
+    fn new(p: &Params, scale: f32) -> DetailSigmas {
+        let of = |radius: f32| (radius * (radius + 1.0)).sqrt() * scale;
+        // Only worked out for what uses it: no blur is none.
+        let edge = if p.nr_lum > 0.0 || p.sh_mask > 0.0 || p.o_fringe > 0.0 { of(1.0) / scale.sqrt() } else { 0.0 };
+        DetailSigmas { edge, colour: of((p.nr_col + 11.0) / 12.0), noise: of((p.nr_lum / 50.0).max(1.0)), sharpen: of(p.sh_rad) }
+    }
+}
+
 /// Noise reduction, defringe and sharpening, on the display-encoded image.
 fn detail(img: &mut Rgb32FImage, p: &Params, scale: f32) {
     let (w, h) = (img.width() as usize, img.height() as usize);
@@ -2696,12 +3064,12 @@ fn detail(img: &mut Rgb32FImage, p: &Params, scale: f32) {
             (y[k], cb[k], cr[k]) = (l, c[2] - l, c[0] - l);
         }
     });
-    let edge_src = blur(&y, w, h, 1.0 * scale.max(0.5));
-    let col_sigma = (1.0 + p.nr_col / 12.0) * scale.max(0.25);
-    let blurred = (p.nr_col > 0.0 || p.o_fringe > 0.0).then(|| (blur(&cb, w, h, col_sigma), blur(&cr, w, h, col_sigma)));
+    let sig = DetailSigmas::new(p, scale);
+    let edge_src = blur_exact(&y, w, h, sig.edge);
+    let blurred = (p.nr_col > 0.0 || p.o_fringe > 0.0).then(|| (blur_exact(&cb, w, h, sig.colour), blur_exact(&cr, w, h, sig.colour)));
     let (cb_b, cr_b) = blurred.as_ref().map_or((&cb, &cr), |(b, r)| (b, r));
-    let y_nr = (p.nr_lum > 0.0).then(|| blur(&y, w, h, (0.6 + p.nr_lum / 60.0) * scale.max(0.25)));
-    let y_sh = sharpen.then(|| blur(&y, w, h, p.sh_rad * scale));
+    let y_nr = (p.nr_lum > 0.0).then(|| blur_exact(&y, w, h, sig.noise));
+    let y_sh = sharpen.then(|| blur_exact(&y, w, h, sig.sharpen));
     img.par_chunks_mut(w * 3).enumerate().for_each(|(row_i, row)| {
         for (x, px) in px3_mut(row).iter_mut().enumerate() {
             let i = row_i * w + x;
@@ -2753,6 +3121,8 @@ pub fn auto_tone(src: &Rgb32FImage, p: &Params) -> Params {
     let at = |f: f32| ys[((ys.len() - 1) as f32 * f) as usize].max(1e-5);
     let med = at(0.5);
     let k = (0.18 / med).clamp(1.0 / 16.0, 16.0);
+    // A night scene is meant to be dark: brighten it only as far as its lights stay within reach of Highlights below.
+    let k = k.min((1.5 / at(0.995)).max(1.0));
     q.exposure = k.log2();
     // Then the rest of Lightroom's Auto, gently: pull in bright highlights, open deep shadows, and set contrast
     // from how many stops the photo spans (about 7 between the 5th and 95th percentile reads as normal).
@@ -3052,6 +3422,18 @@ mod tests {
     }
 
     #[test]
+    fn auto_tone_keeps_the_lights_of_a_night_scene() {
+        // Dark sky with a lit building: middle grey for the sky would take the building four stops past white.
+        let night = |sky: f32| Rgb32FImage::from_fn(100, 80, |x, y| image::Rgb([if (40..60).contains(&x) && y > 40 { 0.8 } else { sky * (0.5 + y as f32 / 80.0) }; 3]));
+        let ev = auto_tone(&night(0.01), &Params::default()).exposure;
+        assert!((0.5..1.2).contains(&ev), "{ev}");
+        // A dull photo with nothing bright in it is still brightened all the way.
+        let dull = Rgb32FImage::from_fn(100, 80, |x, _| image::Rgb([0.02 + x as f32 * 0.0004; 3]));
+        let ev = auto_tone(&dull, &Params::default()).exposure;
+        assert!((1.8..2.6).contains(&ev), "{ev}");
+    }
+
+    #[test]
     fn caption_adds_a_band_under_the_photo() {
         let img = Rgb32FImage::new(400, 300);
         let b = Border { width: 2.0, white: true, aspect: 0.0, caption: "Portra 400".into() };
@@ -3073,7 +3455,7 @@ mod tests {
         }
         let (sx, sy) = find_source(&img, 50.0, 50.0, 6.0);
         let p = Params { spots: vec![Spot { x: 0.5, y: 0.5, r: 0.06, sx: sx / 100.0, sy: sy / 100.0, ..Default::default() }], ..Default::default() };
-        heal(&mut img, &p, (100, 100), (0.0, 0.0));
+        heal(&mut img, &p, (100, 100), (0, 0));
         assert!((img.get_pixel(50, 50).0[0] - 0.4).abs() < 0.02, "{:?}", img.get_pixel(50, 50));
     }
 
@@ -3100,6 +3482,35 @@ mod tests {
     }
 
     #[test]
+    fn window_has_the_full_renders_pixels_to_its_edges() {
+        let img = scene(1500, 1000);
+        let off = Params { sh_amt: 0.0, nr_col: 0.0, ..Default::default() };
+        let mask = |shape: Shape, feather: f32, adj: Params| Mask { feather, adj, parts: vec![MaskPart { shape, op: MaskOp::Add, invert: false }], ..Default::default() };
+        let oval = mask(Shape::Radial { c: [0.4, 0.5], rx: 0.1, ry: 0.06, angle: 20.0, feather: 50.0 }, 60.0, Params { exposure: 1.0, clarity: 50.0, ..Default::default() });
+        // An Auto mask dab whose middle is off screen, on the darker squares.
+        let dab = mask(Shape::Brush { dabs: vec![[0.34, 0.5, 0.05, 2.0]] }, 0.0, Params { exposure: 1.0, ..Default::default() });
+        for (what, p) in [
+            ("sharpening", Params { sh_amt: 100.0, sh_rad: 3.0, ..off.clone() }),
+            ("noise reduction", Params { nr_lum: 80.0, nr_col: 100.0, ..off.clone() }),
+            ("clarity", Params { clarity: 80.0, ..off.clone() }),
+            ("texture", Params { texture: 80.0, ..off.clone() }),
+            ("dehaze", Params { dehaze: 60.0, ..off.clone() }),
+            ("halation", Params { hal_amt: 60.0, hal_thr: 20.0, ..off.clone() }),
+            ("film halation", Params { hal_amt: 60.0, hal_thr: 20.0, hal_film: true, ..off.clone() }),
+            ("a film stock", Params { fs_stock: "kodak_portra_400".into(), ..off.clone() }),
+            ("a soft mask", Params { masks: vec![oval], ..off.clone() }),
+            ("an Auto mask dab", Params { masks: vec![dab], ..off.clone() }),
+        ] {
+            let win = [560, 420, 300, 200];
+            let full = crop_copy(&render(&img, &p, 1.0), win[0], win[1], win[2], win[3]);
+            let part = render_window(&img, &p, 1.0, Some(win));
+            assert_eq!(part.dimensions(), (300, 200));
+            let worst = full.iter().zip(part.iter()).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max) * 255.0;
+            assert!(worst < 1.5, "{what}: off by {worst} levels");
+        }
+    }
+
+    #[test]
     fn window_heals_from_a_source_off_screen() {
         // Clone a spot on the light right half from the dark left half; the 1:1 window shows only the right half.
         let img = Rgb32FImage::from_fn(200, 100, |x, _| image::Rgb([if x < 100 { 0.2 } else { 0.8 }; 3]));
@@ -3112,6 +3523,44 @@ mod tests {
         for (x, y) in [(150, 50), (180, 50), (120, 10)] {
             let (a, b) = (full.get_pixel(x, y).0, part.get_pixel(x - 100, y).0);
             assert!((0..3).all(|k| (a[k] - b[k]).abs() < 0.03), "({x},{y}) {a:?} vs {b:?}");
+        }
+    }
+
+    #[test]
+    fn healed_spots_keep_the_grain() {
+        let img = Rgb32FImage::from_fn(300, 200, |x, y| image::Rgb([0.3 + 0.1 * (hash(x as i32, y as i32)); 3]));
+        let spread = |img: &Rgb32FImage, x0: u32| {
+            let v: Vec<f32> = (90..110).flat_map(|y| (x0..x0 + 20).map(move |x| (x, y))).map(|(x, y)| img.get_pixel(x, y)[0]).collect();
+            let mean = v.iter().sum::<f32>() / v.len() as f32;
+            (v.iter().map(|a| (a - mean).powi(2)).sum::<f32>() / v.len() as f32).sqrt()
+        };
+        for (angle, least) in [(0.0, 0.9), (25.0, 0.7)] {
+            let mut healed = img.clone();
+            // The source is half a pixel off both ways.
+            heal(&mut healed, &Params { spots: vec![Spot { x: 0.5, y: 0.5, r: 0.08, sx: 0.2 + 0.5 / 300.0, sy: 0.5 + 0.5 / 200.0, angle, ..Default::default() }], ..Default::default() }, (300, 200), (0, 0));
+            let (was, now) = (spread(&img, 140), spread(&healed, 140));
+            assert!((least..1.2).contains(&(now / was)), "turned {angle}: {was} became {now}");
+        }
+    }
+
+    #[test]
+    fn cropping_leaves_healed_spots_as_they_were() {
+        // Spots with a source that the crop hides, spots at the crop's edge, and a fill there.
+        let img = Rgb32FImage::from_fn(300, 200, |x, y| image::Rgb([x as f32 / 300.0, 0.5 + 0.3 * (y as f32 * 0.2).sin(), if (x / 7 + y / 5) % 2 == 0 { 0.3 } else { 0.4 }]));
+        let hidden = Spot { x: 0.6, y: 0.5, r: 0.05, sx: 0.12, sy: 0.4, ..Default::default() };
+        let cloned = Spot { x: 0.45, y: 0.3, sy: 0.05, clone: true, angle: 20.0, ..hidden.clone() };
+        let edge = Spot { x: 0.31, y: 0.7, sx: 0.5, sy: 0.75, ..hidden.clone() };
+        let fill = Spot { x: 0.7, y: 0.8, fill: true, ..hidden.clone() };
+        for (t_rot, rot90) in [(0.0, 0), (0.0, 1), (4.0, 0)] {
+            for spots in [vec![hidden.clone()], vec![cloned.clone()], vec![edge.clone()], vec![hidden.clone(), cloned.clone(), edge.clone(), fill.clone()]] {
+                let whole = Params { spots, t_rot, rot90, sh_amt: 0.0, nr_col: 0.0, ..Default::default() };
+                let p = Params { crop: [0.3, 0.2, 0.1, 0.1], ..whole.clone() };
+                let (a, b) = (render(&img, &whole, 1.0), render(&img, &p, 1.0));
+                let (x0, y0) = ((a.width() as f32 * 0.3) as u32, (a.height() as f32 * 0.2) as u32);
+                let same = image::imageops::crop_imm(&a, x0, y0, b.width(), b.height()).to_image();
+                let worst = same.iter().zip(b.iter()).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                assert!(worst < 0.002, "turned {t_rot}, {rot90} quarters, {} spots: off by {worst}", p.spots.len());
+            }
         }
     }
 
@@ -3204,16 +3653,186 @@ mod tests {
     fn box_blur_matches_the_direct_sum() {
         let (w, h) = (37, 150);
         let src: Vec<f32> = (0..w * h).map(|i| ((i * 7919) % 101) as f32 / 101.0).collect();
-        for r in [1, 3, 9, 40] {
+        for (r, edge) in [(0, 0.3), (1, 0.0), (3, 0.0), (3, 0.6), (9, 0.0), (40, 0.0)] {
             let mut fast = vec![0f32; w * h];
-            box_cols(&src, &mut fast, w, h, r);
+            let mut rows = vec![0f32; w * ROWS];
+            box_cols(&src, &mut fast, w, h, BoxWidth { r, edge });
+            box_rows(&src[..w * ROWS], &mut rows, w, BoxWidth { r, edge });
+            let at = |i: usize, k: usize, n: usize| (i + k).saturating_sub(r).min(n - 1);
+            let mean = |v: &dyn Fn(usize) -> f32, i: usize, n: usize| {
+                let ends = v(i.saturating_sub(r + 1)) + v((i + r + 1).min(n - 1));
+                ((0..=2 * r).map(|k| v(at(i, k, n))).sum::<f32>() + edge * ends) / ((2 * r + 1) as f32 + 2.0 * edge)
+            };
             for y in 0..h {
                 for x in 0..w {
-                    let want: f32 = (0..=2 * r).map(|k| src[(y + k).saturating_sub(r).min(h - 1) * w + x]).sum::<f32>() / (2 * r + 1) as f32;
+                    let want = mean(&|q| src[q * w + x], y, h);
                     assert!((fast[y * w + x] - want).abs() < 1e-4, "r {r} at {x},{y}: {} vs {want}", fast[y * w + x]);
+                    if y < ROWS {
+                        let want = mean(&|q| src[y * w + q], x, w);
+                        assert!((rows[y * w + x] - want).abs() < 1e-4, "across, r {r} at {x},{y}: {} vs {want}", rows[y * w + x]);
+                    }
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_blur_is_as_wide_as_it_is_asked_to_be() {
+        // A point, blurred: how far it has spread is the sigma, with no steps between one width and the next.
+        let (w, h) = (61, 61);
+        let mut src = vec![0f32; w * h];
+        src[30 * w + 30] = 1.0;
+        for i in 3..40 {
+            let sigma = i as f32 * 0.1;
+            let out = blur_exact(&src, w, h, sigma);
+            let (mut sum, mut spread) = (0f32, 0f32);
+            for (k, v) in out.iter().enumerate() {
+                sum += v;
+                spread += v * ((k % w) as f32 - 30.0).powi(2);
+            }
+            assert!((sum - 1.0).abs() < 1e-3, "{sigma}: {sum}");
+            assert!((spread.sqrt() / sigma - 1.0).abs() < 0.01, "{sigma}: {}", spread.sqrt());
+        }
+        // A whole number of pixels is the plain box it always was.
+        for r in 1..9 {
+            assert_eq!(BoxWidth::new(((r * (r + 1)) as f32).sqrt()), BoxWidth { r, edge: 0.0 });
+        }
+        assert!(BoxWidth::new(0.0).is_none());
+    }
+
+    /// A made-up scene with edges and texture of every size, for comparing sizes.
+    fn scene(w: u32, h: u32) -> Rgb32FImage {
+        let mut n = 1u32;
+        let mut noise = move || {
+            n = n.wrapping_mul(1664525).wrapping_add(1013904223);
+            (n >> 8) as f32 / 16777216.0 - 0.5
+        };
+        Rgb32FImage::from_fn(w, h, |x, y| {
+            let (u, v) = (x as f32 / 24.0, y as f32 / 17.0);
+            let edge = if (u.floor() + v.floor()) as i32 % 2 == 0 { 0.35 } else { 0.12 };
+            image::Rgb([0, 1, 2].map(|_| (edge + 0.05 * noise()).max(0.0)))
+        })
+    }
+
+    #[test]
+    fn detail_settings_show_in_a_smaller_picture_as_in_a_big_one_made_smaller() {
+        let full = scene(1200, 800);
+        let small = image::imageops::resize(&full, 480, 320, image::imageops::FilterType::Triangle);
+        let off = Params { sh_amt: 0.0, nr_col: 0.0, nr_lum: 0.0, ..Default::default() };
+        for (name, p, least) in [
+            ("sharpening", Params { sh_amt: 100.0, sh_rad: 1.0, ..off.clone() }, 0.5),
+            ("noise reduction", Params { nr_lum: 80.0, ..off.clone() }, 0.5),
+        ] {
+            let shrink = |i: &Rgb32FImage| image::imageops::resize(i, 480, 320, image::imageops::FilterType::Triangle);
+            let (a0, a1) = (shrink(&render(&full, &off, 1.0)), shrink(&render(&full, &p, 1.0)));
+            let (b0, b1) = (render(&small, &off, 0.4), render(&small, &p, 0.4));
+            // How much of the change made to the big picture is there in the small one.
+            let (mut ab, mut aa) = (0f64, 0f64);
+            for ((a0, a1), (b0, b1)) in a0.iter().zip(a1.iter()).zip(b0.iter().zip(b1.iter())) {
+                let (a, b) = ((a1 - a0) as f64, (b1 - b0) as f64);
+                ab += a * b;
+                aa += a * a;
+            }
+            let share = ab / aa;
+            assert!(share > least && share < 1.6, "{name}: {share}");
+        }
+    }
+
+    #[test]
+    fn grain_is_as_strong_in_a_small_picture_as_in_a_big_one_made_small() {
+        use crate::film::GrainType;
+        let grey = |w: u32, h: u32| Rgb32FImage::from_pixel(w, h, image::Rgb([0.18; 3]));
+        let spread = |i: &Rgb32FImage| {
+            let l: Vec<f64> = px3(i).iter().map(|c| luma(*c) as f64).collect();
+            let m = l.iter().sum::<f64>() / l.len() as f64;
+            (l.iter().map(|v| (v - m).powi(2)).sum::<f64>() / l.len() as f64).sqrt()
+        };
+        for gr_type in [GrainType::Classic, GrainType::Colour, GrainType::Cubic] {
+            for gr_size in [25.0, 60.0] {
+                let p = Params { gr_amt: 60.0, gr_type, gr_size, sh_amt: 0.0, nr_col: 0.0, ..Default::default() };
+                let full = render(&grey(3600, 600), &p, 1.0);
+                for (w, h) in [(1950, 325), (1270, 212), (690, 115), (410, 68)] {
+                    let made_small = spread(&image::imageops::resize(&full, w, h, image::imageops::FilterType::Triangle));
+                    let share = spread(&render(&grey(w, h), &p, w as f32 / 3600.0)) / made_small;
+                    assert!((0.7..1.45).contains(&share), "{gr_type:?} {gr_size} at {w}: {share}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn small_steps_of_the_detail_sliders_make_small_changes_and_none_does_nothing() {
+        let src = scene(300, 200);
+        let change = |a: &Params, b: &Params| {
+            let (a, b) = (render(&src, a, 1.0), render(&src, b, 1.0));
+            (a.iter().zip(b.iter()).map(|(a, b)| ((a - b) as f64).powi(2)).sum::<f64>() / a.len() as f64).sqrt()
+        };
+        let off = Params { sh_amt: 0.0, nr_col: 0.0, nr_lum: 0.0, ..Default::default() };
+        let radius = |r: f32| Params { sh_amt: 60.0, sh_rad: r, ..off.clone() };
+        let steps: Vec<f64> = (5..30).map(|i| change(&radius(i as f32 / 10.0), &radius((i + 1) as f32 / 10.0))).collect();
+        let whole = change(&radius(0.5), &radius(3.0));
+        assert!(steps.iter().all(|s| *s > whole / 400.0 && *s < whole / 5.0), "radius: {whole} {steps:?}");
+        let noise = |v: f32| Params { nr_lum: v, ..off.clone() };
+        assert!(change(&noise(0.0), &noise(10.0)) > 1e-3, "Luminance at 10 does something");
+        let steps: Vec<f64> = (0..20).map(|i| change(&noise(i as f32 * 5.0), &noise(i as f32 * 5.0 + 5.0))).collect();
+        let whole = change(&noise(0.0), &noise(100.0));
+        assert!(steps.iter().all(|s| *s < whole / 4.0), "luminance: {whole} {steps:?}");
+    }
+
+    /// One colour, developed.
+    fn one(c: [f32; 3], p: Params) -> [f32; 3] {
+        render(&Rgb32FImage::from_pixel(16, 16, image::Rgb(c)), &Params { sh_amt: 0.0, nr_col: 0.0, ..p }, 1.0).get_pixel(8, 8).0
+    }
+
+    #[test]
+    fn dehaze_leaves_what_is_brighter_than_white_white() {
+        for dehaze in [20.0, 50.0, 100.0] {
+            for v in [1.0, 1.2, 2.0, 8.0] {
+                let out = one([v; 3], Params { dehaze, ..Default::default() });
+                assert!(out.iter().all(|o| *o > 0.99), "{v} at {dehaze}: {out:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn shadows_open_the_shadows_and_leave_black_black() {
+        let lift = |v: f32| srgb_to_linear(one([v; 3], Params { shadows: 100.0, ..Default::default() })[0]) / v;
+        assert!(one([0.0; 3], Params { shadows: 100.0, ..Default::default() })[0] < 0.005);
+        // In stops: up to two and a half, most of it a few stops above black.
+        assert!(lift(0.0002).log2() < 1.2, "{}", lift(0.0002).log2());
+        assert!((1.5..2.6).contains(&lift(0.01).log2()), "{}", lift(0.01).log2());
+        assert!((0.0..0.4).contains(&lift(0.15).log2()), "{}", lift(0.15).log2());
+    }
+
+    #[test]
+    fn tone_curve_regions_never_turn_the_curve_back() {
+        for i in 0..625 {
+            let c = [0, 1, 2, 3].map(|k| (i / 5usize.pow(k) % 5) as f32 * 50.0 - 100.0);
+            let p = Params { c_sh: c[0], c_da: c[1], c_li: c[2], c_hi: c[3], ..Default::default() };
+            let mut last = f32::MIN;
+            for j in -20..=400 {
+                let v = tone_curve(j as f32 / 300.0, &p);
+                assert!(v >= last, "{c:?} at {}: {v} after {last}", j as f32 / 300.0);
+                last = v;
+            }
+        }
+        // Everyday settings are used as they are, and a slider keeps working to its end.
+        let p = |c_sh: f32| Params { c_sh, c_da: 20.0, c_hi: -40.0, ..Default::default() };
+        assert_eq!(curve_amounts(&p(40.0)), [40.0, 20.0, 0.0, -40.0]);
+        assert!(curve_amounts(&Params { c_sh: 100.0, ..Default::default() })[0] > curve_amounts(&Params { c_sh: 95.0, ..Default::default() })[0] + 0.5);
+    }
+
+    #[test]
+    fn vibrance_colours_the_muted_more_than_the_vivid() {
+        let chroma = |c: [f32; 3], v: f32| {
+            let o = one(c, Params { vibrance: v, ..Default::default() });
+            o[0].max(o[1]).max(o[2]) - o[0].min(o[1]).min(o[2])
+        };
+        let gain = |c| chroma(c, 100.0) / chroma(c, 0.0);
+        let (muted, vivid) = (gain([0.22, 0.18, 0.15]), gain([0.5, 0.05, 0.03]));
+        assert!(muted > 1.35, "{muted}");
+        assert!(vivid < 1.2 && vivid >= 1.0, "{vivid}");
+        assert!(chroma([0.22, 0.18, 0.15], -100.0) < chroma([0.22, 0.18, 0.15], 0.0) * 0.4);
     }
 
     #[test]
@@ -3233,7 +3852,7 @@ mod tests {
         let stroke = Spot { x: 0.1, y: 0.505, r: 0.03, sx: 0.1, sy: 0.3, path: vec![[0.5, 0.505], [0.9, 0.505]], ..Default::default() };
         let out = geometry(&img, &Params::default());
         let mut healed = out.clone();
-        heal(&mut healed, &Params { spots: vec![stroke], ..Default::default() }, (100, 100), (0.0, 0.0));
+        heal(&mut healed, &Params { spots: vec![stroke], ..Default::default() }, (100, 100), (0, 0));
         for x in 15..85 {
             assert!((healed.get_pixel(x, 50)[0] - 0.4).abs() < 0.02, "x {x}: {}", healed.get_pixel(x, 50)[0]);
         }
@@ -3242,7 +3861,7 @@ mod tests {
         img.put_pixel(20, 20, image::Rgb([1.0, 1.0, 1.0]));
         img.put_pixel(23, 20, image::Rgb([0.8, 0.0, 0.0]));
         let c = Spot { x: 0.7, y: 0.7, r: 0.08, sx: 0.2, sy: 0.2, clone: true, angle: -90.0, ..Default::default() };
-        heal(&mut img, &Params { spots: vec![c], ..Default::default() }, (100, 100), (0.0, 0.0));
+        heal(&mut img, &Params { spots: vec![c], ..Default::default() }, (100, 100), (0, 0));
         assert!(img.get_pixel(70, 70)[0] > 0.9);
         assert!(img.get_pixel(70, 73)[0] > 0.6 && img.get_pixel(70, 73)[1] < 0.1, "{:?}", img.get_pixel(70, 73));
     }
@@ -3308,6 +3927,97 @@ mod tests {
         let p1 = b.map(s1.x * w as f32, s1.y * h as f32);
         assert!((p0.0 - p1.0).abs() < 0.05 && (p0.1 - p1.1).abs() < 0.05, "{p0:?} {p1:?}");
         assert!(s1.x != s0.x && s1.r != s0.r);
+    }
+
+    #[test]
+    fn a_flip_or_a_quarter_turn_changes_nothing_else() {
+        // The picture flipped or turned is the picture that was on screen, flipped or turned: still straight,
+        // still upright, cropped to the same part.
+        let img = Rgb32FImage::from_fn(240, 160, |x, y| image::Rgb([0.5 + 0.4 * (x as f32 * 0.06).sin(), 0.5 + 0.4 * (y as f32 * 0.09).cos(), (x + y) as f32 / 400.0]));
+        let crop = [0.25, 0.125, 0.0625, 0.0];
+        for old in [Params { t_rot: 6.0, crop, ..Default::default() }, Params { t_rot: -3.0, t_hor: 30.0, t_vert: 40.0, crop, ..Default::default() }, Params { t_vert: -50.0, flip_h: true, crop, ..Default::default() }, Params { t_hor: 50.0, t_rot: 4.0, ..Default::default() }] {
+            let was = geometry(&img, &old);
+            let mut new = Params { flip_h: !old.flip_h, ..old.clone() };
+            remap_marks(&old, &mut new, 240, 160);
+            let mut checks = vec![("flipped", image::imageops::flip_horizontal(&was), new)];
+            // (With both kinds of perspective at once the order they are applied in shows a little.)
+            if old.t_vert == 0.0 || old.t_hor == 0.0 {
+                for cw in [true, false] {
+                    let mut new = old.clone();
+                    new.rotate(cw);
+                    checks.push(if cw { ("right", image::imageops::rotate90(&was), new) } else { ("left", image::imageops::rotate270(&was), new) });
+                }
+            }
+            for (what, want, p) in checks {
+                let got = geometry(&img, &p);
+                assert_eq!(got.dimensions(), want.dimensions());
+                let worst = got.iter().zip(want.iter()).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                assert!(worst < 0.01, "{what}: off by {worst}, turn {}, vertical {}, horizontal {}", old.t_rot, old.t_vert, old.t_hor);
+            }
+        }
+    }
+
+    #[test]
+    fn a_mirrored_frame_takes_everything_on_it_along() {
+        let part = |shape| MaskPart { shape, op: MaskOp::Add, invert: false };
+        let masks = vec![Mask {
+            parts: vec![
+                part(Shape::Linear { a: [0.2, 0.1], b: [0.4, 0.5] }),
+                part(Shape::Radial { c: [0.35, 0.4], rx: 0.2, ry: 0.05, angle: 25.0, feather: 50.0 }),
+                part(Shape::Brush { dabs: vec![[0.1, 0.2, 0.05, 1.0]] }),
+            ],
+            ..Default::default()
+        }];
+        let spots = vec![Spot { x: 0.3, y: 0.4, r: 0.01, sx: 0.2, sy: 0.4, angle: 30.0, path: vec![[0.35, 0.45]], ..Default::default() }];
+        let old = Params { t_rot: 6.0, t_hor: 10.0, crop: [0.1, 0.2, 0.05, 0.0], masks, spots, ..Default::default() };
+        let mut new = old.clone();
+        new.mirror();
+        assert_eq!((new.flip_h, new.t_rot, new.t_hor, new.crop), (true, -6.0, -10.0, [0.05, 0.2, 0.1, 0.0]));
+        // Every mark is on the same place of the photo, as it is when only the flip is set and the marks follow it.
+        let mut moved = Params { flip_h: true, ..old.clone() };
+        remap_marks(&old, &mut moved, 9000, 6000);
+        let near = |a: f32, b: f32| assert!((a - b).abs() < 1e-3, "{a} {b}");
+        let (s, m) = (&new.spots[0], &moved.spots[0]);
+        for (a, b) in [(s.x, m.x), (s.sx, m.sx), (s.y, m.y), (s.path[0][0], m.path[0][0]), (s.angle, m.angle)] {
+            near(a, b);
+        }
+        for (x, y) in new.masks[0].parts.iter().zip(&moved.masks[0].parts) {
+            match (&x.shape, &y.shape) {
+                (Shape::Linear { a, b }, Shape::Linear { a: c, b: d }) => (near(a[0], c[0]), near(b[0], d[0])).0,
+                (Shape::Radial { c, angle, .. }, Shape::Radial { c: d, angle: e, .. }) => (near(c[0], d[0]), assert!((angle - e).abs() < 0.1)).0,
+                (Shape::Brush { dabs }, Shape::Brush { dabs: e }) => near(dabs[0][0], e[0][0]),
+                _ => unreachable!(),
+            }
+        }
+        new.mirror();
+        assert!((new.spots[0].x - 0.3).abs() < 1e-6 && !new.flip_h && (new.t_rot, new.crop) == (old.t_rot, old.crop));
+    }
+
+    #[test]
+    fn an_oval_mask_turns_and_mirrors_with_the_photo() {
+        let (w, h) = (900, 600);
+        let shape = Shape::Radial { c: [0.35, 0.4], rx: 0.2, ry: 0.05, angle: 25.0, feather: 50.0 };
+        let old = Params { masks: vec![Mask { parts: vec![MaskPart { shape, op: MaskOp::Add, invert: false }], ..Default::default() }], spots: vec![Spot { x: 0.5, y: 0.5, angle: 30.0, ..Default::default() }], ..Default::default() };
+        let weights = |p: &Params| mask_weights(&p.masks[0], p, &Rgb32FImage::new(w, h), (w, h), (0, 0));
+        // The mask as painted, carried through the same change as the photo, is the mask after the change.
+        for (change, turn) in [(Params { flip_h: true, ..old.clone() }, -50.0), (Params { t_rot: 12.0, ..old.clone() }, 12.0)] {
+            let mut new = change.clone();
+            remap_marks(&old, &mut new, w, h);
+            let painted = weights(&old);
+            let carried = geometry(&Rgb32FImage::from_fn(w, h, |x, y| image::Rgb([painted[(y * w + x) as usize]; 3])), &new);
+            let now = weights(&new);
+            let worst = carried.pixels().zip(&now).map(|(a, b)| (a.0[0] - b).abs()).fold(0f32, f32::max);
+            assert!(worst < 0.05, "off by {worst}");
+            let Shape::Radial { angle, .. } = new.masks[0].parts[0].shape else { unreachable!() };
+            assert!((angle - 25.0 - turn).abs() < 0.1, "{angle}");
+            // A cloned patch's own turn is mirrored by a flip, and by nothing else.
+            assert_eq!(new.spots[0].angle, if new.flip_h { -30.0 } else { 30.0 });
+            // And back again.
+            let mut back = Params { flip_h: false, t_rot: 0.0, ..new.clone() };
+            remap_marks(&new, &mut back, w, h);
+            let Shape::Radial { rx, ry, angle, .. } = back.masks[0].parts[0].shape else { unreachable!() };
+            assert!((rx - 0.2).abs() < 1e-3 && (ry - 0.05).abs() < 1e-3 && (angle - 25.0).abs() < 0.1, "{rx} {ry} {angle}");
+        }
     }
 
     #[test]

@@ -250,6 +250,9 @@ impl App {
                     if let Ok(s) = &r {
                         d.infrared &= s.infrared;
                         d.dpi = d.dpi.min(s.max_dpi.max(300));
+                        if d.frames.is_empty() {
+                            d.layout = direct::first_layout(s.model);
+                        }
                     }
                     d.usb = Some((loc, r));
                 }
@@ -443,7 +446,9 @@ impl App {
             for (i, (name, _)) in layouts.iter().enumerate() {
                 pick(ui, &mut li, i, name);
             }
-        });
+        })
+        .response
+        .on_hover_text(layouts.get(li).map_or("", |l| &l.0));
         if li != d.layout {
             d.layout = li;
             d.frames.clear();
@@ -606,6 +611,8 @@ impl App {
     }
 
     pub(super) fn scanner_right(&mut self, ui: &mut Ui) {
+        // On these films the infrared pass only costs time: Infrared clean leaves them alone.
+        let blocked = self.roll_loaded().and_then(|r| negative::ir_blocked(&negative::NegParams { enabled: true, stock: r.stock.clone(), ..Default::default() }));
         let d = &mut self.scan.direct;
         if !d.ready() {
             let t = if d.looking { "Looking for scanners…" } else if d.devices.as_ref().is_some_and(|l| l.is_empty()) { "No scanner to show yet. Plug one in and press Search again." } else { "Pick a scanner to see its frames." };
@@ -650,6 +657,12 @@ impl App {
         if d.kind() == Some(Kind::Usb) && d.infrared && d.frames.iter().filter_map(|&f| boxes.get(f as usize - 1)).any(|r| !direct::ir_fits(*r)) {
             ui.add_space(4.0);
             ui.label(RichText::new("Frames bigger than 14.9 × 23.9 cm are scanned without infrared, as Epson only allows it up to that size.").size(12.0).color(TEXT2));
+        }
+        if d.kind() == Some(Kind::Usb) && d.infrared && d.usb_scanner().is_some_and(|s| s.infrared)
+            && let Some(film) = blocked
+        {
+            ui.add_space(4.0);
+            ui.label(RichText::new(format!("The roll notes say this is {film}, which blocks infrared. Turn the infrared pass off to save its time.")).size(12.0).color(WARN));
         }
         if px > 0.0 {
             // Multi-pass SANE scans are averaged to 16 bits.
@@ -759,7 +772,7 @@ impl App {
         // Preview is the next step until there is one; then Scan is.
         let previewed = d.preview_fits();
         ui.columns(2, |c| {
-            let size = vec2(w / 2.0 - 4.0, 32.0);
+            let size = vec2(w / 2.0 - 4.0, 28.0);
             let tip = "A quick, low-resolution scan of the whole area, to see where the film is";
             let clicked = if previewed {
                 c[0].add_enabled(ready, egui::Button::new("Preview again").min_size(size)).on_hover_text(tip).clicked()
@@ -770,10 +783,11 @@ impl App {
                 self.direct_preview(&ctx);
             }
             let label = if n == 0 { "Pick frames to scan".to_string() } else { format!("Scan {n} frame{}", if n == 1 { "" } else { "s" }) };
-            let go = if previewed || n > 0 {
+            // One filled button at a time. Frames can be scanned without a preview, so the button works either way.
+            let go = if previewed {
                 primary(&mut c[1], &label, ready && n > 0).clicked()
             } else {
-                c[1].add_enabled(false, egui::Button::new(label).min_size(size)).clicked()
+                c[1].add_enabled(ready && n > 0, egui::Button::new(label).min_size(size)).on_disabled_hover_text("Click a frame on the holder first").clicked()
             };
             if go {
                 self.direct_scan(&ctx);
