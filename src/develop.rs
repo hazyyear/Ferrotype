@@ -433,22 +433,27 @@ impl Params {
         p
     }
 
-    /// A built-in preset applied as Lightroom applies one: only the groups of settings it changes from the defaults,
-    /// so a contrast-and-grain look keeps the photo's exposure, white balance, sharpening and noise reduction
-    /// (picking one used to put them all back to the defaults). A preset that changes nothing ("Ferro Natural")
-    /// is a full reset of the look.
+    /// A built-in preset applied as Lightroom applies one: only the settings it changes from the defaults, so a
+    /// contrast-and-grain look keeps the photo's exposure, white balance, sharpening and noise reduction (picking one
+    /// used to put them all back to the defaults). A preset that changes nothing ("Ferro Natural") is a full reset
+    /// of the look.
     pub fn with_preset(&self, preset: &Params) -> Params {
-        let groups = preset.changed_groups();
-        if !groups.iter().any(|g| *g) {
+        let (Ok(serde_json::Value::Object(mut me)), Ok(serde_json::Value::Object(them)), Ok(serde_json::Value::Object(d))) =
+            (serde_json::to_value(self), serde_json::to_value(preset), serde_json::to_value(Params::default())) else { return self.with_look_of(preset) };
+        let mut any = false;
+        for k in PASTE_GROUPS.iter().flat_map(|g| g.1.iter()) {
+            if them.get(*k) != d.get(*k) {
+                any = true;
+                match them.get(*k) {
+                    Some(v) => { me.insert(k.to_string(), v.clone()); }
+                    None => { me.remove(*k); }
+                }
+            }
+        }
+        if !any {
             return self.with_look_of(preset);
         }
-        self.with_parts_of(preset, &groups)
-    }
-
-    /// For each of PASTE_GROUPS, whether these settings differ from the defaults there.
-    pub fn changed_groups(&self) -> Vec<bool> {
-        let (Ok(serde_json::Value::Object(me)), Ok(serde_json::Value::Object(d))) = (serde_json::to_value(self), serde_json::to_value(Params::default())) else { return vec![true; PASTE_GROUPS.len()] };
-        PASTE_GROUPS.iter().map(|(_, keys, _)| keys.iter().any(|k| me.get(*k) != d.get(*k))).collect()
+        serde_json::from_value(serde_json::Value::Object(me)).unwrap_or_else(|_| self.with_look_of(preset))
     }
 
     /// These settings with the chosen groups of `other`'s (see PASTE_GROUPS; `on[i]` for group i). Everything
@@ -3021,6 +3026,17 @@ mod tests {
         // A preset or paste never drops the scanner profile the conversion was measured with.
         let profiled = Params { profile: Some(Default::default()), ..scan.clone() };
         assert!(profiled.with_look_of(&digital).profile.is_some());
+    }
+
+    #[test]
+    fn a_built_in_preset_changes_only_what_it_sets() {
+        let photo = Params { exposure: 1.5, temp: 6200.0, sh_amt: 70.0, contrast: -10.0, ..Default::default() };
+        let look = Params { contrast: 25.0, blacks: -10.0, gr_amt: 20.0, ..Default::default() };
+        let p = photo.with_preset(&look);
+        assert_eq!((p.exposure, p.temp, p.sh_amt), (1.5, 6200.0, 70.0));
+        assert_eq!((p.contrast, p.blacks, p.gr_amt), (25.0, -10.0, 20.0));
+        // All defaults ("Ferro Natural") resets the look.
+        assert_eq!(photo.with_preset(&Params::default()).exposure, 0.0);
     }
 
     #[test]

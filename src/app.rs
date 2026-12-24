@@ -7637,7 +7637,7 @@ impl App {
         // Esc while waiting for a key cancels the binding, not the dialog.
         let binding = self.binding.is_some();
         let open = dialog(ctx, "keys", "Keyboard shortcuts", 380.0, |ui| {
-            ui.label(RichText::new("Click a shortcut, then press the new key (Esc cancels). Undo, copy, paste and Ctrl/Cmd+arrows stay fixed.").size(11.5).color(TEXT2));
+            ui.label(RichText::new("Click a shortcut, then press the new key (Esc cancels). The ones under Fixed, at the end, stay as they are.").size(11.5).color(TEXT2));
             ui.add_space(4.0);
             ui.add(egui::TextEdit::singleline(&mut self.keys_query).hint_text("Find a shortcut").desired_width(f32::INFINITY));
             ui.add_space(4.0);
