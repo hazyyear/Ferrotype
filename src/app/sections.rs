@@ -331,4 +331,44 @@ mod tests {
         let q = crate::presets::with_keys(&p, &d, SECTION_KEYS[DETAIL]);
         assert_eq!((q.sh_rad, q.exposure, q.rating), (1.0, 1.0, 3));
     }
+
+    /// Alt-click can't be tried under the test display: its window manager moves the window with it.
+    #[test]
+    fn solo_mode_and_the_headers() {
+        let ctx = egui::Context::default();
+        crate::widgets::install_style(&ctx);
+        let mut ui_state = SectionsUi { kept: Kept::default(), saved: Kept::default(), goto: None, followed: (Tool::None, 0), changed: Default::default() };
+        let mut open = [false; N];
+        open[BASIC] = true;
+        let mut click = |row: f32, modifiers: egui::Modifiers, open: &mut [bool; N]| {
+            let pos = pos2(100.0, row * 40.0 + 20.0);
+            let press = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers };
+            for events in [vec![egui::Event::ModifiersChanged(modifiers)], vec![egui::Event::PointerMoved(pos)], vec![press(true)], vec![press(false)], vec![]] {
+                let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(340.0, 800.0))), events, ..Default::default() };
+                let _ = ctx.run_ui(input, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let mut h = Heads::new(open, &mut ui_state);
+                    for i in [BASIC, CURVE, MIXER] {
+                        h.show(ui, i, TITLES[i], |_, _| {});
+                    }
+                });
+            }
+            ui_state.kept.solo
+        };
+        let is_open = |o: &[bool; N]| (0..N).filter(|i| o[*i]).collect::<Vec<_>>();
+        // Basic is open and empty but for its margin, so the headers under it sit a little lower than their row.
+        assert!(!click(1.4, egui::Modifiers::NONE, &mut open));
+        assert_eq!(is_open(&open), [BASIC, CURVE]);
+        assert!(!click(0.0, egui::Modifiers::NONE, &mut open));
+        assert_eq!(is_open(&open), [CURVE]);
+        // Alt-click: Solo mode goes on, and only the section clicked is left open.
+        assert!(click(0.0, egui::Modifiers::ALT, &mut open));
+        assert_eq!(is_open(&open), [BASIC]);
+        assert!(click(1.4, egui::Modifiers::NONE, &mut open));
+        assert_eq!(is_open(&open), [CURVE]);
+        // And off again.
+        assert!(!click(0.0, egui::Modifiers::ALT, &mut open));
+        assert!(!click(1.4, egui::Modifiers::NONE, &mut open));
+        assert!(open[BASIC]);
+    }
 }
