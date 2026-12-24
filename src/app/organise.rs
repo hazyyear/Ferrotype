@@ -621,9 +621,7 @@ impl App {
                     self.meta.insert(f.clone(), Meta::of(&now));
                     // The open photo's settings in memory (and its whole history) must not write the old ones back.
                     if self.current.as_ref() == Some(f) {
-                        let (was, now) = (Marks::of(&was), Marks::of(&now));
-                        was.step(&now, &mut self.params);
-                        self.history.iter_mut().for_each(|h| was.step(&now, h));
+                        self.take_marks(&was, &now);
                     }
                     done.push((f.clone(), was, now));
                 }
@@ -634,6 +632,14 @@ impl App {
         }
         self.marks_saved(&done);
         done
+    }
+
+    /// The open photo's marks changed while browsing. They are the photo's, not one of its edits: its whole history
+    /// takes them, as it does when it is opened again (`start_history`), so Undo in Develop never brings old ones back.
+    pub(super) fn take_marks(&mut self, was: &Params, now: &Params) {
+        let (was, now) = (Marks::of(was), Marks::of(now));
+        was.step(&now, &mut self.params);
+        self.history.iter_mut().for_each(|h| was.step(&now, h));
     }
 
     /// These photos' saved settings changed (before, after): the info panel, the search and the keyword list follow.

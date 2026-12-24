@@ -2821,12 +2821,22 @@ impl App {
         let label = label.map(|l| if has == l { 0 } else { l });
         let set = move |p: &Params| Params { rating: rating.unwrap_or(p.rating), flag: flag.unwrap_or(p.flag), label: label.unwrap_or(p.label), ..p.clone() };
         if open {
+            if self.browsing() {
+                self.commit(); // an edit still being made comes first
+            }
             let was = self.params.clone();
-            self.params = set(&was);
+            let now = set(&was);
             self.show_marks(f, rating, flag, label);
-            if self.params != was && (self.browsing() || self.module == Module::Scan) {
-                self.commit();
-                self.add_step(what, vec![(f.to_path_buf(), was, self.params.clone())]);
+            if now != was && self.browsing() {
+                self.take_marks(&was, &now);
+                self.save();
+                self.add_step(what, vec![(f.to_path_buf(), was, now)]);
+            } else if now != was {
+                self.params = now.clone();
+                if self.module == Module::Scan {
+                    self.commit();
+                    self.add_step(what, vec![(f.to_path_buf(), was, now)]);
+                }
             }
         } else if self.batch_running() {
             // After it, or its older copy of this frame's settings would win.

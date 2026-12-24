@@ -1593,12 +1593,25 @@ impl App {
             // Opened since, with the change already in its file: turning it again would turn it twice.
             && (b.open.as_ref() == Some(&cur) || !has_change(&self.params, was, now) && self.history.first().is_none_or(|h| !has_change(h, was, now)))
         {
-            self.params = (b.change)(&cur, &self.params);
-            if matches!(b.undo, Some(SYNC | PASTE)) {
-                self.applied = None;
-                self.name_step(if b.undo == Some(SYNC) { "Sync settings" } else { "Paste settings" });
+            let after = (b.change)(&cur, &self.params);
+            self.take_marks(&self.params.clone(), &after);
+            // Undone or done again: a step along its history when that is where it leads, or Undo in Develop would
+            // bring back what was just taken back.
+            let step = [self.hist_pos.checked_sub(1), Some(self.hist_pos + 1)].into_iter().flatten().find(|i| b.undo.is_none() && self.history.get(*i) == Some(&after));
+            if self.params == after {
+                self.save();
+            } else if let Some(i) = step {
+                let said = self.status.clone();
+                self.goto_history(i);
+                self.status = said;
+            } else {
+                self.params = after;
+                if matches!(b.undo, Some(SYNC | PASTE)) {
+                    self.applied = None;
+                    self.name_step(if b.undo == Some(SYNC) { "Sync settings" } else { "Paste settings" });
+                }
+                self.commit();
             }
-            self.commit();
         }
         self.marks_saved(&b.done);
         for (p, was, _) in &b.failed {
@@ -1741,7 +1754,8 @@ impl App {
         self.menu.step_at = if back { i } else { i + 1 };
         self.cull.burst_undo = None;
         let n = s.photos.len();
-        let say = format!("{} {} on {}", if back { "Undid" } else { "Redid" }, s.what, frames(n));
+        let what = format!("{} on {}", s.what, frames(n));
+        let say = format!("{} {what}", if back { "Undid" } else { "Redid" });
         // From the settings after the change to those before it (or the reverse for Redo).
         let map: std::collections::HashMap<PathBuf, (Params, Params)> = s.photos.iter().map(|(f, was, now)| (f.clone(), if back { (was.clone(), now.clone()) } else { (now.clone(), was.clone()) })).collect();
         for (f, (to, from)) in &map {
@@ -1760,7 +1774,9 @@ impl App {
         }
         let kept = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count = kept.clone();
-        let say = move |_| match kept.load(std::sync::atomic::Ordering::Relaxed) {
+        let say = move |n| match kept.load(std::sync::atomic::Ordering::Relaxed) {
+            // The open photo's own Undo got there first.
+            0 if n == 0 => format!("Already {} in Develop: {what}", if back { "undone" } else { "redone" }),
             0 => say.clone(),
             k => format!("{say}. {} changed since, so what you set there stays", frames(k)),
         };
@@ -2407,20 +2423,53 @@ mod tests {
     fn undo_in_develop_is_about_the_open_photo() {
         let (mut app, files, d) = roll("open", 3);
         app.current = Some(files[0].clone());
+        (app.history, app.steps) = (vec![Params::default()], vec![history::Step::opened()]);
+        app.params.exposure = 0.5;
+        app.commit();
         app.mark(files.clone(), Some(4), None, None);
         app.settle();
-        // The open photo has it on screen and in its history too.
+        // The open photo has it on screen, but not as one of its edits: Undo there is about those.
         assert_eq!((app.params.rating, app.history.len()), (4, 2));
         app.module = Module::Develop;
         assert!(app.step_for(true).is_none());
         app.undo(-1);
-        assert_eq!((app.params.rating, params_for(&files[1]).rating), (0, 4));
+        assert_eq!((app.params.exposure, app.params.rating, params_for(&files[1]).rating), (0.0, 4, 4));
         // A sync to the other frames is the last thing done: undo takes that back.
         app.sync_files(files[1..].to_vec(), |p| Params { exposure: 1.0, ..p.clone() });
         app.settle();
         assert_eq!(params_for(&files[2]).exposure, 1.0);
         app.undo_frames(true);
         assert_eq!((params_for(&files[2]).exposure, params_for(&files[2]).rating), (0.0, 4));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn what_was_undone_while_browsing_stays_undone_in_develop() {
+        let (mut app, files, d) = roll("undone", 2);
+        app.current = Some(files[0].clone());
+        (app.history, app.steps) = (vec![Params::default()], vec![history::Step::opened()]);
+        app.params.exposure = 0.5;
+        app.commit();
+        // Stars, and then a turn, given in the Library and taken back there.
+        app.mark(files[..1].to_vec(), Some(4), None, None);
+        app.settle();
+        assert_eq!((app.params.rating, params_for(&files[0]).rating), (4, 4));
+        app.undo_frames(true);
+        let turn = |app: &mut App| {
+            app.change("rotation", "Rotated", files[..1].to_vec(), |_, p| Params { rot90: 1, ..p.clone() });
+            app.settle();
+        };
+        turn(&mut app);
+        app.undo_frames(true);
+        assert_eq!((app.params.rating, app.params.rot90, app.params.exposure), (0, 0, 0.5));
+        app.undo(-1);
+        assert_eq!((app.params.rating, app.params.rot90, app.params.exposure), (0, 0, 0.0));
+        // Taken back in Develop already: the Library says so rather than claim to have done it.
+        app.undo(1);
+        turn(&mut app);
+        app.undo(-1);
+        app.undo_frames(true);
+        assert_eq!((app.status.as_str(), params_for(&files[0]).rot90), ("Already undone in Develop: rotation on 1 frame", 0));
         let _ = std::fs::remove_dir_all(d);
     }
 
