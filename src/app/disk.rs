@@ -215,12 +215,7 @@ impl App {
                 p.cam_curve = self.params.cam_curve.clone();
             }
             if p != self.params {
-                // A step of its own: undo brings back what was here.
-                self.history.truncate(self.hist_pos + 1);
-                self.history.push(p.clone());
-                self.hist_pos = self.history.len() - 1;
-                self.params = p;
-                self.thumb_due = true;
+                self.step_from_outside(p);
                 said.insert(0, "Now with the edits another program made (undo brings yours back)".into());
             }
             crate::saver::opened(&f, saver::Seen::of(&std::fs::read(crate::sidecar(&f))));

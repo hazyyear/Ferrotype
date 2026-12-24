@@ -397,6 +397,18 @@ impl App {
         }
     }
 
+    /// Take over settings another program saved for the open photo: a step of its own, so that undo brings back
+    /// what was here. They are in the file already.
+    pub(super) fn step_from_outside(&mut self, p: Params) {
+        self.history.truncate(self.hist_pos + 1);
+        self.steps.resize_with(self.hist_pos + 1, Step::default);
+        self.history.push(p.clone());
+        self.steps.push(Step { name: "Edits from another program".into(), ..Default::default() });
+        self.hist_pos = self.history.len() - 1;
+        (self.params, self.applied, self.step_name) = (p, None, None);
+        self.thumb_due = true;
+    }
+
     /// Name the step the next commit records (an action's own name reads better than the settings it moved).
     pub(super) fn name_step(&mut self, name: impl Into<String>) {
         self.step_name = Some((name.into(), String::new()));

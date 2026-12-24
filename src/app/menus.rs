@@ -2442,6 +2442,24 @@ mod tests {
     }
 
     #[test]
+    fn edits_from_another_program_can_be_undone() {
+        let (mut app, files, d) = roll("outside", 1);
+        (app.current, app.module) = (Some(files[0].clone()), Module::Develop);
+        app.params.exposure = 1.0;
+        app.commit();
+        app.params.contrast = 5.0;
+        app.commit();
+        app.undo(-1);
+        app.step_from_outside(Params { exposure: 2.0, ..Default::default() });
+        assert_eq!((app.history.len(), app.steps.len()), (3, 3));
+        assert_eq!(app.undo_name(true).as_deref(), Some("edits from another program"));
+        assert_eq!(app.undo_name(false), None, "the step undone before it is gone");
+        app.undo(-1);
+        assert_eq!(app.params.exposure, 1.0);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
     fn a_menu_on_an_unselected_frame_is_for_that_frame_alone() {
         let (mut app, files, d) = roll("which", 5);
         app.lib_multi = files[..3].to_vec();
