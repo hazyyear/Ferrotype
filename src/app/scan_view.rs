@@ -1969,7 +1969,8 @@ impl App {
         std::thread::spawn(move || {
             let edits: Vec<(PathBuf, Edit)> = files.par_iter().filter_map(|f| {
                 let p = match &cur { Some((c, p)) if c == f => p.clone(), _ => params_for(f) };
-                job(f, &p).map(|e| (f.clone(), e))
+                // A frame that can't be looked at doesn't end the rest, or leave the buttons waiting.
+                caught(|| Ok(job(f, &p))).ok().flatten().map(|e| (f.clone(), e))
             }).collect();
             let n = edits.len();
             let _ = tx.send(ScanMsg::Edits(edits, say(n)));

@@ -2035,6 +2035,9 @@ impl App {
         if load::copy_of(f).is_none() {
             return;
         }
+        if self.batch_running() {
+            self.finish_jobs(); // or it would write the settings file again
+        }
         // If it is open, close it first, or the next edit would write its settings file back.
         if self.current.as_deref() == Some(f) {
             self.current = None;
