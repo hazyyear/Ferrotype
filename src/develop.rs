@@ -3378,6 +3378,7 @@ mod tests {
         let whole = change(&noise(0.0), &noise(100.0));
         assert!(steps.iter().all(|s| *s < whole / 4.0), "luminance: {whole} {steps:?}");
     }
+
     /// One colour, developed.
     fn one(c: [f32; 3], p: Params) -> [f32; 3] {
         render(&Rgb32FImage::from_pixel(16, 16, image::Rgb(c)), &Params { sh_amt: 0.0, nr_col: 0.0, ..p }, 1.0).get_pixel(8, 8).0
@@ -3393,6 +3394,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn vibrance_colours_the_muted_more_than_the_vivid() {
+        let chroma = |c: [f32; 3], v: f32| {
+            let o = one(c, Params { vibrance: v, ..Default::default() });
+            o[0].max(o[1]).max(o[2]) - o[0].min(o[1]).min(o[2])
+        };
+        let gain = |c| chroma(c, 100.0) / chroma(c, 0.0);
+        let (muted, vivid) = (gain([0.22, 0.18, 0.15]), gain([0.5, 0.05, 0.03]));
+        assert!(muted > 1.35, "{muted}");
+        assert!(vivid < 1.2 && vivid >= 1.0, "{vivid}");
+        assert!(chroma([0.22, 0.18, 0.15], -100.0) < chroma([0.22, 0.18, 0.15], 0.0) * 0.4);
     }
 
     #[test]

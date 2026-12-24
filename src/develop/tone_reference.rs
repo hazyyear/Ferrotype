@@ -151,7 +151,7 @@ pub(super) fn run(img: &mut [f32], a: &ToneArgs) {
                     let c = [cr[k], cg[k], cb[k]];
                     let yl = luma(c);
                     let sat0 = hsv_sat(c).min(1.0);
-                    let kk = k_sat + k_vib * (1.0 - sat0).powi(2) + k_dh;
+                    let kk = k_sat + k_vib * (1.0 - sat0) + k_dh;
                     (cr[k], cg[k], cb[k]) = (yl + (c[0] - yl) * kk, yl + (c[1] - yl) * kk, yl + (c[2] - yl) * kk);
                 }
             }

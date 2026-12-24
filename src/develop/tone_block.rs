@@ -271,8 +271,7 @@ impl<'a> Tone<'a> {
                     let (mx, mn) = (r[k].max(g[k]).max(b[k]), r[k].min(g[k]).min(b[k]));
                     let sat = (mx - mn) / mx;
                     let sat0 = (if mx <= 1e-6 { 0.0 } else { sat }).min(1.0);
-                    let u = 1.0 - sat0;
-                    let kk = k_sat + k_vib * (u * u) + k_dh;
+                    let kk = k_sat + k_vib * (1.0 - sat0) + k_dh;
                     (r[k], g[k], b[k]) = (yl + (r[k] - yl) * kk, yl + (g[k] - yl) * kk, yl + (b[k] - yl) * kk);
                 }
             }

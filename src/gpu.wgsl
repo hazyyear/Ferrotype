@@ -153,7 +153,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     if on(15u) {
         let yl = luma(c);
         let sat0 = min(rgb_to_hsv(c).y, 1.0);
-        let k = 1.0 + P[16] / 100.0 + P[17] / 100.0 * (1.0 - sat0) * (1.0 - sat0) + P[9] / 400.0;
+        let k = 1.0 + P[16] / 100.0 + P[17] / 100.0 * (1.0 - sat0) + P[9] / 400.0;
         c = vec3f(yl) + (c - vec3f(yl)) * k;
     }
     var e: vec3f;
