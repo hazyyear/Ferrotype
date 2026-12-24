@@ -971,7 +971,7 @@ impl App {
                 if rejected > 0 && self.folder.is_some() {
                     ui.add_space(8.0);
                     away = ui.add(egui::Button::new(format!("Move {rejected} reject{} to _rejects", if rejected == 1 { "" } else { "s" })).min_size(vec2(0.0, 32.0)))
-                        .on_hover_text("Moves the rejected files and their settings into a _rejects folder next to this roll. Nothing is deleted").clicked();
+                        .on_hover_text("Moves the rejected files and their settings into a _rejects folder inside this roll's. Nothing is deleted").clicked();
                 }
                 ui.add_space(12.0);
                 ui.label(RichText::new(back).size(12.0).color(TEXT3));
@@ -1219,7 +1219,7 @@ impl App {
             ui.separator();
             ui.add_space(8.0);
             ui.label(caps("Files"));
-            ui.label(RichText::new(format!("Moves {rejects} rejected file{} and their settings into a _rejects folder next to this roll. Nothing is deleted.", if rejects == 1 { "" } else { "s" })).size(11.0).color(TEXT3));
+            ui.label(RichText::new(format!("Moves {rejects} rejected file{} and their settings into a _rejects folder inside this roll's. Nothing is deleted.", if rejects == 1 { "" } else { "s" })).size(11.0).color(TEXT3));
             ui.add_space(4.0);
             if ui.add(egui::Button::new(format!("Move {rejects} reject{} to _rejects", if rejects == 1 { "" } else { "s" })).min_size(vec2(ui.available_width(), 32.0))).clicked() {
                 self.move_rejects(ui.ctx());
