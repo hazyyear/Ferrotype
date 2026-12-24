@@ -87,7 +87,8 @@ pub fn photos_under(src: &Path) -> Vec<PathBuf> {
             break;
         }
         let Ok(rd) = std::fs::read_dir(&d) else { continue };
-        for e in rd.flatten() {
+        // A link that leads back up would be followed until the limits below: each photo many times over.
+        for e in rd.flatten().filter(|e| !e.file_type().is_ok_and(|t| t.is_symlink()) || !leads_up(&e.path(), &d)) {
             let p = e.path();
             let hidden = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with('.'));
             if hidden {
@@ -102,6 +103,14 @@ pub fn photos_under(src: &Path) -> Vec<PathBuf> {
     }
     out.sort();
     out
+}
+
+/// Whether the linked folder `link` is `dir` or a folder that `dir` is in.
+pub fn leads_up(link: &Path, dir: &Path) -> bool {
+    match (std::fs::canonicalize(link), std::fs::canonicalize(dir)) {
+        (Ok(to), Ok(d)) => d.starts_with(to),
+        _ => false,
+    }
 }
 
 /// "YYYY-MM-DD" when the photo was taken (EXIF), else the file's date.
@@ -239,6 +248,13 @@ pub fn run(jobs: &[Job], o: &ImportOpts, progress: &dyn Fn(usize, usize)) -> (Ve
                 let side = j.from.with_extension("xmp");
                 if side.is_file() {
                     let _ = copy_checked(&side, &j.to.with_extension("xmp"));
+                }
+                // So do Ferrotype's own, when the photos come from a folder they were worked on in.
+                let edits = crate::sidecar(&j.from);
+                if edits.is_file()
+                    && let Err(e) = copy_checked(&edits, &crate::sidecar(&j.to))
+                {
+                    errs.push(format!("edits: {e}"));
                 }
                 if !o.backup.trim().is_empty()
                     && let Ok(rel) = j.to.strip_prefix(&o.dest)

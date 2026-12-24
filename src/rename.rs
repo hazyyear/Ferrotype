@@ -84,13 +84,31 @@ pub fn apply(plan: &[(PathBuf, PathBuf)]) -> Result<usize, String> {
         return Ok(0);
     }
     refuse_clash(plan)?;
-    let log: Vec<(String, String)> = plan.iter().map(|(a, b)| (a.to_string_lossy().into(), b.to_string_lossy().into())).collect();
-    let text = serde_json::to_string_pretty(&log).map_err(|e| e.to_string())?;
-    // Every folder involved gets the whole list, so undo works from any of them.
-    for dir in folders(plan.iter().map(|(a, _)| a.as_path())) {
-        crate::write_atomic(&dir.join(LOG), text.as_bytes()).map_err(|e| format!("could not save the undo list: {e}"))?;
+    if let Some((a, _)) = plan.iter().find(|(a, _)| !a.exists()) {
+        return Err(format!("{} is not there any more", a.display()));
     }
-    let n = move_all(plan)?;
+    // Full paths: the undo may be asked for from another folder.
+    let full = |p: &Path| std::path::absolute(p).unwrap_or(p.to_path_buf()).to_string_lossy().into_owned();
+    let log: Vec<(String, String)> = plan.iter().map(|(a, b)| (full(a), full(b))).collect();
+    let text = serde_json::to_string_pretty(&log).map_err(|e| e.to_string())?;
+    // Every folder involved gets the whole list, so undo works from any of them. It is there before anything moves,
+    // and if the rename fails the list of the one before comes back.
+    let mut lists: Vec<(PathBuf, Option<Vec<u8>>)> = vec![];
+    let put_back = |lists: &[(PathBuf, Option<Vec<u8>>)]| for (log, old) in lists {
+        let _ = match old {
+            Some(old) => crate::write_atomic(log, old),
+            None => std::fs::remove_file(log),
+        };
+    };
+    for dir in folders(plan.iter().map(|(a, _)| a.as_path())) {
+        let log = dir.join(LOG);
+        lists.push((log.clone(), std::fs::read(&log).ok()));
+        if let Err(e) = crate::write_atomic(&log, text.as_bytes()) {
+            put_back(&lists);
+            return Err(format!("could not save the undo list: {}", crate::saver::why(&e)));
+        }
+    }
+    let n = move_all(plan).inspect_err(|_| put_back(&lists))?;
     follow(plan);
     Ok(n)
 }
@@ -193,7 +211,16 @@ pub fn undo(dir: &Path) -> Result<usize, String> {
     crate::saver::settle_folder(dir)?;
     let text = std::fs::read_to_string(dir.join(LOG)).map_err(|_| "nothing to undo".to_string())?;
     let log: Vec<(String, String)> = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-    let back: Vec<(PathBuf, PathBuf)> = log.into_iter().rev().map(|(a, b)| (PathBuf::from(b), PathBuf::from(a))).filter(|(from, _)| from.exists()).collect();
+    let log: Vec<(PathBuf, PathBuf)> = log.into_iter().rev().map(|(a, b)| (PathBuf::from(b), PathBuf::from(a))).collect();
+    let mut back: Vec<(PathBuf, PathBuf)> = log.iter().filter(|(from, _)| from.exists()).cloned().collect();
+    // The folder itself was moved or renamed since (or its drive has another letter): look for the files in it.
+    if back.is_empty() && folders(log.iter().map(|l| l.0.as_path())).len() == 1 {
+        let here = |p: &Path| dir.join(p.file_name().unwrap_or_default());
+        back = log.iter().map(|(from, to)| (here(from), here(to))).filter(|(from, _)| from.exists()).collect();
+    }
+    if back.is_empty() {
+        return Err("none of the renamed files are here any more".into());
+    }
     // A new photo may have taken an old name since (cameras restart numbering): never rename over it.
     refuse_clash(&back).map_err(|e| format!("{e}, so the rename can't be undone"))?;
     let n = move_all(&back)?;
