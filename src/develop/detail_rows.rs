@@ -16,6 +16,9 @@
 //! (`COL_BAND`), and the sum's rounding depends on where it started, so a chain here starts its sums at the same
 //! rows: the picture is cut into tasks of whole bands, and a task first runs its column passes over the bands
 //! just above its own to arrive at its first row with the same sums.
+//!
+//! A box under three pixels wide (`r` is 0), which is what sharpening and noise reduction come to in the preview and
+//! in small prints, has no running sum: its rows skip the turning, and its tasks need only the three rows either side.
 
 use super::tone_block::{hue_of, Smooth};
 use super::*;
@@ -205,11 +208,18 @@ struct Scratch {
     t0: [Vec<Across>; 2],
     t: [Vec<Across>; 3],
     rows: [Vec<f32>; 2],
+    /// Two rows for `Chain::take_near`.
+    near: [Vec<f32>; 2],
 }
 
 impl Scratch {
     fn new(w: usize) -> Scratch {
-        Scratch { t0: std::array::from_fn(|_| vec![[0f32; LANES]; w]), t: std::array::from_fn(|_| vec![[0f32; LANES]; w]), rows: std::array::from_fn(|_| vec![0f32; 4 * w]) }
+        Scratch { t0: std::array::from_fn(|_| vec![[0f32; LANES]; w]), t: std::array::from_fn(|_| vec![[0f32; LANES]; w]), rows: std::array::from_fn(|_| vec![0f32; 4 * w]), near: std::array::from_fn(|_| vec![0f32; w]) }
+    }
+
+    fn near(&mut self) -> [&mut [f32]; 2] {
+        let [a, b] = &mut self.near;
+        [a, b]
     }
 }
 
@@ -235,7 +245,7 @@ impl ColPass {
     /// A pass that gives rows `first..=last` (`first` is where a band starts), with room in its ring for
     /// `batch` rows put in at a time.
     fn new(w: usize, h: usize, b: BoxWidth, base: usize, batch: usize, first: usize, last: usize) -> ColPass {
-        debug_assert!(first % COL_BAND == 0 && !b.is_none());
+        debug_assert!(first == start_row(first, b) && !b.is_none());
         // A row's window is the 2r + 2 rows from y - 1 - r to y + r (one more, y + r + 1, for a box with part of a
         // pixel at its ends); a batch arrives when the last of those is missing, so at most batch - 1 rows past the
         // window are held. A whole number of batches, so that a batch's rows lie together in the ring.
@@ -267,6 +277,11 @@ impl ColPass {
             let s = (i.min(h - 1) - base) % cap * w;
             &ring[s..s + w]
         };
+        if r == 0 {
+            near_pass(&mut o[..w], row(y.saturating_sub(1)), row(y), row(y + 1), self.b);
+            self.out += 1;
+            return;
+        }
         let acc = &mut self.acc[..w];
         if y % COL_BAND == 0 {
             acc.fill(0.0);
@@ -289,6 +304,12 @@ impl ColPass {
     }
 }
 
+/// The row a column pass has to start at to give row `y` on: the first of its band, where the running sum starts
+/// afresh, or the row itself for a box that has no sum.
+fn start_row(y: usize, b: BoxWidth) -> usize {
+    if b.r == 0 { y } else { y / COL_BAND * COL_BAND }
+}
+
 /// `blur_full` with box `b` as a stream: it gives the blurred rows `ya..yb` in order, asking for the rows of its
 /// plane as it comes to need them (each blurred row depends on the plane's rows up to three reaches further on).
 struct Chain {
@@ -303,15 +324,15 @@ struct Chain {
 impl Chain {
     /// The first row of the plane a chain for rows from `ya` on reads.
     fn first_in(ya: usize, b: BoxWidth) -> usize {
-        let s2 = ColPass::first_in(ya, b) / COL_BAND * COL_BAND;
-        let s1 = ColPass::first_in(s2, b) / COL_BAND * COL_BAND;
+        let s2 = start_row(ColPass::first_in(ya, b), b);
+        let s1 = start_row(ColPass::first_in(s2, b), b);
         ColPass::first_in(s1, b)
     }
 
     fn new(w: usize, h: usize, b: BoxWidth, (ya, yb): (usize, usize)) -> Chain {
         // Each pass starts at the band that holds the first row the next one reads, and ends with the last.
-        let s2 = ColPass::first_in(ya, b) / COL_BAND * COL_BAND;
-        let s1 = ColPass::first_in(s2, b) / COL_BAND * COL_BAND;
+        let s2 = start_row(ColPass::first_in(ya, b), b);
+        let s1 = start_row(ColPass::first_in(s2, b), b);
         let e2 = (yb - 1 + b.reach()).min(h - 1);
         let e1 = (e2 + b.reach()).min(h - 1);
         let base = ColPass::first_in(s1, b);
@@ -359,6 +380,22 @@ impl Chain {
         turn_out(&t[2][..w], 0, ring, n.min(4));
         if n > 4 {
             turn_out(&t[2][..w], 4, &mut ring[4 * w..], n - 4);
+        }
+        self.i += n;
+        self.v[0].have = self.i;
+    }
+}
+
+impl Chain {
+    /// `take` for a box that has no running sum, with the next `n` rows as they are, one after another in `rows`.
+    #[inline(always)]
+    fn take_near(&mut self, rows: &[f32], n: usize, [t1, t2]: [&mut [f32]; 2]) {
+        let w = self.w;
+        for (j, s) in rows.chunks(w).take(n).enumerate() {
+            near_row(s, t1, self.b);
+            near_row(t1, t2, self.b);
+            let o = self.v[0].slot(self.i + j);
+            near_row(t2, &mut self.v[0].ring[o..o + w], self.b);
         }
         self.i += n;
         self.v[0].have = self.i;
@@ -451,6 +488,11 @@ fn blur_task(src: &[f32], w: usize, h: usize, b: BoxWidth, ya: usize, o: &mut [f
     let mut s = Scratch::new(w);
     for o in o.chunks_mut(w) {
         while !chain.give(o) {
+            if b.r == 0 {
+                let (i, n) = (chain.i, chain.batch());
+                chain.take_near(&src[i * w..(i + n) * w], n, s.near());
+                continue;
+            }
             turn_rows(&mut s.t0[0][..w], chain.i, chain.batch(), |i| &src[i * w..(i + 1) * w]);
             chain.take(&s.t0[0], &mut s.t);
         }
@@ -505,8 +547,8 @@ impl<'a> Detail<'a> {
 
     /// How many bands a task should take.
     pub fn bands(&self) -> usize {
-        // With no blur to warm up, small tasks cost nothing: a few for each thread.
-        if self.widths().next().is_none() { (task_bands(self.h) / 4).max(1) } else { task_bands(self.h) }
+        // With no blur to warm up, small tasks cost next to nothing: a few for each thread.
+        if self.widths().all(|b| b.r == 0) { (task_bands(self.h) / 4).max(1) } else { task_bands(self.h) }
     }
 
     /// The stage on `img`, in place, in tasks of `bands` bands.
@@ -568,6 +610,17 @@ impl<'a> Detail<'a> {
                 for (c, o) in lumas.iter_mut() {
                     while !c.give(o) {
                         let (i, n) = (c.i, c.batch());
+                        if c.b.r == 0 {
+                            let n = n.min(4);
+                            for j in 0..n {
+                                for (l, c) in s.rows[0][j * w..(j + 1) * w].iter_mut().zip(px3(row(i + j))) {
+                                    *l = luma(*c);
+                                }
+                            }
+                            let Scratch { rows, near: [t1, t2], .. } = &mut s;
+                            c.take_near(&rows[0], n, [t1, t2]);
+                            continue;
+                        }
                         for half in 0..n.div_ceil(4) {
                             let Scratch { t0, rows, .. } = &mut s;
                             let ls = &mut rows[0][..4 * w];
@@ -591,6 +644,20 @@ impl<'a> Detail<'a> {
                         }
                         let (i, n) = (blue.i, blue.batch());
                         debug_assert!((red.i, red.batch()) == (i, n));
+                        if blue.b.r == 0 {
+                            let n = n.min(4);
+                            let Scratch { rows: [bs, rs], near: [t1, t2], .. } = &mut s;
+                            for j in 0..n {
+                                let (b, r) = (&mut bs[j * w..(j + 1) * w], &mut rs[j * w..(j + 1) * w]);
+                                for ((b, r), c) in b.iter_mut().zip(r.iter_mut()).zip(px3(row(i + j))) {
+                                    let l = luma(*c);
+                                    (*b, *r) = (c[2] - l, c[0] - l);
+                                }
+                            }
+                            blue.take_near(bs, n, [&mut *t1, &mut *t2]);
+                            red.take_near(rs, n, [&mut *t1, &mut *t2]);
+                            continue;
+                        }
                         for half in 0..n.div_ceil(4) {
                             let Scratch { t0, rows, .. } = &mut s;
                             let [bs, rs] = rows;

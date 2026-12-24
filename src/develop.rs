@@ -1397,8 +1397,31 @@ impl BoxWidth {
     }
 }
 
+/// A pass with a box under three pixels wide (`r` is 0): each value and part of the one on either side, `before` and
+/// `after`. There is nothing for a running sum to save here, so each value is worked out on its own.
+#[inline(always)]
+fn near_pass(o: &mut [f32], before: &[f32], s: &[f32], after: &[f32], b: BoxWidth) {
+    let (edge, inv) = (b.edge, b.inv());
+    o.iter_mut().zip(s).zip(before.iter().zip(after)).for_each(|((o, s), (p, n))| *o = (*s + edge * (*p + *n)) * inv);
+}
+
+/// `near_pass` along a row, edges clamped.
+#[inline(always)]
+fn near_row(s: &[f32], o: &mut [f32], b: BoxWidth) {
+    let w = s.len();
+    let o = &mut o[..w];
+    near_pass(&mut o[..1], &s[..1], &s[..1], &s[1.min(w - 1)..], b);
+    if w > 1 {
+        near_pass(&mut o[1..w - 1], &s[..w - 2], &s[1..w - 1], &s[2..], b);
+        near_pass(&mut o[w - 1..], &s[w - 2..], &s[w - 1..], &s[w - 1..], b);
+    }
+}
+
 /// One horizontal box pass over a row, edges clamped (running sum, O(1) per pixel).
 fn box_row(s: &[f32], o: &mut [f32], b: BoxWidth) {
+    if b.r == 0 {
+        return near_row(s, o, b);
+    }
     let w = s.len();
     let (r, edge, inv) = (b.r, b.edge, b.inv());
     let mut acc: f32 = (0..=2 * r).map(|i| s[i.saturating_sub(r).min(w - 1)]).sum();
@@ -1414,6 +1437,9 @@ const ROWS: usize = 4;
 
 /// `box_row` on `ROWS` rows of width `w` at once (`s` and `o` hold them one after another), interleaved.
 fn box_rows(s: &[f32], o: &mut [f32], w: usize, b: BoxWidth) {
+    if b.r == 0 {
+        return s.chunks(w).zip(o.chunks_mut(w)).for_each(|(s, o)| near_row(s, o, b));
+    }
     let (r, edge, inv) = (b.r, b.edge, b.inv());
     let s: [&[f32]; ROWS] = std::array::from_fn(|j| &s[j * w..(j + 1) * w]);
     let mut acc: [f32; ROWS] = std::array::from_fn(|j| (0..=2 * r).map(|i| s[j][i.saturating_sub(r).min(w - 1)]).sum());
@@ -1439,6 +1465,9 @@ fn box_cols(src: &[f32], dst: &mut [f32], w: usize, h: usize, b: BoxWidth) {
     const BAND: usize = COL_BAND;
     let (r, edge, inv) = (b.r, b.edge, b.inv());
     let row = |y: usize| &src[y.min(h - 1) * w..][..w];
+    if r == 0 {
+        return dst.par_chunks_mut(w).enumerate().with_min_len(BAND).for_each(|(y, o)| near_pass(o, row(y.saturating_sub(1)), row(y), row(y + 1), b));
+    }
     dst.par_chunks_mut(w * BAND).enumerate().for_each(|(band, out)| {
         let y0 = band * BAND;
         let mut acc = vec![0f32; w];
