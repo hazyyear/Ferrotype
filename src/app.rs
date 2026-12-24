@@ -134,7 +134,7 @@ enum View {
 
 enum Msg {
     /// Folder generation (so thumbs of a folder you left are dropped), photo, picture, and its sidecar summary.
-    Thumb(usize, PathBuf, ColorImage, Option<Meta>),
+    Thumb(usize, u64, PathBuf, ColorImage, Option<Meta>),
     Loaded(PathBuf, Result<Box<Opened>, String>),
     /// A preview render finished on the render thread.
     Rendered(Box<RenderOut>),
@@ -178,7 +178,8 @@ enum Msg {
     /// A GPX track read, with the photos' capture times, ready for the geotag window.
     Geo(Result<GeoDlg, String>),
     /// A batch rename finished: what moved where.
-    Renamed(Result<Vec<(PathBuf, PathBuf)>, String>),
+    /// The folders photos were renamed in, and what moved where.
+    Renamed(Vec<PathBuf>, Result<Vec<(PathBuf, PathBuf)>, String>),
     /// What other programs changed in the folder while the window was in the background.
     Away(Box<disk::Away>),
     /// A change to several frames' saved settings finished.
@@ -428,7 +429,10 @@ pub struct App {
     /// When each thumbnail was last drawn (frame number), and the ones wanted but not loaded.
     thumb_used: std::cell::RefCell<std::collections::HashMap<PathBuf, u64>>,
     thumb_want: std::cell::RefCell<Vec<PathBuf>>,
-    thumb_pending: std::collections::HashSet<PathBuf>,
+    /// Asked for and not here yet, with the number of the asking. An edit takes a photo out: a thumbnail made from the
+    /// settings before it is not the one waited for.
+    thumb_pending: std::collections::HashMap<PathBuf, u64>,
+    thumb_asked: u64,
     /// Photos whose thumbnail was made at least once in this folder (for the progress bar).
     thumb_ready: std::collections::HashSet<PathBuf>,
     frame: u64,
@@ -1005,7 +1009,7 @@ impl App {
         presets.extend(develop_left::user_presets());
         let (sections, open) = sections::SectionsUi::load();
         Self {
-            module: Module::Library, shown_module: Module::Library, folder: None, files: vec![], thumbs: Default::default(), thumb_used: Default::default(), thumb_want: Default::default(), thumb_pending: Default::default(), thumb_ready: Default::default(), frame: 0, thumb_gen: Default::default(), load_gen: Default::default(), kept: Default::default(), ahead_of: None, stepped_back: false, looks_gen: 0, looks_busy: false, open_error: None, meta: Default::default(), lib_rating: 0,
+            module: Module::Library, shown_module: Module::Library, folder: None, files: vec![], thumbs: Default::default(), thumb_used: Default::default(), thumb_want: Default::default(), thumb_pending: Default::default(), thumb_asked: 0, thumb_ready: Default::default(), frame: 0, thumb_gen: Default::default(), load_gen: Default::default(), kept: Default::default(), ahead_of: None, stepped_back: false, looks_gen: 0, looks_busy: false, open_error: None, meta: Default::default(), lib_rating: 0,
             subdirs: vec![], tex_scale: 1.0, thumb_size: 190.0, lib_sel: None, lib_query: String::new(),
             lib_filter: [true; 4], lib_status: 0, stack_bursts: false, bursts: vec![], burst_of: Default::default(), burst_open: Default::default(), bursts_key: None, current: None, photo: None, loading: false, params: Params::default(), prev_params: None,
             rendered: None, caches: Default::default(), render_busy: false, photo_gen: 0, tex: None, before_tex: None, last_rgb: None, hover_rgb: None, bins: [[0.0; 128]; 3], scope: 0, scopes: Default::default(), scope_tex: None, scope_dirty: false, scope_tall: false, darkroom: 0, clip_view: false,
@@ -1056,6 +1060,9 @@ impl App {
         // Stop watching edit copies left behind in other folders.
         self.edit_watch.retain(|(f, _)| f.parent() == Some(dir.as_path()));
         self.show_files(ctx, files, Some(dir));
+        if crate::rename::cut_short(&entries) && !self.renaming() {
+            self.status = "A rename in this folder was cut short, so photos are missing here. Undo last rename, under File, brings them back".into();
+        }
         if let Some(f) = file {
             if load::is_supported(&f) {
                 self.select(ctx, f);
@@ -1141,7 +1148,9 @@ impl App {
     /// photo's decode and render, which then waited for a whole folder.
     fn spawn_thumbs(&mut self, ctx: &egui::Context, files: Vec<PathBuf>, gen_now: usize) {
         use std::sync::atomic::Ordering::Relaxed;
-        self.thumb_pending.extend(files.iter().cloned());
+        self.thumb_asked += 1;
+        let asked = self.thumb_asked;
+        self.thumb_pending.extend(files.iter().map(|f| (f.clone(), asked)));
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(files.len());
         let queue = Arc::new(Mutex::new(organise::ThumbQueue::new(files)));
         for _ in 0..threads {
@@ -1160,7 +1169,7 @@ impl App {
                     // One bad file loses only its own thumbnail, not the rest of the batch.
                     let made = caught(|| Ok(Self::thumb_of(&f, &params))).ok().flatten();
                     // Sent even without a picture, so the rating still arrives.
-                    let _ = tx.send(Msg::Thumb(gen_now, f, made.unwrap_or_default(), meta));
+                    let _ = tx.send(Msg::Thumb(gen_now, asked, f, made.unwrap_or_default(), meta));
                     ctx2.request_repaint();
                 }
             });
@@ -1199,7 +1208,8 @@ impl App {
     /// saving there). A file counts once its size stops changing. Optionally open it with the current photo's settings.
     fn watch_folder(&mut self, ctx: &egui::Context) {
         let now = ctx.input(|i| i.time);
-        if !self.watch || now - self.watch_at < 2.0 {
+        // (Photos on their way to a new name would pass for new ones.)
+        if !self.watch || self.renaming() || now - self.watch_at < 2.0 {
             if self.watch {
                 ctx.request_repaint_after(std::time::Duration::from_secs(2));
             }
@@ -1275,6 +1285,7 @@ impl App {
         self.picking_greys = false;
         self.samples.clear();
         self.spot_sel = None;
+        self.mask_ui.part = None; // counted in the last photo's masks
         // Zoomed in, the next photo opens at the same place and scale, for checking focus from frame to frame.
         self.zoom = self.zoom.take().map(|z| Zoom::new(z.eye));
         if self.module == Module::Library {
@@ -1455,7 +1466,7 @@ impl App {
             }
         }
         let asked = std::mem::take(&mut *self.thumb_want.borrow_mut());
-        let (waiting, want): (Vec<PathBuf>, Vec<PathBuf>) = asked.into_iter().filter(|f| !self.thumbs.contains_key(f)).partition(|f| self.thumb_pending.contains(f));
+        let (waiting, want): (Vec<PathBuf>, Vec<PathBuf>) = asked.into_iter().filter(|f| !self.thumbs.contains_key(f)).partition(|f| self.thumb_pending.contains_key(f));
         if let Ok(mut first) = self.lib.first.lock() {
             *first = waiting;
         }
@@ -1469,13 +1480,17 @@ impl App {
         self.manage_thumbs(ctx);
         while let Ok(m) = self.rx.try_recv() {
             match m {
-                Msg::Thumb(g, p, img, meta) => {
+                Msg::Thumb(g, asked, p, img, meta) => {
                     if g == self.thumb_gen.load(std::sync::atomic::Ordering::Relaxed) {
-                        self.thumb_pending.remove(&p);
                         // An edit made while this was in flight is newer: keep it.
                         if let Some(m) = meta {
                             self.meta.entry(p.clone()).or_insert(m);
                         }
+                        // The same for its picture. It is asked for again when it is in view.
+                        if self.thumb_pending.get(&p) != Some(&asked) {
+                            continue;
+                        }
+                        self.thumb_pending.remove(&p);
                         if img.size[0] == 0 {
                             self.lib.failed.insert(p);
                         } else {
@@ -1677,22 +1692,20 @@ impl App {
                     }
                 }
                 Msg::Away(a) => self.catch_up(ctx, *a),
-                Msg::Renamed(r) => match r {
-                    Ok(moved) => {
-                        // Edits made while the files moved follow them.
-                        crate::saver::renamed(|f| crate::rename::moved_to(&moved, f));
-                        let photos = moved.iter().filter(|(a, _)| load::is_supported(a)).count();
-                        self.status = match photos {
-                            0 => "Nothing to rename: the names are like that already".into(),
-                            n => format!("Renamed {n} photo{}. Undo last rename, under File, takes it back", if n == 1 { "" } else { "s" }),
-                        };
-                        self.photos_renamed(ctx, &moved);
+                Msg::Renamed(dirs, r) => {
+                    self.renamed(&dirs, &r);
+                    match r {
+                        Ok(moved) => {
+                            let photos = moved.iter().filter(|(a, _)| load::is_supported(a)).count();
+                            self.status = match photos {
+                                0 => "Nothing to rename: the names are like that already".into(),
+                                n => format!("Renamed {n} photo{}. Undo last rename, under File, takes it back", if n == 1 { "" } else { "s" }),
+                            };
+                            self.photos_renamed(ctx, &moved);
+                        }
+                        Err(e) => self.status = format!("Rename failed: {e}"),
                     }
-                    Err(e) => {
-                        crate::saver::renamed(|_| None);
-                        self.status = format!("Rename failed: {e}");
-                    }
-                },
+                }
                 Msg::AiInstalled(r) => {
                     self.ai_busy = false;
                     self.status = match r { Ok(()) => "AI denoise installed".into(), Err(e) => format!("AI denoise download failed: {e}") };
@@ -1794,6 +1807,9 @@ impl App {
         let Some(cur) = self.current.clone() else { return };
         // On a thread, so a slow disk doesn't hold up the window (`saver`). `disk_poll` tells when it fails.
         crate::saver::save(&cur, &self.params);
+        if self.batch_running() && !self.menu.saved.contains(&cur) {
+            self.menu.saved.push(cur.clone());
+        }
         self.meta.insert(cur, Meta::of(&self.params));
         // The thumbnail follows from the next full render: the last one may predate this change (undo).
         self.thumb_due = true;
@@ -2022,6 +2038,9 @@ impl App {
         if load::copy_of(f).is_none() {
             return;
         }
+        if self.batch_running() {
+            self.finish_jobs(); // or it would write the settings file again
+        }
         // If it is open, close it first, or the next edit would write its settings file back.
         if self.current.as_deref() == Some(f) {
             self.current = None;
@@ -2040,6 +2059,10 @@ impl App {
     /// Move every rejected photo (with its sidecars) into `_rejects` in the folder. Nothing is deleted.
     fn move_rejects(&mut self, ctx: &egui::Context) {
         let Some(dir) = self.folder.clone() else { return };
+        // Cull has buttons of its own for this, and marks still being written would miss the photos that went.
+        if !self.ready_to_move() {
+            return;
+        }
         let dest = dir.join("_rejects");
         let rejects: Vec<PathBuf> = self.files.iter().filter(|f| self.meta.get(*f).is_some_and(|m| m.flag < 0)).cloned().collect();
         if rejects.is_empty() {
@@ -5422,6 +5445,7 @@ impl eframe::App for App {
         self.commit();
         self.close_library();
         self.finish_jobs();
+        self.finish_rename();
         crate::saver::at_exit();
     }
 

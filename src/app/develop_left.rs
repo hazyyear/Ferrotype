@@ -681,18 +681,16 @@ pub(super) fn undo_tail(ui: &mut Ui, what: &str) -> bool {
 
 /// Write each file (None: delete it), and return them as they were, so the same call with that puts them back.
 fn swap_files(files: &[(PathBuf, Option<Vec<u8>>)]) -> Result<Vec<(PathBuf, Option<Vec<u8>>)>, String> {
-    let before = files.iter().map(|(p, _)| (p.clone(), std::fs::read(p).ok())).rev().collect();
-    for (p, to) in files {
-        match to {
-            Some(b) => {
-                if let Some(d) = p.parent() {
-                    std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
-                }
-                crate::write_atomic(p, b).map_err(|e| e.to_string())?;
-            }
-            None if p.exists() => std::fs::remove_file(p).map_err(|e| e.to_string())?,
-            None => {}
-        }
+    let before: Vec<_> = files.iter().map(|(p, _)| (p.clone(), std::fs::read(p).ok())).rev().collect();
+    let put = |(p, to): &(PathBuf, Option<Vec<u8>>)| match to {
+        Some(b) => p.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| crate::write_atomic(p, b)),
+        None if p.exists() => std::fs::remove_file(p),
+        None => Ok(()),
+    };
+    if let Err(e) = files.iter().try_for_each(put) {
+        // Renaming removes the old file first: with the new one not written, the preset was gone.
+        let _ = before.iter().try_for_each(put);
+        return Err(e.to_string());
     }
     Ok(before)
 }
@@ -711,6 +709,10 @@ mod tests {
         assert!(!a.exists() && b.exists());
         swap_files(&before).unwrap();
         assert!(std::fs::read(&a).unwrap() == b"one" && !b.exists());
+        // The new one can't be written (its folder's name is a file's): the old one is still there.
+        std::fs::write(dir.join("taken"), b"").unwrap();
+        assert!(swap_files(&[(a.clone(), None), (dir.join("taken").join("Faded.json"), Some(b"one".to_vec()))]).is_err());
+        assert!(std::fs::read(&a).unwrap() == b"one");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

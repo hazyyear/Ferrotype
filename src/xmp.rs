@@ -424,7 +424,8 @@ fn unescape(s: &str) -> String {
     while let Some(i) = rest.find('&') {
         out.push_str(&rest[..i]);
         rest = &rest[i..];
-        let known = rest[..rest.len().min(12).min(rest.find(';').map_or(0, |e| e + 1))].strip_prefix('&').and_then(|e| e.strip_suffix(';')).and_then(|e| Some((e.len() + 2, match e {
+        let end = rest.find(';').map_or(0, |e| e + 1);
+        let known = rest[..if end > 12 { 0 } else { end }].strip_prefix('&').and_then(|e| e.strip_suffix(';')).and_then(|e| Some((e.len() + 2, match e {
             "amp" => '&',
             "lt" => '<',
             "gt" => '>',
@@ -740,6 +741,12 @@ mod tests {
         assert_eq!(parse_for(turned, Params::default(), &|| 6).1.rot90, 0);
         let mirrored = parse_for(r#"<rdf:Description tiff:Orientation="2"/>"#, Params::default(), &|| 1).1;
         assert!(mirrored.flip_h && mirrored.rot90 == 0);
+    }
+
+    #[test]
+    fn a_stray_ampersand_is_read_as_it_is() {
+        // Not valid in XML, except between <![CDATA[ and ]]>. The twelfth byte falls inside a letter.
+        assert_eq!(unescape("Tom &ééééééé; Jo &amp; R&D"), "Tom &ééééééé; Jo & R&D");
     }
 
     #[test]

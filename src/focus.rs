@@ -195,7 +195,7 @@ mod tests {
 
     #[test]
     fn a_photo_of_something_else_is_named_not_stacked() {
-        let dir = std::env::temp_dir().join(format!("ferrotype-focus-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ferrotype-focus-other-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let save = |name: &str, f: &dyn Fn(u32, u32) -> u8| {
             let p = dir.join(name);

@@ -975,7 +975,7 @@ mod custom_tests {
         let c = CustomStock::new("  My Portra  ", &neg);
         assert_eq!(c.name, "My Portra");
         assert!(c.neg.base.is_none() && c.neg.levels.is_none());
-        let f = std::env::temp_dir().join("ferrotype-test.ferrostock");
+        let f = std::env::temp_dir().join(format!("ferrotype-test-{}.ferrostock", std::process::id()));
         c.to_file(&f).unwrap();
         let back = CustomStock::from_file(&f).unwrap();
         let other = NegParams { base: Some([0.7, 0.4, 0.2]), ..Default::default() };

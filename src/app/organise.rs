@@ -627,13 +627,19 @@ impl App {
         }
         let open = self.current.clone().map(|c| (c, self.params.clone()));
         let results = side_by_side(files, |f| {
-            let was = match &open {
-                Some((c, p)) if c == f => p.clone(),
-                _ => params_for(f),
+            let new = |was: &Params| {
+                let mut now = was.clone();
+                change(f, &mut now);
+                if Marks::of(was) == Marks::of(&now) { was.clone() } else { now }
             };
-            let mut now = was.clone();
-            change(f, &mut now);
-            (Marks::of(&was) != Marks::of(&now)).then(|| write_params(f, &now).map(|()| (was, now)).map_err(|e| crate::saver::why(&e)))
+            let r = match &open {
+                Some((c, was)) if c == f => {
+                    let now = new(was);
+                    if now == *was { Ok(()) } else { write_params(f, &now).map_err(|e| crate::saver::why(&e)) }.map(|()| (was.clone(), now))
+                }
+                _ => crate::saver::change(f, |was| Ok(new(was))),
+            };
+            Some(r).filter(|r| !matches!(r, Ok((was, now)) if was == now))
         });
         let (mut done, mut failed) = (vec![], vec![]);
         for (f, r) in files.iter().zip(results) {

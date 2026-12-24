@@ -398,16 +398,16 @@ impl App {
         self.save();
     }
 
-    /// Settings another program wrote for the open photo, as a step of their own: undo brings back what was here.
-    /// They are in the file already, and their heal spots and masks are where they belong.
-    pub(super) fn take_over(&mut self, p: Params) {
+    /// Take over settings another program saved for the open photo: a step of its own, so that undo brings back
+    /// what was here. They are in the file already, and their heal spots and masks are where they belong.
+    pub(super) fn step_from_outside(&mut self, p: Params) {
         self.history.truncate(self.hist_pos + 1);
         self.steps.resize_with(self.hist_pos + 1, Step::default);
         self.history.push(p.clone());
-        self.steps.push(Step { name: "Edited in another program".into(), ..Default::default() });
+        self.steps.push(Step { name: "Edits from another program".into(), ..Default::default() });
         self.hist_pos = self.history.len() - 1;
-        self.params = p;
-        self.applied = None;
+        (self.params, self.applied, self.step_name) = (p, None, None);
+        self.thumb_due = true;
     }
 
     /// Name the step the next commit records (an action's own name reads better than the settings it moved).
@@ -547,14 +547,14 @@ mod tests {
         app.steps = vec![Step::opened()];
         app.params.exposure = 1.0;
         app.commit();
-        app.take_over(Params { contrast: 20.0, ..Default::default() });
+        app.step_from_outside(Params { contrast: 20.0, ..Default::default() });
         app.params.shadows = 5.0;
         app.commit();
         let names: Vec<&str> = app.steps.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["Opened", "Exposure", "Edited in another program", "Shadows"]);
+        assert_eq!(names, ["Opened", "Exposure", "Edits from another program", "Shadows"]);
         app.undo(-1);
         app.undo(-1);
-        assert_eq!((app.params.exposure, app.status.as_str()), (1.0, "Undid: Edited in another program"));
+        assert_eq!((app.params.exposure, app.status.as_str()), (1.0, "Undid: Edits from another program"));
         // What undo said is gone with the next edit.
         app.params.blacks = 3.0;
         app.commit();

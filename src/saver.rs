@@ -5,6 +5,7 @@
 //! - One thread at a time writes a photo's edits, in the order they were made; of those waiting only the newest.
 //! - A write that fails is kept, tried again and reported. It is dropped only once written, or when you choose to
 //!   quit without it.
+//! - A change made from the edits a photo has (`change`) starts again when others are saved meanwhile.
 //! - Renaming, moving rejects and deleting a copy move or remove edits files, so they wait for the writes first.
 //! - The window closes when everything is written (`app/disk.rs`), and `finish` waits on every other way out.
 use crate::develop::{Params, Snapshot};
@@ -68,12 +69,14 @@ struct Queue {
     running: bool,
     /// Folders whose photos are being renamed: nothing is written there until the edits know their new names.
     paused: Vec<PathBuf>,
+    /// Photos `change` is at work on, and whether their edits were saved again since it read them.
+    changing: Vec<(u64, PathBuf, bool)>,
     /// The photo open in the window and its edits file as last read or written.
     open: Option<(PathBuf, Seen)>,
     news: Vec<News>,
 }
 
-static QUEUE: Mutex<Queue> = Mutex::new(Queue { waiting: vec![], writing: vec![], refused: vec![], retry: None, tries: 0, running: false, paused: vec![], open: None, news: vec![] });
+static QUEUE: Mutex<Queue> = Mutex::new(Queue { waiting: vec![], writing: vec![], refused: vec![], retry: None, tries: 0, running: false, paused: vec![], changing: vec![], open: None, news: vec![] });
 static CHANGED: Condvar = Condvar::new();
 /// The window, to draw it again when there is something to show.
 static WINDOW: OnceLock<eframe::egui::Context> = OnceLock::new();
@@ -130,6 +133,7 @@ pub fn why(e: &std::io::Error) -> String {
 /// Write `p` as the photo's edits, soon. Returns at once.
 pub fn save(path: &Path, p: &Params) {
     let mut q = queue();
+    q.touched(path);
     q.refused.retain(|(e, _)| e.path != path);
     let e = Edit { path: path.to_path_buf(), params: Arc::new(p.clone()) };
     match q.waiting.iter_mut().find(|w| w.path == path) {
@@ -172,6 +176,11 @@ impl Queue {
 
     fn renaming(&self, photo: &Path) -> bool {
         self.paused.iter().any(|d| Some(d.as_path()) == photo.parent())
+    }
+
+    /// The photo has other edits now than a `change` may have read.
+    fn touched(&mut self, photo: &Path) {
+        self.changing.iter_mut().filter(|c| c.1 == photo).for_each(|c| c.2 = true);
     }
 
     fn try_again(&mut self) {
@@ -219,21 +228,67 @@ fn attempt(e: &Edit, durable: bool) -> std::io::Result<()> {
         .unwrap_or_else(|p| Err(std::io::Error::other(crate::app::panic_text(&*p))))
 }
 
-/// Write the photo's edits now, on this thread, in place of any still waiting (`p` was made from those: see `held`).
-pub fn write(path: &Path, p: &Params) -> std::io::Result<()> {
-    let e = Edit { path: path.to_path_buf(), params: Arc::new(p.clone()) };
+/// The queue once nobody is writing this photo's edits.
+fn free(path: &Path) -> MutexGuard<'static, Queue> {
     let mut q = queue();
-    let mut unsaved = false;
-    loop {
-        let n = q.waiting.len() + q.refused.len();
-        q.waiting.retain(|w| w.path != path);
-        q.refused.retain(|(w, _)| w.path != path);
-        unsaved |= n > q.waiting.len() + q.refused.len();
-        if !q.writing.iter().any(|w| w.path == path) {
-            break;
-        }
+    while q.writing.iter().any(|w| w.path == path) {
         q = wait(q);
     }
+    q
+}
+
+/// Write the photo's edits now, on this thread, in place of any still waiting (`p` was made from those: see `held`).
+/// While its folder's photos are being renamed they wait, as `save`'s do.
+pub fn write(path: &Path, p: &Params) -> std::io::Result<()> {
+    let mut q = free(path);
+    if q.renaming(path) {
+        drop(q);
+        save(path, p);
+        return Ok(());
+    }
+    q.touched(path);
+    write_now(q, path, p)
+}
+
+/// Change the photo's edits and write them now. `f` makes the new ones from those the photo has, in its file or not.
+/// It is asked again when others were saved while it was at it: the window may save an edit of a photo that a batch
+/// is changing, and neither may undo the other. Returns the edits before and after.
+pub fn change(path: &Path, f: impl Fn(&Params) -> Result<Params, String>) -> Result<(Params, Params), String> {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    struct Mine(u64);
+    impl Drop for Mine {
+        fn drop(&mut self) {
+            queue().changing.retain(|c| c.0 != self.0);
+        }
+    }
+    let mine = Mine(N.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    queue().changing.push((mine.0, path.to_path_buf(), false));
+    loop {
+        let was = crate::params_for(path);
+        let now = f(&was)?;
+        if now == was {
+            return Ok((was, now));
+        }
+        let mut q = free(path);
+        if q.renaming(path) {
+            return Err("the photos there are being renamed".into());
+        }
+        let me = q.changing.iter().position(|c| c.0 == mine.0);
+        if me.is_some_and(|i| std::mem::take(&mut q.changing[i].2)) {
+            continue;
+        }
+        q.touched(path);
+        me.into_iter().for_each(|i| q.changing[i].2 = false);
+        return write_now(q, path, &now).map(|()| (was, now)).map_err(|e| why(&e));
+    }
+}
+
+fn write_now(mut q: MutexGuard<'static, Queue>, path: &Path, p: &Params) -> std::io::Result<()> {
+    let e = Edit { path: path.to_path_buf(), params: Arc::new(p.clone()) };
+    let n = q.waiting.len() + q.refused.len();
+    q.waiting.retain(|w| w.path != path);
+    q.refused.retain(|(w, _)| w.path != path);
+    let unsaved = n > q.waiting.len() + q.refused.len();
     q.writing.push(e.clone());
     drop(q);
     let r = attempt(&e, false);
@@ -302,10 +357,11 @@ pub fn pause(dir: &Path) {
     }
 }
 
-/// The rename is over: `to` gives a photo's new path, if it has one. Edits still waiting go to the new names.
-pub fn renamed(to: impl Fn(&Path) -> Option<PathBuf>) {
+/// The rename in these folders is over: `to` gives a photo's new path, if it has one. Edits still waiting go to the
+/// new names.
+pub fn renamed(dirs: &[PathBuf], to: impl Fn(&Path) -> Option<PathBuf>) {
     let mut q = queue();
-    q.paused.clear();
+    q.paused.retain(|d| !dirs.contains(d));
     let q2 = &mut *q;
     for p in q2.waiting.iter_mut().map(|e| &mut e.path).chain(q2.refused.iter_mut().map(|r| &mut r.0.path)).chain(q2.open.iter_mut().map(|o| &mut o.0)) {
         if let Some(new) = to(p) {

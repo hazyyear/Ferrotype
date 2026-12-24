@@ -219,8 +219,7 @@ impl App {
                 p.cam_curve = self.params.cam_curve.clone();
             }
             if p != self.params {
-                self.take_over(p);
-                self.thumb_due = true;
+                self.step_from_outside(p);
                 said.insert(0, "Now with the edits another program made (undo brings yours back)".into());
             }
             crate::saver::opened(&f, saver::Seen::of(&std::fs::read(crate::sidecar(&f))));
