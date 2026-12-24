@@ -1028,8 +1028,8 @@ impl App {
         }
         sums.push(line(left, "left"));
         let back = format!("{} goes back to the last frame", keys::display(self.keymap.key("prev")));
-        let (mut go, mut first) = (false, false);
-        ui.scope_builder(egui::UiBuilder::new().max_rect(Rect::from_center_size(area.center(), vec2(area.width().min(520.0), 190.0))), |ui| {
+        let (mut go, mut first, mut away) = (false, false, false);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(Rect::from_center_size(area.center(), vec2(area.width().min(520.0), 230.0))), |ui| {
             ui.vertical_centered(|ui| {
                 ui.label(RichText::new(title).family(display()).size(28.0).color(TEXT));
                 ui.add_space(8.0);
@@ -1048,6 +1048,11 @@ impl App {
                     }
                     first = ui.button(other).clicked();
                 });
+                if rejected > 0 && self.folder.is_some() {
+                    ui.add_space(8.0);
+                    away = ui.add(egui::Button::new(format!("Move {rejected} reject{} to _rejects", if rejected == 1 { "" } else { "s" })).min_size(vec2(0.0, 32.0)))
+                        .on_hover_text("Moves the rejected files and their settings into a _rejects folder next to this roll. Nothing is deleted").clicked();
+                }
                 ui.add_space(12.0);
                 ui.label(RichText::new(back).size(12.0).color(TEXT3));
             });
@@ -1055,6 +1060,9 @@ impl App {
         if go {
             self.cull.show_only(if left > 0 { 1 } else { 2 });
             self.lib_sel = self.files.first().cloned();
+        }
+        if away {
+            self.move_rejects(ui.ctx());
         }
         if first {
             self.cull.end = false;
@@ -1183,7 +1191,7 @@ impl App {
         let sel = self.lib_sel.clone();
         let k = |id: &str| keys::display(self.keymap.key(id));
         let (pick_key, reject_key, zoom_key, compare_key) = (k("pick"), k("reject"), k("zoom"), k("compare"));
-        let hint = format!("{} {} next and previous, Home and End first and last. Ctrl+Z takes back a mark. Press ? for every key.", k("next"), k("prev"));
+        let hint = format!("{} {} step, Ctrl+Z takes back a mark, ? shows every key", k("next"), k("prev"));
         // Cull's one question is keep or not, so the answer comes first, each control with its key.
         if let Some(f) = sel.clone().filter(|_| !self.cull.end) {
             let m = self.meta.get(&f).copied().unwrap_or_default();
@@ -1275,9 +1283,10 @@ impl App {
                 });
             });
             let raw = sel.as_ref().is_some_and(|f| load::is_raw_photo(f) && !self.cull.stats.contains_key(f));
-            ui.label(RichText::new(if stats.is_some() { "From the sensor data, so it shows what can still be recovered." } else if raw { "From the camera's picture. Reading the sensor data…" } else { "From the picture as rendered." }).size(11.0).color(TEXT3));
+            ui.label(RichText::new(if stats.is_some() { "From the sensor data" } else if raw { "From the camera's picture. Reading the sensor…" } else { "From the picture as rendered" }).size(11.0).color(TEXT3))
+                .on_hover_text("The sensor data of a RAW shows what can still be recovered. The picture of a JPEG or TIFF is all there is");
         } else {
-            ui.add_space(110.0);
+            ui.add_space(96.0);
         }
         ui.add_space(14.0);
         self.sharpness_block(ui);
