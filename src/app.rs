@@ -134,7 +134,7 @@ enum View {
 
 enum Msg {
     /// Folder generation (so thumbs of a folder you left are dropped), photo, picture, and its sidecar summary.
-    Thumb(usize, PathBuf, ColorImage, Option<Meta>),
+    Thumb(usize, u64, PathBuf, ColorImage, Option<Meta>),
     Loaded(PathBuf, Result<Box<Opened>, String>),
     /// A preview render finished on the render thread.
     Rendered(Box<RenderOut>),
@@ -429,7 +429,10 @@ pub struct App {
     /// When each thumbnail was last drawn (frame number), and the ones wanted but not loaded.
     thumb_used: std::cell::RefCell<std::collections::HashMap<PathBuf, u64>>,
     thumb_want: std::cell::RefCell<Vec<PathBuf>>,
-    thumb_pending: std::collections::HashSet<PathBuf>,
+    /// Asked for and not here yet, with the number of the asking. An edit takes a photo out: a thumbnail made from the
+    /// settings before it is not the one waited for.
+    thumb_pending: std::collections::HashMap<PathBuf, u64>,
+    thumb_asked: u64,
     /// Photos whose thumbnail was made at least once in this folder (for the progress bar).
     thumb_ready: std::collections::HashSet<PathBuf>,
     frame: u64,
@@ -1006,7 +1009,7 @@ impl App {
         presets.extend(develop_left::user_presets());
         let (sections, open) = sections::SectionsUi::load();
         Self {
-            module: Module::Library, shown_module: Module::Library, folder: None, files: vec![], thumbs: Default::default(), thumb_used: Default::default(), thumb_want: Default::default(), thumb_pending: Default::default(), thumb_ready: Default::default(), frame: 0, thumb_gen: Default::default(), load_gen: Default::default(), kept: Default::default(), ahead_of: None, stepped_back: false, looks_gen: 0, looks_busy: false, open_error: None, meta: Default::default(), lib_rating: 0,
+            module: Module::Library, shown_module: Module::Library, folder: None, files: vec![], thumbs: Default::default(), thumb_used: Default::default(), thumb_want: Default::default(), thumb_pending: Default::default(), thumb_asked: 0, thumb_ready: Default::default(), frame: 0, thumb_gen: Default::default(), load_gen: Default::default(), kept: Default::default(), ahead_of: None, stepped_back: false, looks_gen: 0, looks_busy: false, open_error: None, meta: Default::default(), lib_rating: 0,
             subdirs: vec![], tex_scale: 1.0, thumb_size: 190.0, lib_sel: None, lib_query: String::new(),
             lib_filter: [true; 4], lib_status: 0, stack_bursts: false, bursts: vec![], burst_of: Default::default(), burst_open: Default::default(), bursts_key: None, current: None, photo: None, loading: false, params: Params::default(), prev_params: None,
             rendered: None, caches: Default::default(), render_busy: false, photo_gen: 0, tex: None, before_tex: None, last_rgb: None, hover_rgb: None, bins: [[0.0; 128]; 3], scope: 0, scopes: Default::default(), scope_tex: None, scope_dirty: false, scope_tall: false, darkroom: 0, clip_view: false,
@@ -1145,7 +1148,9 @@ impl App {
     /// photo's decode and render, which then waited for a whole folder.
     fn spawn_thumbs(&mut self, ctx: &egui::Context, files: Vec<PathBuf>, gen_now: usize) {
         use std::sync::atomic::Ordering::Relaxed;
-        self.thumb_pending.extend(files.iter().cloned());
+        self.thumb_asked += 1;
+        let asked = self.thumb_asked;
+        self.thumb_pending.extend(files.iter().map(|f| (f.clone(), asked)));
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(files.len());
         let queue = Arc::new(Mutex::new(organise::ThumbQueue::new(files)));
         for _ in 0..threads {
@@ -1164,7 +1169,7 @@ impl App {
                     // One bad file loses only its own thumbnail, not the rest of the batch.
                     let made = caught(|| Ok(Self::thumb_of(&f, &params))).ok().flatten();
                     // Sent even without a picture, so the rating still arrives.
-                    let _ = tx.send(Msg::Thumb(gen_now, f, made.unwrap_or_default(), meta));
+                    let _ = tx.send(Msg::Thumb(gen_now, asked, f, made.unwrap_or_default(), meta));
                     ctx2.request_repaint();
                 }
             });
@@ -1458,7 +1463,7 @@ impl App {
             }
         }
         let asked = std::mem::take(&mut *self.thumb_want.borrow_mut());
-        let (waiting, want): (Vec<PathBuf>, Vec<PathBuf>) = asked.into_iter().filter(|f| !self.thumbs.contains_key(f)).partition(|f| self.thumb_pending.contains(f));
+        let (waiting, want): (Vec<PathBuf>, Vec<PathBuf>) = asked.into_iter().filter(|f| !self.thumbs.contains_key(f)).partition(|f| self.thumb_pending.contains_key(f));
         if let Ok(mut first) = self.lib.first.lock() {
             *first = waiting;
         }
@@ -1472,13 +1477,17 @@ impl App {
         self.manage_thumbs(ctx);
         while let Ok(m) = self.rx.try_recv() {
             match m {
-                Msg::Thumb(g, p, img, meta) => {
+                Msg::Thumb(g, asked, p, img, meta) => {
                     if g == self.thumb_gen.load(std::sync::atomic::Ordering::Relaxed) {
-                        self.thumb_pending.remove(&p);
                         // An edit made while this was in flight is newer: keep it.
                         if let Some(m) = meta {
                             self.meta.entry(p.clone()).or_insert(m);
                         }
+                        // The same for its picture. It is asked for again when it is in view.
+                        if self.thumb_pending.get(&p) != Some(&asked) {
+                            continue;
+                        }
+                        self.thumb_pending.remove(&p);
                         if img.size[0] == 0 {
                             self.lib.failed.insert(p);
                         } else {
