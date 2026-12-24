@@ -155,14 +155,18 @@ impl JobState {
             Some(Ok(())) if self.unit.is_empty() => (self.did.to_string(), false),
             Some(Ok(())) => {
                 let good = done.saturating_sub(failed + skipped);
-                let to = self.folder.lock().unwrap().file_name().map(|n| format!(" to {}", n.to_string_lossy())).unwrap_or_default();
-                let mut s = if good == 0 && failed > 0 { format!("{} failed", self.count(failed)) } else { format!("{} {}{to}{bad}", self.did, self.count(good)) };
-                if skipped > 0 {
-                    s += &format!(", {skipped} already there");
-                }
-                if stopped {
-                    s += &format!(". Stopped with {} left", total - done.min(total));
-                }
+                let dir = self.folder.lock().unwrap().file_name().map(|n| n.to_string_lossy().into_owned());
+                let to = |word: &str| dir.as_ref().map(|d| format!(" {word} {d}")).unwrap_or_default();
+                let there = if skipped > 0 && good + failed > 0 { format!(". {skipped} already there") } else { String::new() };
+                let s = if stopped {
+                    format!("Stopped. {} {good} of {}{}{bad}{there}", self.did, self.count(total), to("to"))
+                } else if good == 0 && failed > 0 {
+                    format!("{} failed{there}", self.count(failed))
+                } else if good == 0 && skipped > 0 {
+                    format!("{} already{}", if skipped == 1 { format!("The {} is", self.unit) } else { format!("All {} are", self.count(skipped)) }, dir.as_ref().map_or(" there".into(), |d| format!(" in {d}")))
+                } else {
+                    format!("{} {}{}{bad}{there}", self.did, self.count(good), to("to"))
+                };
                 (s, failed > 0)
             }
         }
@@ -271,7 +275,7 @@ fn run(plan: &Plan, st: &JobState, tick: &dyn Fn()) -> Result<(), String> {
     let mut mine: HashSet<PathBuf> = HashSet::new();
     let mut one = |n: usize, dir: &Path, f: &Path, src: Result<&(Params, Rgb32FImage), String>| {
         for (sub, o) in &plan.outs {
-            let r = src.clone().and_then(|(p, img)| caught(|| {
+            let r = src.clone().map_err(|e| format!("this file can't be read as a photo. It may be damaged, or not all there yet ({e})")).and_then(|(p, img)| caught(|| {
                 let dir = dir.join(sub);
                 std::fs::create_dir_all(&dir).map_err(|e| format!("could not make {}: {e}", dir.display()))?;
                 let stem = crate::export_name(f, p, o, n);
@@ -767,13 +771,13 @@ impl App {
                         }
                     });
                 }
-                if ui.button("Save as…").on_hover_text("Save the settings below as a preset").clicked() {
+                if ui.button("Save preset…").on_hover_text("Save the settings below as a preset").clicked() {
                     act = Some("save");
                 }
                 let shown = cur.map_or("None".to_string(), |i| format!("{}{}", self.export_presets[i].name, if changed { " (changed)" } else { "" }));
                 egui::ComboBox::from_id_salt("export_preset").width(ui.available_width() - 8.0).selected_text(shown).truncate().show_ui(ui, |ui| {
                     if self.export_presets.is_empty() {
-                        ui.label(RichText::new("No presets yet. Choose your settings, then Save as.").size(11.5).color(TEXT3));
+                        ui.label(RichText::new("No presets yet. Choose your settings, then Save preset.").size(11.5).color(TEXT3));
                     }
                     for x in &self.export_presets {
                         if picked(ui, cur.is_some_and(|i| self.export_presets[i].name == x.name), &x.name).clicked() {
@@ -1210,7 +1214,7 @@ impl App {
                                 }
                             }
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                ui.add(egui::Label::new(RichText::new(&line).size(12.5).color(if bad { WARN } else { TEXT })).truncate()).on_hover_text(&line);
+                                ui.add(egui::Label::new(RichText::new(&line).size(12.5).color(if bad { WARN } else { TEXT })).wrap());
                             });
                         });
                     });
@@ -1744,7 +1748,14 @@ mod tests {
         assert_eq!(st.line(), ("Printed 11 frames to out, 1 failed".into(), true));
         st.done.store(5, Relaxed);
         st.stop.store(true, Relaxed);
-        assert_eq!(st.line().0, "Printed 4 frames to out, 1 failed. Stopped with 7 left");
+        assert_eq!(st.line().0, "Stopped. Printed 4 of 12 frames to out, 1 failed");
+        st.stop.store(false, Relaxed);
+        st.done.store(12, Relaxed);
+        st.skipped.store(5, Relaxed);
+        assert_eq!(st.line().0, "Printed 6 frames to out, 1 failed. 5 already there");
+        st.failed.lock().unwrap().clear();
+        st.skipped.store(12, Relaxed);
+        assert_eq!(st.line(), ("All 12 frames are already in out".into(), false));
         *st.end.lock().unwrap() = Some(Err("the disk is full".into()));
         st.stop.store(false, Relaxed);
         assert_eq!(st.line(), ("Printing failed: the disk is full".into(), true));

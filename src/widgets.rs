@@ -171,11 +171,16 @@ fn flat(ui: &mut Ui, text: RichText, on: Option<bool>, rest: Rest, min_size: egu
     let line = |c: Color32| if c == Color32::TRANSPARENT { Stroke::NONE } else { Stroke::new(1.0, c) };
     let outlined = rest.border != Color32::TRANSPARENT;
     let edge = |c: Color32| line(if outlined { c } else { Color32::TRANSPARENT });
-    let states = if bone {
+    let mut states = if bone {
         [(BONE, line(BONE), INK), (FILL, line(FILL), INK), (BONE_PRESSED, line(BONE_PRESSED), INK)]
     } else {
         [(rest.fill, line(rest.border), rest.text), (SEL, edge(TEXT3), TEXT), (PRESSED, edge(TEXT2), TEXT)]
     };
+    if !ui.input(|i| i.pointer.any_down()) {
+        // egui draws a control that only has the keyboard as if it were held down; the focus ring says that already.
+        states[2] = states[if bone { 0 } else { 1 }];
+    }
+    let v = ui.visuals_mut();
     for (w, (fill, stroke, text)) in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active].into_iter().zip(states) {
         (w.bg_fill, w.weak_bg_fill, w.bg_stroke, w.fg_stroke) = (fill, fill, stroke, Stroke::new(1.0, text));
     }
@@ -265,6 +270,11 @@ pub fn follow_focus(ui: &Ui) {
     }
 }
 
+/// Where the field holding something that can't be read is kept, for its outline.
+fn wrong_id() -> egui::Id {
+    egui::Id::unique("field_wrong")
+}
+
 /// The outline around the control the keyboard is on, the same for every control in the app. Called once a frame,
 /// after everything is drawn. Buttons only have the focus after Tab, so nobody who works by mouse sees it there.
 pub fn focus_ring(ctx: &egui::Context) {
@@ -272,19 +282,29 @@ pub fn focus_ring(ctx: &egui::Context) {
     // Only the part in view: a control scrolled half out of its panel isn't outlined over what is next to it.
     let clip = r.interact_rect.expand(3.0);
     let p = egui::Painter::new(ctx.clone(), r.layer_id, clip);
-    p.rect_stroke(r.rect.expand(1.0), 4.0, Stroke::new(1.5, BONE), egui::StrokeKind::Outside);
+    let wrong = ctx.data(|d| d.get_temp::<Option<egui::Id>>(wrong_id())).flatten() == Some(r.id);
+    p.rect_stroke(r.rect.expand(1.0), 4.0, Stroke::new(1.5, if wrong { WARN } else { BONE }), egui::StrokeKind::Outside);
 }
 
 /// Give the keyboard to `r` when its dialog opens (`id` names the dialog), with the text in it selected, so you can
 /// type straight away. Call it every frame with the field that should have it.
 pub fn focus_first(ui: &Ui, id: &str, r: &Response) {
     let key = egui::Id::unique(("focus_first", id));
-    let frame = ui.ctx().cumulative_pass_nr();
-    // Not drawn last frame: the dialog was just opened.
-    if ui.data(|d| d.get_temp::<u64>(key)).is_none_or(|f| f + 2 < frame) {
+    let frame = ui.ctx().cumulative_frame_nr();
+    // (first, last) frame it was drawn. Not drawn last frame: the dialog, or the field, has just come up.
+    let first = ui.data(|d| d.get_temp::<(u64, u64)>(key)).filter(|(_, last)| last + 1 >= frame).map_or(frame, |(first, _)| first);
+    // Asked for twice: the click that brings a field up counts as a click elsewhere, which takes the keyboard away.
+    if frame <= first + 1 {
         r.request_focus();
+        let id = r.id;
+        if let Some(mut st) = egui::text_edit::TextEditState::load(ui.ctx(), id) {
+            let all = egui::text_selection::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(usize::MAX));
+            st.cursor.set_char_range(Some(all));
+            st.store(ui.ctx(), id);
+        }
+        ui.ctx().request_repaint();
     }
-    ui.data_mut(|d| d.insert_temp(key, frame));
+    ui.data_mut(|d| d.insert_temp(key, (first, frame)));
 }
 
 /// A dialog: one at a time, over a dimmed page, closed by Esc, a click outside or ×.
@@ -334,7 +354,21 @@ fn dialog_with(ctx: &egui::Context, id: &str, title: &str, width: f32, body: imp
         }
         close
     });
+    menus_on_top(ctx, r.response.layer_id);
     !(r.inner || r.should_close())
+}
+
+/// Keep an open menu or combo list above the dialog it belongs to. A quick click presses the dialog and opens the
+/// menu in one frame: both then ask to be on top, and egui leaves them as they were, with the menu behind.
+fn menus_on_top(ctx: &egui::Context, dialog: egui::LayerId) {
+    if !egui::Popup::is_any_open(ctx) {
+        return;
+    }
+    let below: Vec<egui::LayerId> = ctx.memory(|m| m.layer_ids().take_while(|l| *l != dialog).filter(|l| l.order == dialog.order).collect());
+    for l in below.into_iter().filter(|l| egui::Popup::is_id_open(ctx, l.id)) {
+        ctx.move_to_top(l);
+        ctx.request_repaint();
+    }
 }
 
 /// A number typed or dragged in a dialog. Esc cancels the typing and leaves the dialog open.
@@ -377,7 +411,8 @@ pub fn segmented(ui: &mut Ui, value: &mut usize, options: &[&str]) {
     let w = text_w + (2.0 * pad + 2.0) * options.len() as f32 - 2.0;
     egui::Frame::new().fill(INK).stroke(Stroke::new(1.0, BORDER)).corner_radius(3).inner_margin(2.0).show(ui, |ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
-        ui.spacing_mut().button_padding.x = pad;
+        ui.spacing_mut().interact_size.y = 24.0;
+        ui.spacing_mut().button_padding = vec2(pad, 3.0); // 30 px high in all, level with the labels and buttons beside it
         // In reading order also at the right of a row, where the layout around it runs from right to left.
         ui.allocate_ui_with_layout(vec2(w, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
             let mut shown: Vec<Response> = Vec::with_capacity(options.len());
@@ -647,11 +682,12 @@ pub fn slider_step(ui: &mut Ui, label: &str, swatch: Option<Color32>, v: &mut f3
             st.store(ui.ctx(), te.id);
         }
         // Esc is used up here: it cancels the typing, not the dialog the slider is in.
-        let (enter, esc) = ui.input_mut(|i| (i.key_pressed(egui::Key::Enter), i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)));
+        // The Enter that opened the field from the keyboard doesn't close it again.
+        let (enter, esc) = ui.input_mut(|i| (!by_key && i.key_pressed(egui::Key::Enter), i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)));
         let typed = parse_number(&text);
-        if typed.is_none() && !text.trim().is_empty() {
-            ui.painter().rect_stroke(te.rect.expand(1.0), 3.0, Stroke::new(1.0, WARN), egui::StrokeKind::Outside);
-        }
+        // Not a number (nor the start of one): the outline turns amber.
+        let wrong = typed.is_none() && !text.trim().trim_start_matches(['-', '−', '+', '.', ',']).is_empty();
+        ui.data_mut(|d| d.insert_temp(wrong_id(), wrong.then_some(te.id)));
         if enter && !esc && typed.is_none() {
             // Not a number: stay in the field with everything selected, rather than quietly keep the old value.
             te.request_focus();
@@ -993,6 +1029,153 @@ pub fn picked(ui: &mut Ui, on: bool, text: impl Into<String>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::{Event, Key, Modifiers};
+
+    /// Runs `ui` one frame for each step, with that step's keys (or text) pressed in it.
+    fn keys(ctx: &egui::Context, steps: &[&str], mut ui: impl FnMut(&mut Ui)) {
+        for (n, step) in ["", ""].iter().chain(steps).enumerate() {
+            let key = |key, modifiers| vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }];
+            let mut events = match *step {
+                "" => vec![],
+                "Tab" => key(Key::Tab, Modifiers::NONE),
+                "Enter" => key(Key::Enter, Modifiers::NONE),
+                "Esc" => key(Key::Escape, Modifiers::NONE),
+                "Space" => key(Key::Space, Modifiers::NONE),
+                "Left" => key(Key::ArrowLeft, Modifiers::NONE),
+                "Right" => key(Key::ArrowRight, Modifiers::NONE),
+                "Shift+Right" => key(Key::ArrowRight, Modifiers::SHIFT),
+                "Wheel" => vec![Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: vec2(0.0, 3.0), phase: egui::TouchPhase::Move, modifiers: Modifiers::NONE, source: egui::MouseWheelSource::Unknown }],
+                click if click.starts_with("Click ") => {
+                    let (x, y) = click[6..].split_once(',').unwrap();
+                    let pos = pos2(x.parse().unwrap(), y.parse().unwrap());
+                    let button = |pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+                    vec![Event::PointerMoved(pos), button(true), button(false)]
+                }
+                text => vec![Event::Text(text.into())],
+            };
+            events.insert(0, Event::ModifiersChanged(if step.starts_with("Shift+") { Modifiers::SHIFT } else { Modifiers::NONE }));
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 300.0))), time: Some(n as f64 / 10.0), events, ..Default::default() };
+            let _ = ctx.run_ui(input, &mut ui);
+        }
+    }
+
+    fn ctx() -> egui::Context {
+        let ctx = egui::Context::default();
+        install_style(&ctx);
+        ctx
+    }
+
+    #[test]
+    fn a_slider_from_the_keyboard() {
+        for (steps, want) in [
+            (&["Tab", "Right", "Right", "Left"][..], 51.0),
+            (&["Tab", "Shift+Right"], 60.0),
+            (&["Tab", "Enter", "", "75 %", "Enter"], 75.0),
+            // A slip stays in the field, all selected, so the next thing typed replaces it.
+            (&["Tab", "Enter", "", "abc", "Enter", "", "20", "Enter"], 20.0),
+            (&["Tab", "Enter", "", "abc", "Enter", "", "Esc"], 50.0),
+            (&["Tab", "Enter", "", "20", "Esc"], 50.0),
+            (&["Tab", "Enter", "", "900", "Enter"], 100.0),
+            // Afterwards the slider has the keyboard again.
+            (&["Tab", "Enter", "", "75", "Enter", "", "Right"], 76.0),
+            (&["Tab", "Wheel", "Wheel"], 50.0),
+        ] {
+            let (ctx, mut v) = (ctx(), 50.0);
+            keys(&ctx, steps, |ui| {
+                slider(ui, "Quality", &mut v, 0.0, 100.0, 50.0, None);
+            });
+            assert_eq!(v, want, "{steps:?}");
+        }
+    }
+
+    #[test]
+    fn esc_while_typing_stays_in_the_dialog() {
+        let (ctx, mut v, mut seen) = (ctx(), 50.0, 0);
+        keys(&ctx, &["Tab", "Enter", "", "20", "Esc", "", "Esc"], |ui| {
+            slider(ui, "Quality", &mut v, 0.0, 100.0, 50.0, None);
+            seen += ui.input(|i| i.key_pressed(Key::Escape)) as u32;
+        });
+        assert_eq!((v, seen), (50.0, 1), "only the second Esc reaches the dialog");
+        let (mut n, mut seen) = (2000u32, 0);
+        let ctx = super::tests::ctx();
+        keys(&ctx, &["Tab", "", "3000 px", "Esc", "", "Esc"], |ui| {
+            number(ui, "Long edge", &mut n, 16..=20000, 10.0, 0, "px");
+            seen += ui.input(|i| i.key_pressed(Key::Escape)) as u32;
+        });
+        assert_eq!(seen, 1);
+    }
+
+    #[test]
+    fn segments_and_switches_from_the_keyboard() {
+        let (ctx, mut v, mut on, mut changed) = (ctx(), 0, false, 0);
+        keys(&ctx, &["Tab", "Right", "Right", "Right", "Left", "Tab", "Space", "Space", "Enter"], |ui| {
+            segmented(ui, &mut v, &["A", "B", "C"]);
+            changed += switch_named(ui, "HDR", &mut on).changed() as u32;
+        });
+        assert_eq!((v, on, changed), (1, true, 3), "one Tab stop for the segments, then the switch");
+    }
+
+    #[test]
+    fn enter_presses_the_dialogs_button_unless_something_else_has_the_keyboard() {
+        for (steps, want) in [(&["Enter"][..], (1, 0)), (&["Tab", "Enter"], (0, 1)), (&["Tab", "Tab", "Enter"], (1, 0))] {
+            let (ctx, mut ok, mut other) = (ctx(), 0, 0);
+            keys(&ctx, steps, |ui| {
+                other += small_action(ui, "Change…", false).clicked() as u32;
+                ok += primary_enter(ui, "Print", true) as u32;
+            });
+            assert_eq!((ok, other), want, "{steps:?}");
+        }
+    }
+
+    #[test]
+    fn a_field_that_a_click_brings_up_has_the_keyboard() {
+        let (ctx, mut name, at) = (ctx(), None::<String>, std::cell::Cell::new(egui::Pos2::ZERO));
+        let mut draw = |ui: &mut Ui| {
+            dialog(ui.ctx(), "t", "Print", 300.0, |ui| {
+                let b = ui.button("Save preset…");
+                at.set(b.rect.center());
+                if b.clicked() {
+                    name = Some("old".into());
+                }
+                if let Some(n) = &mut name {
+                    let r = ui.text_edit_singleline(n);
+                    focus_first(ui, "t", &r);
+                }
+            });
+        };
+        keys(&ctx, &["", ""], &mut draw);
+        let click = format!("Click {},{}", at.get().x, at.get().y);
+        keys(&ctx, &[&click, "", "Lab"], &mut draw);
+        assert_eq!(name.as_deref(), Some("Lab"), "typing replaces the name");
+    }
+
+    #[test]
+    fn a_menu_opens_above_its_dialog_every_time() {
+        use std::cell::Cell;
+        let (ctx, open, hits) = (ctx(), Cell::new(true), Cell::new(0));
+        let (button, item) = (Cell::new(egui::Pos2::ZERO), Cell::new(egui::Pos2::ZERO));
+        let mut draw = |ui: &mut Ui| {
+            if open.get() {
+                dialog(ui.ctx(), "t", "Print", 300.0, |ui| {
+                    let r = ui.menu_button("Edit", |ui| {
+                        let b = ui.button("Rename…");
+                        item.set(b.rect.center());
+                        hits.set(hits.get() + b.clicked() as u32);
+                    });
+                    button.set(r.response.rect.center());
+                });
+            }
+        };
+        for n in 1..=3 {
+            open.set(true);
+            keys(&ctx, &["", ""], &mut draw);
+            keys(&ctx, &[&format!("Click {},{}", button.get().x, button.get().y), "", ""], &mut draw);
+            keys(&ctx, &[&format!("Click {},{}", item.get().x, item.get().y)], &mut draw);
+            assert_eq!(hits.get(), n, "time {n}: the menu was behind the dialog");
+            open.set(false);
+            keys(&ctx, &["", ""], &mut draw);
+        }
+    }
 
     #[test]
     fn typed_numbers() {
