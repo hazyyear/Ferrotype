@@ -963,7 +963,7 @@ pub fn token_chips(ui: &mut Ui, pattern: &mut String) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
         for (t, what) in crate::output::NAME_TOKENS {
-            if ui.add(egui::Button::new(egui::RichText::new(*t).monospace().size(11.0).color(TEXT2)).fill(CARD).corner_radius(4)).on_hover_text(*what).clicked() {
+            if flat(ui, RichText::new(*t).monospace().size(11.0), None, Rest { fill: CARD, border: BTN_BORDER, text: TEXT2 }, vec2(0.0, 24.0), 3, Sense::click()).on_hover_text(*what).clicked() {
                 if !pattern.is_empty() && !pattern.ends_with(['-', '_', ' ']) {
                     pattern.push('-');
                 }
@@ -988,4 +988,19 @@ pub fn pick<V: PartialEq>(ui: &mut Ui, current: &mut V, value: V, text: impl Int
 pub fn picked(ui: &mut Ui, on: bool, text: impl Into<String>) -> Response {
     let t = RichText::new(text);
     ui.selectable_label(on, if on { t.color(INK) } else { t })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_numbers() {
+        for (t, v) in [("30", 30.0), (" 30 % ", 30.0), ("+0,5", 0.5), ("-12", -12.0), ("−12", -12.0), ("5500 K", 5500.0), ("1.5 px", 1.5), (".5", 0.5)] {
+            assert_eq!(parse_number(t), Some(v), "{t}");
+        }
+        for t in ["", " ", "abc", "nan", "inf", "-inf", "1e99", "1,000.5", "12-3", "%", "NaN %"] {
+            assert_eq!(parse_number(t), None, "{t}");
+        }
+    }
 }

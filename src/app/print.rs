@@ -67,8 +67,8 @@ pub(super) struct PrintUi {
     why: Option<Arc<JobState>>,
     /// Whether the chosen folder is there, looked up off the UI thread (a network folder can take seconds).
     folder: Arc<Mutex<(String, Option<bool>)>>,
-    /// Size of the open photo as a JPEG at one quality, measured on the preview: (what it is for, bytes, pixels).
-    weight: Arc<Mutex<(u64, Option<(usize, usize)>)>>,
+    /// Size of the open photo as a JPEG with these settings.
+    weight: Arc<Mutex<Weight>>,
     /// The file name the settings give the first frame, and what it was worked out for.
     sample: Option<(PathBuf, String)>,
     /// The watermark's logo file, and whether it can be found.
@@ -340,6 +340,63 @@ pub(super) fn print_size(full: (u32, u32), p: &Params, o: &ExportOpts) -> (u32, 
     let long = if o.short_edge > 0 { o.short_edge as f32 * ratio } else if o.megapixels > 0.0 { (o.megapixels * 1e6 * ratio).sqrt() } else { o.long_edge as f32 }.round();
     let k = if long > 0.0 { (long / bw.max(bh) as f32).min(1.0) } else { 1.0 };
     ((bw as f32 * k).round() as u32, (bh as f32 * k).round() as u32)
+}
+
+/// The last size measured for the open photo: what it was for, the pixels it was measured on (and how many times
+/// their bytes the whole file has), and the answer. A new quality measures the same pixels again.
+#[derive(Default)]
+struct Weight {
+    of: Option<(std::sync::Weak<Rgb32FImage>, Params, ExportOpts)>,
+    pixels: Option<(image::RgbImage, f64)>,
+    bytes: Option<u64>,
+    busy: bool,
+}
+
+/// Pixels to work out a JPEG's size from: the print itself when it is small, or pieces of it from all over the
+/// photo, and how many times their bytes the whole file has. None for a large sheet of paper, where the photo is
+/// enlarged and its size says little.
+fn weigh(full: &Rgb32FImage, preview: &Rgb32FImage, p: &Params, o: &ExportOpts) -> Option<(image::RgbImage, f64)> {
+    const SMALL: f64 = 2.5e6;
+    const PIECE: u32 = 192;
+    const ACROSS: u32 = 4;
+    let (w, h) = print_size(full.dimensions(), p, o);
+    if w as f64 * h as f64 <= SMALL {
+        return Some((output::rgb8(&crate::render_export(full, p, o)), 1.0));
+    }
+    if o.canvas_px().is_some() {
+        return None;
+    }
+    // The finished picture's scale, with its border; the border itself weighs next to nothing.
+    let (cw, ch) = develop::output_size(full.width(), full.height(), p);
+    let bordered = print_size(full.dimensions(), p, &ExportOpts { long_edge: 0, short_edge: 0, megapixels: 0.0, ..o.clone() });
+    let k = (w as f32 / bordered.0 as f32).min(1.0);
+    let small;
+    let src = if k < 1.0 {
+        small = load::fit(full, (full.width().max(full.height()) as f32 * k).ceil() as u32);
+        &small
+    } else {
+        full
+    };
+    let mut p = Params { border: Default::default(), ..p.clone() };
+    if p.neg.enabled {
+        // A piece can't be analysed on its own: use the whole frame's film base and levels.
+        let (b, l) = negative::analyse(&develop::geometry(preview, &p), &p.neg);
+        (p.neg.base, p.neg.levels) = (Some(b), Some(p.neg.levels.unwrap_or(l)));
+    }
+    let (ow, oh) = develop::output_size(src.width(), src.height(), &p);
+    let (pw, ph) = (PIECE.min(ow), PIECE.min(oh));
+    let mut all = image::RgbImage::new(pw, ph * ACROSS * ACROSS);
+    for i in 0..ACROSS * ACROSS {
+        let at = |i: u32, size: u32, piece: u32| ((size * (2 * i + 1) / (2 * ACROSS)).saturating_sub(piece / 2)).min(size - piece);
+        let win = [at(i % ACROSS, ow, pw), at(i / ACROSS, oh, ph), pw, ph];
+        let mut img = develop::render_window(src, &p, src.width() as f32 / full.width() as f32, Some(win));
+        if o.out_sharp > 0 {
+            output::sharpen_for_output(&mut img, o.out_sharp, o.out_sharp_amt, 300.0);
+        }
+        image::imageops::replace(&mut all, &output::rgb8(&img), 0, (i * ph) as i64);
+    }
+    let times = (cw as f64 * k as f64) * (ch as f64 * k as f64) / (all.width() as f64 * all.height() as f64);
+    Some((all, times))
 }
 
 /// Pixels per inch of the photo itself on the chosen paper, before it is enlarged or shrunk to fit.
@@ -963,11 +1020,7 @@ impl App {
             let px = w as usize * h as usize;
             let size = match o.ext {
                 "tif" => Some(px as u64 * 6),
-                "jpg" if !o.hdr => self.jpeg_weight(ctx).map(|(bytes, of)| {
-                    // Measured on the preview. Fine detail fades as a picture gets bigger, so bytes grow slower than pixels.
-                    let b = bytes as f64 * (px as f64 / of.max(1) as f64).powf(0.85);
-                    if self.export.max_kb > 0 { b.min(self.export.max_kb as f64 * 1000.0) as u64 } else { b as u64 }
-                }),
+                "jpg" if !o.hdr => self.jpeg_weight(ctx).map(|b| if o.max_kb > 0 { b.min(o.max_kb as u64 * 1000) } else { b }),
                 _ => None,
             };
             return format!("{kind}, {w} × {h} px{}", size.map(|b| format!(", about {}", file_size(b))).unwrap_or_default());
@@ -986,25 +1039,34 @@ impl App {
         format!("{} {kind} file{}, {size}{rejects}", frames.len(), if frames.len() == 1 { "" } else { "s" })
     }
 
-    /// The open photo's preview as a JPEG at the chosen quality: (bytes, pixels). Measured on a thread, and again
-    /// when the quality or the picture changes.
-    fn jpeg_weight(&self, ctx: &egui::Context) -> Option<(usize, usize)> {
-        let img = self.last_rgb.clone()?;
-        let key = (Arc::as_ptr(&img) as u64).wrapping_mul(31).wrapping_add(self.export.quality as u64) | 1;
+    /// The open photo's size in bytes as a JPEG with these settings, measured in the background (`weigh`). While a
+    /// new one is measured the last stays on show.
+    fn jpeg_weight(&self, ctx: &egui::Context) -> Option<u64> {
+        let ph = self.photo.as_ref()?;
         let mut w = self.print.weight.lock().unwrap();
-        // 0 = a measurement is running; the last result stays on show meanwhile.
-        if w.0 != key && w.0 != 0 || w.1.is_none() && w.0 != key {
-            w.0 = 0;
-            let (slot, ctx, q) = (self.print.weight.clone(), ctx.clone(), self.export.quality);
+        let photo = Arc::downgrade(&ph.full);
+        let same_photo = w.of.as_ref().is_some_and(|o| o.0.ptr_eq(&photo) && o.1 == self.params);
+        if !w.busy && !(same_photo && w.of.as_ref().is_some_and(|o| o.2 == self.export)) {
+            w.busy = true;
+            let key = (photo, self.params.clone(), self.export.clone());
+            let same = same_photo && w.of.as_ref().is_some_and(|o| o.2 == ExportOpts { quality: o.2.quality, max_kb: o.2.max_kb, ..key.2.clone() });
+            let pixels = w.pixels.take().filter(|_| same);
+            let (slot, ctx, full, preview) = (self.print.weight.clone(), ctx.clone(), ph.full.clone(), ph.preview.clone());
             std::thread::spawn(move || {
-                let [iw, ih] = img.size;
-                let rgb: Vec<u8> = img.pixels.iter().flat_map(|c| [c.r(), c.g(), c.b()]).collect();
-                let r = crate::jpeg::encode(&rgb, iw as u32, ih as u32, 3, q, None).ok().map(|b| (b.len(), iw * ih));
-                *slot.lock().unwrap() = (key, r);
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let px = pixels.or_else(|| weigh(&full, &preview, &key.1, &key.2));
+                    let bytes = px.as_ref().and_then(|(img, times)| {
+                        let b = crate::jpeg::encode(img.as_raw(), img.width(), img.height(), 3, key.2.quality.clamp(1, 100), None).ok()?;
+                        Some((b.len() as f64 * times) as u64)
+                    });
+                    (px, bytes)
+                }));
+                let (pixels, bytes) = r.unwrap_or_default();
+                *slot.lock().unwrap() = Weight { of: Some(key), pixels, bytes, busy: false };
                 ctx.request_repaint();
             });
         }
-        w.1
+        w.bytes.filter(|_| same_photo)
     }
 
     /// Rejected frames among those that would be printed.
@@ -1158,7 +1220,11 @@ impl App {
                         ui.painter().rect_filled(r, 0.0, BORDER);
                         ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(r.width() * (done as f32 / total as f32).min(1.0), r.height())), 0.0, BONE);
                         let started = *st.started.lock().unwrap();
-                        if let Some(t) = started.and_then(|t| time_left(t, done, total)) {
+                        if let Some(t) = started.and_then(|t| {
+                            // Frames that were already there took no time and say nothing about the rest.
+                            let skipped = st.skipped.load(Relaxed);
+                            time_left(t, done.saturating_sub(skipped), total.saturating_sub(skipped))
+                        }) {
                             hint(ui, t);
                         }
                     }
@@ -1517,4 +1583,199 @@ fn save_target(out: &Path, photo: &Path, ext: &str) -> Result<PathBuf, String> {
         return Err("Pick a different name, because that one belongs to the original frame".into());
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("ferrotype-print-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn photo(path: &Path) {
+        image::RgbImage::from_fn(60, 40, |x, y| image::Rgb([(x * 4) as u8, (y * 6) as u8, 90])).save(path).unwrap();
+    }
+
+    fn jpg() -> ExportOpts {
+        ExportOpts { ext: "jpg", ..Default::default() }
+    }
+
+    #[test]
+    fn a_name_already_there_follows_the_rule_and_never_costs_a_photo() {
+        let d = dir("names");
+        let none = HashSet::new();
+        let first = d.join("a.jpg");
+        std::fs::write(&first, "print").unwrap();
+        assert_eq!(output_file(&d, "new", "jpg", 2, &none, &none).unwrap(), Some(d.join("new.jpg")));
+        assert_eq!(output_file(&d, "a", "jpg", 0, &none, &none).unwrap(), Some(d.join("a-2.jpg")));
+        assert_eq!(output_file(&d, "a", "jpg", 1, &none, &none).unwrap(), Some(first.clone()));
+        assert_eq!(output_file(&d, "a", "jpg", 2, &none, &none).unwrap(), None);
+        // Replace: not what this print has just made, not a file among the photos, not one with edits.
+        let mine = HashSet::from([first.clone()]);
+        assert_eq!(output_file(&d, "a", "jpg", 1, &none, &mine).unwrap(), Some(d.join("a-3.jpg")));
+        let from = HashSet::from([d.canonicalize().unwrap()]);
+        assert_eq!(output_file(&d, "a", "jpg", 1, &from, &none).unwrap(), Some(d.join("a-4.jpg")));
+        std::fs::write(crate::sidecar(&first), "{}").unwrap();
+        assert_eq!(output_file(&d, "a", "jpg", 1, &none, &none).unwrap(), Some(d.join("a-5.jpg")));
+        assert_eq!(std::fs::read(&first).unwrap(), b"print");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_print_goes_on_after_a_bad_frame_and_skips_what_is_there() {
+        let (src, out) = (dir("run-src"), dir("run-out"));
+        for n in ["a.png", "c.png"] {
+            photo(&src.join(n));
+        }
+        std::fs::write(src.join("b.png"), "not a picture").unwrap();
+        let files: Vec<(usize, PathBuf)> = ["a.png", "b.png", "c.png"].iter().enumerate().map(|(i, n)| (i + 1, src.join(n))).collect();
+        let small = ExportOpts { long_edge: 30, ..jpg() };
+        let mut plan = Plan { files, tree: None, place: Place::Folder(out.clone()), outs: vec![(String::new(), jpg()), ("Small".into(), small)], taken: 0, live: None };
+        let go = |plan: &Plan| {
+            let st = JobState::new("Printing", "Printed", "file", 0, out.clone());
+            run(plan, &st, &|| {}).unwrap();
+            *st.end.lock().unwrap() = Some(Ok(()));
+            (st.done.load(Relaxed), st.skipped.load(Relaxed), st.failed.lock().unwrap().iter().map(|f| f.0).collect::<Vec<_>>())
+        };
+        assert_eq!(go(&plan), (6, 0, vec![2, 2]));
+        assert_eq!(image::image_dimensions(out.join("a.jpg")).unwrap(), (60, 40));
+        assert_eq!(image::image_dimensions(out.join("Small/c.jpg")).unwrap(), (30, 20));
+        assert!(!out.join("b.jpg").exists(), "a failed frame leaves no empty file");
+        // Again, leaving out what is there: only the bad one is tried.
+        plan.taken = 2;
+        std::fs::remove_file(out.join("Small/c.jpg")).unwrap();
+        assert_eq!(go(&plan), (6, 3, vec![2, 2]), "a.jpg twice and c.jpg are there, Small/c.jpg is made again");
+        assert!(out.join("Small/c.jpg").exists() && !out.join("c-2.jpg").exists());
+        // With numbers, nothing is overwritten.
+        plan.taken = 0;
+        go(&plan);
+        assert!(out.join("a-2.jpg").exists() && out.join("Small/a-2.jpg").exists());
+        // Stop before the first: nothing more is made.
+        let st = JobState::new("Printing", "Printed", "file", 0, out.clone());
+        st.stop.store(true, Relaxed);
+        run(&plan, &st, &|| {}).unwrap();
+        assert!(!out.join("a-3.jpg").exists());
+        std::fs::remove_dir_all(&src).unwrap();
+        std::fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn beside_puts_prints_in_a_folder_by_each_photo_and_leaves_them_out_next_time() {
+        let src = dir("beside");
+        std::fs::create_dir_all(src.join("day 2")).unwrap();
+        photo(&src.join("a.png"));
+        photo(&src.join("day 2/b.png"));
+        let plan = Plan { files: vec![], tree: Some(src.clone()), place: Place::Beside, outs: vec![(String::new(), jpg())], taken: 0, live: None };
+        for made in ["a.jpg", "a-2.jpg"] {
+            let st = JobState::new("Printing", "Printed", "frame", 0, src.clone());
+            run(&plan, &st, &|| {}).unwrap();
+            assert_eq!(st.total.load(Relaxed), 2, "earlier prints are not printed");
+            assert!(src.join(BESIDE).join(made).exists());
+        }
+        assert!(src.join("day 2").join(BESIDE).join("b.jpg").exists());
+        std::fs::remove_dir_all(&src).unwrap();
+    }
+
+    #[test]
+    fn the_size_shown_is_the_size_made() {
+        let img = Rgb32FImage::from_pixel(300, 200, image::Rgb([0.4, 0.3, 0.2]));
+        let plain = Params::default();
+        let cropped = Params { crop: [0.1, 0.2, 0.05, 0.0], ..Params::default() };
+        let turned = Params { rot90: 1, crop: [0.0, 0.1, 0.0, 0.0], ..Params::default() };
+        let mut framed = Params::default();
+        framed.border.width = 6.0;
+        let sizes = [
+            jpg(),
+            ExportOpts { long_edge: 120, ..jpg() },
+            ExportOpts { long_edge: 9000, ..jpg() },
+            ExportOpts { short_edge: 90, ..jpg() },
+            ExportOpts { megapixels: 0.02, ..jpg() },
+            ExportOpts { print: [4.0, 6.0, 50.0], ..jpg() },
+            ExportOpts { print: [4.0, 6.0, 50.0], print_fill: true, ..jpg() },
+            ExportOpts { canvas: [108, 135], ..jpg() },
+        ];
+        for (i, p) in [plain, cropped, turned, framed].iter().enumerate() {
+            for (k, o) in sizes.iter().enumerate() {
+                let (w, h) = print_size((300, 200), p, o);
+                let (rw, rh) = crate::render_export(&img, p, o).dimensions();
+                assert!(w.abs_diff(rw) <= 1 && h.abs_diff(rh) <= 1, "photo {i}, size {k}: says {w} × {h}, is {rw} × {rh}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_jpeg_size_shown_is_close() {
+        // Smooth sky above, noisy ground below: the part that decides the size is not everywhere.
+        let mut seed = 7u32;
+        let img = Rgb32FImage::from_fn(2600, 1700, |x, y| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let n = if y > 900 { (seed >> 16) as f32 / 65536.0 * 0.2 } else { 0.0 };
+            image::Rgb([0.2 + n, 0.3 + n + x as f32 / 9000.0, 0.5 - n])
+        });
+        let preview = load::fit(&img, 1400);
+        for (p, o) in [
+            (Params::default(), ExportOpts { quality: 90, ..jpg() }),
+            (Params { crop: [0.0, 0.05, 0.03, 0.0], ..Params::default() }, ExportOpts { quality: 60, long_edge: 2300, ..jpg() }),
+            (Params::default(), ExportOpts { quality: 80, long_edge: 1200, ..jpg() }),
+        ] {
+            let bytes = |i: &image::RgbImage| crate::jpeg::encode(i.as_raw(), i.width(), i.height(), 3, o.quality, None).unwrap().len() as f64;
+            let real = bytes(&output::rgb8(&crate::render_export(&img, &p, &o)));
+            let (px, times) = weigh(&img, &preview, &p, &o).unwrap();
+            let said = bytes(&px) * times;
+            assert!((said / real - 1.0).abs() < 0.2, "says {said}, is {real}");
+        }
+    }
+
+    #[test]
+    fn what_a_job_says() {
+        let st = JobState::new("Printing", "Printed", "frame", 12, PathBuf::from("/x/out"));
+        assert_eq!(st.line().0, "Printing 12 frames next…");
+        *st.started.lock().unwrap() = Some(Instant::now());
+        st.done.store(3, Relaxed);
+        assert_eq!(st.line(), ("Printing 4 of 12 frames…".into(), false));
+        st.fail(2, Path::new("b.jpg"), "why".into());
+        assert_eq!(st.line(), ("Printing 4 of 12 frames, 1 failed…".into(), true));
+        st.done.store(12, Relaxed);
+        *st.end.lock().unwrap() = Some(Ok(()));
+        assert_eq!(st.line(), ("Printed 11 frames to out, 1 failed".into(), true));
+        st.done.store(5, Relaxed);
+        st.stop.store(true, Relaxed);
+        assert_eq!(st.line().0, "Printed 4 frames to out, 1 failed. Stopped with 7 left");
+        *st.end.lock().unwrap() = Some(Err("the disk is full".into()));
+        st.stop.store(false, Relaxed);
+        assert_eq!(st.line(), ("Printing failed: the disk is full".into(), true));
+    }
+
+    #[test]
+    fn names_and_words() {
+        assert_eq!(unknown_token("{name}-{n}"), None);
+        assert_eq!(unknown_token("{name}-{nmae}").as_deref(), Some("{nmae}"));
+        assert_eq!(unknown_token("a { b"), None);
+        assert_eq!(file_size(1_400_000), "1.4 MB");
+        let p = short_path("/a/very/long/way/down/to/the/folder", 20);
+        assert!(p.chars().count() == 20 && p.starts_with("/a/") && p.ends_with("folder"), "{p}");
+        let d = dir("save-as");
+        let me = d.join("me.jpg");
+        std::fs::write(&me, "x").unwrap();
+        assert_eq!(save_target(&d.join("Roll 1.5"), &me, "jpg").unwrap(), d.join("Roll 1.5.jpg"));
+        assert_eq!(save_target(&d.join("a.png"), &me, "jpg").unwrap(), d.join("a.jpg"));
+        assert_eq!(save_target(&d.join("a.JPEG"), &me, "jpg").unwrap(), d.join("a.JPEG"));
+        assert!(save_target(&me, &me, "jpg").is_err(), "never over the photo itself");
+        assert!(save_target(&d.join("me"), &me, "jpg").is_err(), "a name the file dialog never asked about");
+        assert!(save_target(&me, &d.join("me.jpg.copy2"), "jpg").is_err(), "a virtual copy is the same photo");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn older_and_half_settings_still_load() {
+        let p: PrintPrefs = serde_json::from_str(r#"{"dir":"/x","later":1}"#).unwrap();
+        assert!(p.dir == "/x" && p.taken == 0 && !p.used);
+        let old = r#"[{"name":"Web","ext":"jpg","opts":{"long_edge":2048,"quality":80}}]"#;
+        let v: Vec<ExportPreset> = serde_json::from_str(old).unwrap();
+        assert!(v[0].opts.long_edge == 2048 && v[0].opts.megapixels == 0.0);
+    }
 }

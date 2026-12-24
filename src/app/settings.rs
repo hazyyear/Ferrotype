@@ -27,7 +27,13 @@ impl Default for Prefs {
 
 impl Prefs {
     pub(super) fn load() -> Self {
-        let mut p: Prefs = crate::keys::dirs_config().and_then(|d| std::fs::read_to_string(d.join("settings.json")).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        Self::read(&crate::keys::dirs_config().and_then(|d| std::fs::read_to_string(d.join("settings.json")).ok()).unwrap_or_default())
+    }
+
+    /// Settings from the file's text: a setting it lacks (or a file that can't be read) gives the usual one, and a
+    /// value out of range is brought back into it, so a slip in the file can't leave the interface unusable.
+    fn read(text: &str) -> Self {
+        let mut p: Prefs = serde_json::from_str(text).unwrap_or_default();
         p.scale = if p.scale.is_finite() { p.scale.clamp(0.8, 2.0) } else { 1.0 };
         p.thumbs_gb = p.thumbs_gb.clamp(1, 100);
         p
@@ -348,5 +354,20 @@ impl App {
             }
             None => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Prefs;
+
+    #[test]
+    fn odd_settings_files_leave_a_usable_app() {
+        let usual = Prefs::default();
+        for t in ["", "{}", "[1", r#"{"scale":"big"}"#] {
+            assert!(Prefs::read(t) == usual, "{t}");
+        }
+        let p = Prefs::read(r#"{"scale":40,"thumbs_gb":0,"gpu_off":true,"later":1}"#);
+        assert!(p.scale == 2.0 && p.thumbs_gb == 1 && p.gpu_off);
     }
 }
