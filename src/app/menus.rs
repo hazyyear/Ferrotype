@@ -1135,7 +1135,7 @@ impl App {
         let (title, text, verb) = match c {
             Cmd::MoveRejects => {
                 let n = self.reject_count();
-                (format!("Move {}?", plural(n, "reject", "rejects")), "They go into a _rejects folder inside this roll's, with their settings. Nothing is deleted, but they leave the roll.".to_string(), format!("Move {n}"))
+                (format!("Move {}?", plural(n, "reject", "rejects")), "They go into a _rejects folder inside this roll's folder, with their settings. Nothing is deleted, but they leave the roll.".to_string(), format!("Move {n}"))
             }
             Cmd::VirtualCopy if on.len() > 20 => (format!("Make {} virtual copies?", on.len()), "Each is a second set of edits for the same photo. The photo files aren't copied.".into(), format!("Make {}", on.len())),
             Cmd::RemoveCopy if on.len() > 1 => (format!("Remove {}?", plural(on.len(), "virtual copy", "virtual copies")), "The edits made on them are lost. The photos themselves stay as they are.".into(), "Remove".into()),
