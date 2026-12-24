@@ -7,6 +7,13 @@ on:
   push:
     branches: [main]
 
+# A new push to a pull request stops the run of the push before it. Two macOS jobs start for every push, and few run
+# at once: GitHub cancels one that finds no machine within 15 minutes ("The job was not acquired by Runner of type
+# hosted", with no steps in its log). Nothing here failed then: run that job again.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   # Runners have no GPU; the GPU-vs-CPU comparison test needs one.
@@ -19,6 +26,8 @@ jobs:
       matrix:
         os: [ubuntu-22.04, windows-latest, macos-15]
     runs-on: ${{ matrix.os }}
+    # A test that hangs would otherwise hold its machine for six hours.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

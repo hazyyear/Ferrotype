@@ -12,6 +12,11 @@ on:
         description: "Commit or branch to compare against"
         default: main
 
+# As in ci.yml: only the newest push to a pull request is worth a macOS machine.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   FERROTYPE_GPU: "off"
