@@ -204,6 +204,8 @@ struct Live {
 struct Plan {
     /// The photos with their numbers in the batch (for {n}).
     files: Vec<(usize, PathBuf)>,
+    /// Those whose flag wasn't read yet when this began (a roll just opened): the rejects among them stay out too.
+    unsure: HashSet<PathBuf>,
     /// Print this folder and its subfolders instead, keeping the folder tree.
     tree: Option<PathBuf>,
     place: Place,
@@ -242,7 +244,7 @@ fn run(plan: &Plan, st: &JobState, tick: &dyn Fn()) -> Result<(), String> {
                 .filter(|(rel, f)| !rel.components().any(|c| c.as_os_str() == BESIDE) && read_params(f).is_none_or(|p| p.flag >= 0)).enumerate()
                 .map(|(i, (rel, f))| (i + 1, if matches!(plan.place, Place::Folder(_)) { base(&f).join(rel) } else { base(&f) }, f)).collect()
         }
-        None => plan.files.iter().map(|(n, f)| (*n, plan.place.dir(f), f.clone())).collect(),
+        None => plan.files.iter().filter(|(_, f)| !plan.unsure.contains(f) || read_params(f).is_none_or(|p| p.flag >= 0)).map(|(n, f)| (*n, plan.place.dir(f), f.clone())).collect(),
     };
     st.total.store(jobs.len() * plan.outs.len(), Relaxed);
     tick();
@@ -510,8 +512,9 @@ impl App {
         self.print.prefs.save();
         self.export.save();
         self.export_sel.clear();
+        let unsure = files.iter().filter(|f| all && !self.meta.contains_key(*f)).cloned().collect();
         let files = files.into_iter().enumerate().map(|(i, f)| (i + 1, f)).collect();
-        self.queue_print(ctx, Plan { files, tree, place, outs, taken: self.print.prefs.taken, live });
+        self.queue_print(ctx, Plan { files, unsure, tree, place, outs, taken: self.print.prefs.taken, live });
     }
 
     fn queue_print(&mut self, ctx: &egui::Context, plan: Plan) {
@@ -1318,10 +1321,10 @@ impl App {
                     match v.iter_mut().find(|(r, _)| *r == rel) { Some((_, g)) => g.push((n, f)), None => v.push((rel, vec![(n, f)])) }
                     v
                 }) {
-                    self.queue_print(ctx, Plan { files: group, tree: None, place: Place::Folder(d.join(rel)), outs: p.outs.clone(), taken: p.taken, live: live.clone() });
+                    self.queue_print(ctx, Plan { files: group, unsure: Default::default(), tree: None, place: Place::Folder(d.join(rel)), outs: p.outs.clone(), taken: p.taken, live: live.clone() });
                 }
             } else {
-                self.queue_print(ctx, Plan { files, tree: None, place: p.place.clone(), outs: p.outs.clone(), taken: p.taken, live });
+                self.queue_print(ctx, Plan { files, unsure: Default::default(), tree: None, place: p.place.clone(), outs: p.outs.clone(), taken: p.taken, live });
             }
             self.print.why = None;
         }
@@ -1620,7 +1623,7 @@ mod tests {
         std::fs::write(src.join("b.png"), "not a picture").unwrap();
         let files: Vec<(usize, PathBuf)> = ["a.png", "b.png", "c.png"].iter().enumerate().map(|(i, n)| (i + 1, src.join(n))).collect();
         let small = ExportOpts { long_edge: 30, ..jpg() };
-        let mut plan = Plan { files, tree: None, place: Place::Folder(out.clone()), outs: vec![(String::new(), jpg()), ("Small".into(), small)], taken: 0, live: None };
+        let mut plan = Plan { files, unsure: Default::default(), tree: None, place: Place::Folder(out.clone()), outs: vec![(String::new(), jpg()), ("Small".into(), small)], taken: 0, live: None };
         let go = |plan: &Plan| {
             let st = JobState::new("Printing", "Printed", "file", 0, out.clone());
             run(plan, &st, &|| {}).unwrap();
@@ -1640,11 +1643,16 @@ mod tests {
         plan.taken = 0;
         go(&plan);
         assert!(out.join("a-2.jpg").exists() && out.join("Small/a-2.jpg").exists());
+        // A reject whose flag hadn't been read when Print was pressed stays out.
+        write_params(&src.join("c.png"), &Params { flag: -1, ..Default::default() }).unwrap();
+        plan.unsure = plan.files.iter().map(|f| f.1.clone()).collect();
+        assert_eq!(go(&plan), (4, 0, vec![2, 2]));
+        assert!(out.join("a-3.jpg").exists() && !out.join("c-3.jpg").exists());
         // Stop before the first: nothing more is made.
         let st = JobState::new("Printing", "Printed", "file", 0, out.clone());
         st.stop.store(true, Relaxed);
         run(&plan, &st, &|| {}).unwrap();
-        assert!(!out.join("a-3.jpg").exists());
+        assert!(!out.join("a-4.jpg").exists());
         std::fs::remove_dir_all(&src).unwrap();
         std::fs::remove_dir_all(&out).unwrap();
     }
@@ -1655,7 +1663,7 @@ mod tests {
         std::fs::create_dir_all(src.join("day 2")).unwrap();
         photo(&src.join("a.png"));
         photo(&src.join("day 2/b.png"));
-        let plan = Plan { files: vec![], tree: Some(src.clone()), place: Place::Beside, outs: vec![(String::new(), jpg())], taken: 0, live: None };
+        let plan = Plan { files: vec![], unsure: Default::default(), tree: Some(src.clone()), place: Place::Beside, outs: vec![(String::new(), jpg())], taken: 0, live: None };
         for made in ["a.jpg", "a-2.jpg"] {
             let st = JobState::new("Printing", "Printed", "frame", 0, src.clone());
             run(&plan, &st, &|| {}).unwrap();
