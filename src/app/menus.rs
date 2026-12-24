@@ -634,7 +634,8 @@ impl App {
             Cmd::Zoom | Cmd::ZoomIn | Cmd::ZoomOut | Cmd::ZoomFit | Cmd::ZoomFill => no(!one_open || self.photo.is_none(), EDITING).or_else(|| no(self.darkroom_view() != 0, "Close the darkroom view first")),
             Cmd::Sort(_) | Cmd::SortTurn => no(self.files.is_empty(), FIRST),
             Cmd::ClearFilters => no(!self.filters_on(), "No filter is on"),
-            Cmd::Tree => no(self.folder.is_none(), FIRST).or_else(|| no(self.subdirs.is_empty(), "This folder has no folders in it")),
+            Cmd::Tree if self.tree_of().is_some() => None,
+            Cmd::Tree => no(self.folder.is_none(), FIRST).or_else(|| no(!self.has_folders(), "This folder has no other folders in it")),
             Cmd::CropGuide | Cmd::CropTurn => no(self.tool != Tool::Crop || self.module != Module::Develop, "Choose the Crop tool first"),
             Cmd::All => no(self.module != Module::Library && !self.on_sheet(), "Only in the Library").or_else(|| no(self.files.is_empty(), FIRST)),
             Cmd::Nothing => no(self.module != Module::Library && !self.on_sheet(), "Only in the Library").or_else(|| no(on.len() < 2, "Only one frame is selected")),
@@ -666,6 +667,7 @@ impl App {
             Cmd::ZoomFit => Some((!self.browsing() || self.module == Module::Cull) && self.eye().is_none()),
             Cmd::ZoomFill => Some(self.eye().is_some_and(|e| e.fill)),
             Cmd::Sort(s) => Some(self.lib.prefs.sort == s),
+            Cmd::Tree => Some(self.tree_of().is_some()),
             Cmd::ShowMask => Some(self.mask_ui.overlay_on()),
             Cmd::Clipping => Some(self.clip_view),
             Cmd::Scope(k) => Some(self.scope == k),
@@ -1371,7 +1373,13 @@ impl App {
             Cmd::Sort(s) => self.sort_by(s, false),
             Cmd::SortTurn => self.sort_by(self.lib.prefs.sort, !self.lib.prefs.reversed),
             Cmd::ClearFilters => self.clear_filters(),
-            Cmd::Tree => self.open_tree(ctx),
+            Cmd::Tree => match self.tree_of().cloned() {
+                Some(d) => {
+                    self.status.clear();
+                    self.open_path(ctx, &d);
+                }
+                None => self.open_tree(ctx),
+            },
             Cmd::Clipping => self.clip_view = !self.clip_view,
             Cmd::Scope(k) => self.scope = k,
             Cmd::Compare | Cmd::FocusCheck => {
@@ -1464,6 +1472,7 @@ impl App {
 
     fn open_roll(&mut self, ctx: &egui::Context, d: &Path) {
         self.commit();
+        self.status.clear();
         self.open_path(ctx, d);
         // Develop would go on showing a frame of the roll before.
         if matches!(self.module, Module::Develop | Module::Negative) {
