@@ -1458,7 +1458,7 @@ impl App {
                 // Keep the damaged-edits warning from `select` visible: the size alone used to replace it
                 // the moment the photo opened.
                 self.status = if self.disk.damaged {
-                    format!("{} × {}. This photo's edits file was damaged, so it starts fresh. The old file is kept as .damaged", full.width(), full.height())
+                    "This photo's edits file was damaged, so it starts fresh. The old file is kept as .damaged".into()
                 } else if short {
                     "File cut short, so part of the picture is missing".into()
                 } else {

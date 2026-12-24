@@ -654,9 +654,14 @@ pub fn write_export(full: &Rgb32FImage, p: &Params, o: &ExportOpts, out: &Path, 
         if r.is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
-        return r;
+        return r.map_err(full_disk);
     }
-    write_export_to(full, p, o, out, src)
+    write_export_to(full, p, o, out, src).map_err(full_disk)
+}
+
+/// The writers' errors come as text: say the one that happens in words.
+fn full_disk(e: String) -> String {
+    if e.contains("(os error 28)") || cfg!(windows) && e.contains("(os error 112)") { "the disk is full".into() } else { e }
 }
 
 fn write_export_to(full: &Rgb32FImage, p: &Params, o: &ExportOpts, out: &Path, src: &Path) -> Result<(), String> {
