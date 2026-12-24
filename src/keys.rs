@@ -1,6 +1,6 @@
 //! Customisable single-key shortcuts, saved to the config folder. Ctrl/Cmd shortcuts (undo, copy…) stay fixed: see
 //! `CHORDS` in `app/menus.rs`, which also names what each id does, so menus and shortcuts say the same.
-use eframe::egui::{InputState, Key};
+use eframe::egui::Key;
 use std::collections::HashMap;
 
 /// (id, default key), in the order the shortcuts dialog lists them. A key is an egui key name, optionally prefixed
@@ -181,13 +181,6 @@ impl Keymap {
 
     pub fn is_default(&self) -> bool {
         self.map == Keymap::defaults().map
-    }
-
-    pub fn pressed(&self, i: &InputState, id: &str) -> bool {
-        let Some((shift, key)) = parse(self.key(id)) else { return false };
-        // The modifiers of the key event itself: by the end of the frame Shift may already be released.
-        i.events.iter().any(|e| matches!(e, eframe::egui::Event::Key { key: k, pressed: true, modifiers: m, .. }
-            if *k == key && m.shift == shift && !m.command && !m.alt))
     }
 }
 

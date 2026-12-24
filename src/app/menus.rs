@@ -1911,16 +1911,19 @@ impl App {
         // The fixed shortcuts. While you type in a field, only the ones a text field has no use for.
         let typing = ctx.egui_wants_keyboard_input();
         let own = |c: &Cmd| matches!(c, Cmd::OpenRoll | Cmd::Import | Cmd::Print | Cmd::PrintAgain | Cmd::Find | Cmd::Settings | Cmd::Quit | Cmd::FullScreen);
+        // And the keys you can choose. All in the order they were typed: several can land in one slow frame, and Undo
+        // before the mark it was for took back another one.
+        let keyed: Vec<((Key, bool), Cmd)> = if typing { vec![] } else { KEYED.iter().filter_map(|(id, c)| Some((self.key_of(id)?, *c))).collect() };
         let mut hit: Vec<Cmd> = ctx.input(|i| i.events.iter().filter_map(|e| match e {
-            egui::Event::Key { key, pressed: true, repeat, modifiers, .. } => CHORDS.iter().find(|(c, held, k)| {
-                k == key && held.matches(modifiers) && !matches!(c, Cmd::Copy | Cmd::Paste)
+            egui::Event::Key { key, pressed: true, repeat, modifiers: m, .. } => Some(CHORDS.iter().find(|(c, held, k)| {
+                k == key && held.matches(m) && !matches!(c, Cmd::Copy | Cmd::Paste)
                     // Held down, a key repeats: only stepping should.
                     && (!repeat || matches!(c, Cmd::Undo | Cmd::Redo | Cmd::Next | Cmd::Prev))
                     // A key of your own (F2, set before it renamed) comes first.
                     && (*held != Held::None || keys::ACTIONS.iter().all(|(id, _)| self.keymap.key(id) != k.name()))
-            }).map(|c| c.0),
+            }).map(|c| c.0).into_iter().chain(keyed.iter().filter(|k| k.0 == (*key, m.shift) && !m.command && !m.alt).map(|k| k.1))),
             _ => None,
-        }).filter(|c| !typing || own(c)).collect());
+        }).flatten().filter(|c| !typing || own(c)).collect());
         if typing {
             for c in hit {
                 // A caption half typed is saved before its frame is printed or left.
@@ -1930,7 +1933,6 @@ impl App {
             }
             return;
         }
-        hit.extend(ctx.input(|i| KEYED.iter().filter(|(id, _)| self.keymap.pressed(i, id)).map(|(_, c)| *c).collect::<Vec<_>>()));
         let (esc, enter, help) = ctx.input(|i| (i.key_pressed(Key::Escape), i.key_pressed(Key::Enter), i.events.iter().any(|e| matches!(e, egui::Event::Text(t) if t == "?"))));
         if help && !hit.contains(&Cmd::Keys) {
             hit.push(Cmd::Keys);
@@ -2626,6 +2628,21 @@ mod tests {
         (app.current, app.module) = (Some(files[0].clone()), Module::Develop);
         app.open_roll(&egui::Context::default(), &empty);
         assert!(app.module == Module::Library && app.folder.as_ref() == Some(&empty));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn keys_typed_in_one_slow_frame_act_in_order() {
+        let (mut app, files, d) = roll("in-order", 2);
+        app.lib_sel = Some(files[0].clone());
+        app.mark(files[..1].to_vec(), Some(1), None, None);
+        let press = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+        let undo = || press(Key::Z, egui::Modifiers::CTRL | egui::Modifiers::COMMAND);
+        let events = vec![press(Key::A, egui::Modifiers::CTRL | egui::Modifiers::COMMAND), press(Key::Num3, egui::Modifiers::NONE), undo(), press(Key::Num4, egui::Modifiers::NONE), press(Key::P, egui::Modifiers::NONE), undo()];
+        let _ = egui::Context::default().run_ui(egui::RawInput { events, ..Default::default() }, |ui| app.shortcuts(ui.ctx()));
+        app.settle();
+        let got: Vec<_> = files.iter().map(|f| params_for(f)).map(|p| (p.rating, p.flag)).collect();
+        assert_eq!(got, [(4, 0), (4, 0)]);
         let _ = std::fs::remove_dir_all(d);
     }
 
