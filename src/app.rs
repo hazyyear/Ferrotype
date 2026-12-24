@@ -5454,7 +5454,8 @@ impl eframe::App for App {
             self.thumb_due = false;
         }
         if let Some(f) = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf())) {
-            self.open_path(&ctx, &f);
+            // A photo opens where you are; a folder is a new roll.
+            if load::is_supported(&f) && f.is_file() { self.open_path(&ctx, &f) } else { self.open_roll(&ctx, &f) }
         }
         let side = |fill| egui::Frame::new().fill(fill).stroke(Stroke::new(1.0, BORDER));
         let pad = |fill, x: i8, y: i8| egui::Frame::new().fill(fill).inner_margin(egui::Margin::symmetric(x, y));

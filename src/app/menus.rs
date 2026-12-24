@@ -1479,7 +1479,8 @@ impl App {
         }
     }
 
-    fn open_roll(&mut self, ctx: &egui::Context, d: &Path) {
+    /// Open a folder, wherever it was chosen.
+    pub(super) fn open_roll(&mut self, ctx: &egui::Context, d: &Path) {
         self.commit();
         self.status.clear();
         self.open_path(ctx, d);
@@ -2581,6 +2582,18 @@ mod tests {
         app.undo_or_redo(false);
         app.settle();
         assert_eq!((app.params.exposure, params_for(&files[1]).rating), (1.0, 0));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_folder_opened_from_develop_shows_its_photos() {
+        // (Empty, so it isn't added to the folders opened lately.)
+        let (mut app, files, d) = roll("dropped", 1);
+        let empty = d.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        (app.current, app.module) = (Some(files[0].clone()), Module::Develop);
+        app.open_roll(&egui::Context::default(), &empty);
+        assert!(app.module == Module::Library && app.folder.as_ref() == Some(&empty));
         let _ = std::fs::remove_dir_all(d);
     }
 
