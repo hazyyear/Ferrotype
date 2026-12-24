@@ -1460,7 +1460,7 @@ impl App {
                 self.status = if self.disk.damaged {
                     format!("{} × {}. This photo's edits file was damaged, so it starts fresh. The old file is kept as .damaged", full.width(), full.height())
                 } else if short {
-                    format!("{} × {}. This file is cut short, so part of the picture is missing", full.width(), full.height())
+                    "File cut short, so part of the picture is missing".into()
                 } else {
                     format!("{} × {}", full.width(), full.height())
                 };
@@ -1474,6 +1474,8 @@ impl App {
             Err(e) => {
                 self.status = format!("Could not open: {e}");
                 self.open_error = Some(e);
+                // Or the spinner went on for ever where the last photo's picture was.
+                self.tex = None;
             }
         }
     }

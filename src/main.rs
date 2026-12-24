@@ -268,6 +268,9 @@ fn write_sidecar(path: &Path, p: &Params, durable: bool) -> std::io::Result<()> 
         },
         // Can't tell what's there (locked by a sync client, a share gone offline): don't write over it.
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        // A card or share that went away can leave an empty folder in its place: edits written there would be out
+        // of reach once it is back.
+        Err(_) if matches!(load::copy_of(path).as_deref().unwrap_or(path).try_exists(), Ok(false)) => return Err(std::io::Error::other("the photo isn't there any more")),
         Err(_) => {}
     }
     // The XMP first: what it says afterwards is noted in the sidecar (`xmp_seen`).
@@ -1400,6 +1403,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ferrotype-pair-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (raw, jpg) = (dir.join("P.NEF"), dir.join("P.JPG"));
+        std::fs::write(&raw, "photo").unwrap();
+        std::fs::write(&jpg, "photo").unwrap();
         write_params(&raw, &Params { rating: 4, ..Default::default() }).unwrap();
         write_params(&jpg, &Params { flag: -1, ..Default::default() }).unwrap();
         let back = read_params(&raw).unwrap();
@@ -1458,7 +1463,7 @@ mod tests {
         let dest = dir.join("_rejects");
         std::fs::create_dir_all(&dest).unwrap();
         // A frame left behind when its photo was dragged back out of _rejects by hand.
-        write_params(&dest.join("a.tif.copy2"), &Params { rating: 1, ..Default::default() }).unwrap();
+        std::fs::write(sidecar(&dest.join("a.tif.copy2")), r#"{"rating": 1}"#).unwrap();
         std::fs::write(dir.join("a.tif"), "a").unwrap();
         for k in [2, 3] {
             write_params(&dir.join(format!("a.tif.copy{k}")), &Params { rating: k, ..Default::default() }).unwrap();
@@ -1475,6 +1480,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ferrotype-sc-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let photo = dir.join("a.NEF");
+        std::fs::write(&photo, "photo").unwrap();
         let p = Params { exposure: 1.25, ..Default::default() };
         write_params(&photo, &p).unwrap();
         assert!(read_params(&photo) == Some(p));
@@ -1809,6 +1815,7 @@ mod save_tests {
         let d = dir("xmp");
         let (raw, xmp) = (d.join("A.NEF"), d.join("A.xmp"));
         let stars = |n: u8| format!(r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="r"><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:crs="c" xmp:Rating="{n}" crs:Exposure2012="+1.00"/></rdf:RDF></x:xmpmeta>"#);
+        std::fs::write(&raw, "photo").unwrap();
         std::fs::write(&xmp, stars(2)).unwrap();
         let mut p = read_params(&raw).unwrap();
         assert_eq!((p.rating, p.exposure), (2, 1.0));
@@ -1826,6 +1833,7 @@ mod save_tests {
         write_params(&raw, &p).unwrap();
         assert_eq!((xmp::Meta::read(&std::fs::read_to_string(&xmp).unwrap()).rating, read_params(&raw).unwrap().rating), (1, 1));
         // A JPEG has no XMP beside it, and none is noted.
+        std::fs::write(d.join("B.jpg"), "photo").unwrap();
         write_params(&d.join("B.jpg"), &p).unwrap();
         assert!(!std::fs::read_to_string(sidecar(&d.join("B.jpg"))).unwrap().contains("xmp_seen"));
         std::fs::remove_dir_all(&d).unwrap();
@@ -1835,6 +1843,7 @@ mod save_tests {
     fn a_star_that_cannot_reach_a_latin1_xmp_still_sticks() {
         let d = dir("latin");
         let raw = d.join("C.NEF");
+        std::fs::write(&raw, "photo").unwrap();
         std::fs::write(d.join("C.xmp"), b"<x:xmpmeta><rdf:RDF><rdf:Description xmp:Rating=\"2\"><dc:subject><rdf:Bag><rdf:li>caf\xe9</rdf:li></rdf:Bag></dc:subject></rdf:Description></rdf:RDF></x:xmpmeta>").unwrap();
         let mut p = read_params(&raw).unwrap();
         p.rating = 4;
@@ -1875,6 +1884,7 @@ mod save_tests {
     fn a_linked_edits_file_stays_a_link() {
         let d = dir("link");
         let photo = d.join("L.jpg");
+        std::fs::write(&photo, "photo").unwrap();
         std::fs::write(d.join("elsewhere.json"), "{}").unwrap();
         #[cfg(unix)]
         {
@@ -1885,6 +1895,7 @@ mod save_tests {
         }
         // A name so long that only the edits file's own just fits.
         let long = d.join(format!("{}.jpg", "n".repeat(255 - ".jpg.ferrotype.json".len())));
+        std::fs::write(&long, "photo").unwrap();
         write_params(&long, &Params { rating: 2, ..Default::default() }).unwrap();
         assert_eq!(params_for(&long).rating, 2);
         std::fs::remove_dir_all(&d).unwrap();
@@ -1894,6 +1905,7 @@ mod save_tests {
     fn edits_changed_by_another_window_are_kept_as_a_snapshot() {
         let d = dir("clash");
         let photo = d.join("W.jpg");
+        std::fs::write(&photo, "photo").unwrap();
         write_params(&photo, &Params { exposure: 1.0, ..Default::default() }).unwrap();
         let (mine, _) = open_params(&photo);
         // Another window (or a sync service) writes the file.
@@ -1913,6 +1925,7 @@ mod save_tests {
     fn the_saver_keeps_the_newest_edits_until_they_are_on_disk() {
         let d = dir("saver");
         let photo = d.join("S.jpg");
+        std::fs::write(&photo, "photo").unwrap();
         let p = |e: f32| Params { exposure: e, ..Default::default() };
         // Many quick saves: whatever is on disk by now, reading gives the newest, and that is what ends up there.
         for i in 0..200 {
@@ -1929,8 +1942,14 @@ mod save_tests {
         saver::save(&photo, &p(3.0));
         saver::settle(&photo);
         let (left, why) = saver::unsaved();
-        assert!(left.contains(&photo) && why.is_some_and(|w| w.contains("gone")));
+        assert!(left.contains(&photo) && why.is_some_and(|w| w.contains("isn't there")));
         assert_eq!(read_params(&photo).unwrap().exposure, 3.0, "still the photo's edits");
+        // The empty folder some systems leave where a card was mounted must not get them.
+        std::fs::create_dir(&d).unwrap();
+        saver::retry_now();
+        saver::settle(&photo);
+        assert!(saver::held(&photo).is_some() && !sidecar(&photo).exists());
+        std::fs::remove_dir(&d).unwrap();
         std::fs::rename(&away, &d).unwrap();
         saver::retry_now();
         saver::settle(&photo);
@@ -1950,6 +1969,7 @@ mod save_tests {
         saver::pause(&d);
         saver::save(&photo, &p(2.5));
         let new = d.join("roll-001.jpg");
+        std::fs::rename(&photo, &new).unwrap();
         std::fs::rename(sidecar(&photo), sidecar(&new)).unwrap_or(());
         saver::renamed(|f| (f == photo).then(|| new.clone()));
         saver::settle(&new);
