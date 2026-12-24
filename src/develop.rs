@@ -860,14 +860,13 @@ fn stroke_dist(pts: &[[f32; 2]], x: f32, y: f32) -> (f32, usize) {
 
 /// Replace each spot or stroke with texture from its source (turned by its angle), feathered in. Healing also
 /// matches the source to the colour around each part of the stroke; cloning copies it unchanged.
-/// `full` is the whole output's size and `off` where this image sits in it (they differ only for 1:1 zoom).
-fn heal(img: &mut Rgb32FImage, p: &Params, full: (usize, usize), off: (f32, f32)) {
+/// `frame` is the uncropped photo's size and `off` where this image starts in it.
+fn heal(img: &mut Rgb32FImage, p: &Params, frame: (u32, u32), off: (u32, u32)) {
     if p.spots.is_empty() {
         return;
     }
     let (w, h) = img.dimensions();
-    let (fw, fh, ox, oy) = frame_of(p, full.0, full.1);
-    let (ox, oy) = (ox + off.0, oy + off.1);
+    let (fw, fh, ox, oy) = (frame.0 as f32, frame.1 as f32, off.0 as f32, off.1 as f32);
     let src = img.clone();
     let to_px = |s: &Spot| -> (Vec<[f32; 2]>, f32) { (s.points().map(|q| [q[0] * fw - ox, q[1] * fh - oy]).collect(), (s.r * fw.max(fh)).max(1.5)) };
     let avoid: Vec<(Vec<[f32; 2]>, f32)> = p.spots.iter().filter(|s| s.avoid).map(to_px).collect();
@@ -941,26 +940,55 @@ fn heal(img: &mut Rgb32FImage, p: &Params, full: (usize, usize), off: (f32, f32)
     }
 }
 
+/// How far a spot or stroke reaches from where it starts, and its radius, for a frame of `fw`×`fh` pixels.
+fn spot_reach(s: &Spot, fw: f32, fh: f32) -> (f32, f32) {
+    let path = s.path.iter().map(|q| ((q[0] - s.x) * fw).hypot((q[1] - s.y) * fh)).fold(0.0, f32::max);
+    (path, (s.r * fw.max(fh)).max(1.5))
+}
+
+/// Whether healing the part of a `w`×`h` photo that the crop leaves (`shown`) needs some that it hides: a spot's
+/// source, or what surrounds a spot at the crop's edge.
+fn heals_from_past_crop(p: &Params, (w, h): (u32, u32), shown: Window) -> bool {
+    let (fw, fh) = (w as f32, h as f32);
+    let [x0, y0, x1, y1] = [shown[0], shown[1], shown[0] + shown[2], shown[1] + shown[3]].map(|v| v as f32);
+    let hidden = |x: f32, y: f32, d: f32| (x - d).max(0.0) < x0 || (y - d).max(0.0) < y0 || (x + d).min(fw) > x1 || (y + d).min(fh) > y1;
+    p.spots.iter().filter(|s| !s.avoid && !s.red_eye).any(|s| {
+        let (path, r) = spot_reach(s, fw, fh);
+        let (x, y, d) = (s.x * fw, s.y * fh, path + r);
+        let seen = x + d > x0 && y + d > y0 && x - d < x1 && y - d < y1;
+        seen && if s.fill { hidden(x, y, path + r * 4.0 + 8.0) } else { hidden(x, y, path + r * 1.2) || hidden(s.sx * fw, s.sy * fh, path + r * 1.2) }
+    })
+}
+
 /// The (geometry-corrected) source for `win`, healed. Heal, clone and fill read around each spot (its source, the
 /// texture a fill searches), so a window is healed with a margin that holds all of that, then cut back:
-/// otherwise a source just off screen at 1:1 zoom would read the window's edge.
+/// otherwise a source just off screen at 1:1 zoom would read the window's edge. The margin goes past the crop, so
+/// that cropping a photo doesn't change what its healed spots look like.
 fn heal_window(src: &Rgb32FImage, p: &Params, win: Option<Window>, (full_w, full_h): (u32, u32)) -> Rgb32FImage {
-    let Some([x0, y0, ww, wh]) = win.filter(|_| !p.spots.is_empty()) else {
-        let mut base = geometry_window(src, p, win);
-        heal(&mut base, p, (full_w as usize, full_h as usize), (0.0, 0.0));
+    if p.spots.is_empty() {
+        return geometry_window(src, p, win);
+    }
+    // In pixels of the whole frame, where the crop starts at (cx, cy) (see `reshape`).
+    let (w, h) = oriented(src.width(), src.height(), p);
+    let [cl, ct, ..] = crop_of(p);
+    let (cx, cy) = ((w as f32 * cl) as u32, (h as f32 * ct) as u32);
+    if win.is_none() && !heals_from_past_crop(p, (w, h), [cx, cy, full_w, full_h]) {
+        let mut base = geometry_window(src, p, None);
+        heal(&mut base, p, (w, h), (cx, cy));
         return base;
-    };
-    let (fw, fh, _, _) = frame_of(p, full_w as usize, full_h as usize);
-    let long = fw.max(fh);
+    }
+    let [x0, y0, ww, wh] = win.unwrap_or([0, 0, full_w, full_h]);
+    let (x0, y0) = (cx + x0, cy + y0);
+    let (fw, fh) = (w as f32, h as f32);
     let m = p.spots.iter().filter(|s| !s.avoid).map(|s| {
-        let r = (s.r * long).max(1.5);
-        let reach = if s.fill { r * 4.0 + 8.0 } else { ((s.sx - s.x) * fw).hypot((s.sy - s.y) * fh) + r * 1.2 };
-        reach + s.path.iter().map(|q| ((q[0] - s.x) * fw).hypot((q[1] - s.y) * fh)).fold(0.0, f32::max)
+        let (path, r) = spot_reach(s, fw, fh);
+        path + if s.fill { r * 4.0 + 8.0 } else { ((s.sx - s.x) * fw).hypot((s.sy - s.y) * fh) + r * 1.2 }
     }).fold(0.0, f32::max).ceil() as u32 + 2;
     let (px0, py0) = (x0.saturating_sub(m), y0.saturating_sub(m));
-    let (px1, py1) = ((x0 + ww + m).min(full_w), (y0 + wh + m).min(full_h));
-    let mut base = geometry_window(src, p, Some([px0, py0, px1 - px0, py1 - py0]));
-    heal(&mut base, p, (full_w as usize, full_h as usize), (px0 as f32, py0 as f32));
+    let (px1, py1) = ((x0 + ww + m).min(w), (y0 + wh + m).min(h));
+    let whole = Params { crop: [0.0; 4], ..p.clone() };
+    let mut base = geometry_window(src, &whole, Some([px0, py0, px1 - px0, py1 - py0]));
+    heal(&mut base, p, (w, h), (px0, py0));
     let (cw, ch) = (ww.min(base.width().saturating_sub(x0 - px0)), wh.min(base.height().saturating_sub(y0 - py0)));
     image::imageops::crop_imm(&base, x0 - px0, y0 - py0, cw.max(1), ch.max(1)).to_image()
 }
@@ -3312,7 +3340,7 @@ mod tests {
         }
         let (sx, sy) = find_source(&img, 50.0, 50.0, 6.0);
         let p = Params { spots: vec![Spot { x: 0.5, y: 0.5, r: 0.06, sx: sx / 100.0, sy: sy / 100.0, ..Default::default() }], ..Default::default() };
-        heal(&mut img, &p, (100, 100), (0.0, 0.0));
+        heal(&mut img, &p, (100, 100), (0, 0));
         assert!((img.get_pixel(50, 50).0[0] - 0.4).abs() < 0.02, "{:?}", img.get_pixel(50, 50));
     }
 
@@ -3380,6 +3408,27 @@ mod tests {
         for (x, y) in [(150, 50), (180, 50), (120, 10)] {
             let (a, b) = (full.get_pixel(x, y).0, part.get_pixel(x - 100, y).0);
             assert!((0..3).all(|k| (a[k] - b[k]).abs() < 0.03), "({x},{y}) {a:?} vs {b:?}");
+        }
+    }
+
+    #[test]
+    fn cropping_leaves_healed_spots_as_they_were() {
+        // Spots with a source that the crop hides, spots at the crop's edge, and a fill there.
+        let img = Rgb32FImage::from_fn(300, 200, |x, y| image::Rgb([x as f32 / 300.0, 0.5 + 0.3 * (y as f32 * 0.2).sin(), if (x / 7 + y / 5) % 2 == 0 { 0.3 } else { 0.4 }]));
+        let hidden = Spot { x: 0.6, y: 0.5, r: 0.05, sx: 0.12, sy: 0.4, ..Default::default() };
+        let cloned = Spot { x: 0.45, y: 0.3, sy: 0.05, clone: true, angle: 20.0, ..hidden.clone() };
+        let edge = Spot { x: 0.31, y: 0.7, sx: 0.5, sy: 0.75, ..hidden.clone() };
+        let fill = Spot { x: 0.7, y: 0.8, fill: true, ..hidden.clone() };
+        for (t_rot, rot90) in [(0.0, 0), (0.0, 1), (4.0, 0)] {
+            for spots in [vec![hidden.clone()], vec![cloned.clone()], vec![edge.clone()], vec![hidden.clone(), cloned.clone(), edge.clone(), fill.clone()]] {
+                let whole = Params { spots, t_rot, rot90, sh_amt: 0.0, nr_col: 0.0, ..Default::default() };
+                let p = Params { crop: [0.3, 0.2, 0.1, 0.1], ..whole.clone() };
+                let (a, b) = (render(&img, &whole, 1.0), render(&img, &p, 1.0));
+                let (x0, y0) = ((a.width() as f32 * 0.3) as u32, (a.height() as f32 * 0.2) as u32);
+                let same = image::imageops::crop_imm(&a, x0, y0, b.width(), b.height()).to_image();
+                let worst = same.iter().zip(b.iter()).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                assert!(worst < 0.002, "turned {t_rot}, {rot90} quarters, {} spots: off by {worst}", p.spots.len());
+            }
         }
     }
 
@@ -3671,7 +3720,7 @@ mod tests {
         let stroke = Spot { x: 0.1, y: 0.505, r: 0.03, sx: 0.1, sy: 0.3, path: vec![[0.5, 0.505], [0.9, 0.505]], ..Default::default() };
         let out = geometry(&img, &Params::default());
         let mut healed = out.clone();
-        heal(&mut healed, &Params { spots: vec![stroke], ..Default::default() }, (100, 100), (0.0, 0.0));
+        heal(&mut healed, &Params { spots: vec![stroke], ..Default::default() }, (100, 100), (0, 0));
         for x in 15..85 {
             assert!((healed.get_pixel(x, 50)[0] - 0.4).abs() < 0.02, "x {x}: {}", healed.get_pixel(x, 50)[0]);
         }
@@ -3680,7 +3729,7 @@ mod tests {
         img.put_pixel(20, 20, image::Rgb([1.0, 1.0, 1.0]));
         img.put_pixel(23, 20, image::Rgb([0.8, 0.0, 0.0]));
         let c = Spot { x: 0.7, y: 0.7, r: 0.08, sx: 0.2, sy: 0.2, clone: true, angle: -90.0, ..Default::default() };
-        heal(&mut img, &Params { spots: vec![c], ..Default::default() }, (100, 100), (0.0, 0.0));
+        heal(&mut img, &Params { spots: vec![c], ..Default::default() }, (100, 100), (0, 0));
         assert!(img.get_pixel(70, 70)[0] > 0.9);
         assert!(img.get_pixel(70, 73)[0] > 0.6 && img.get_pixel(70, 73)[1] < 0.1, "{:?}", img.get_pixel(70, 73));
     }
