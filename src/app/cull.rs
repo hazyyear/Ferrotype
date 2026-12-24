@@ -53,14 +53,15 @@ pub(super) enum Done {
     Marks(usize, Vec<(PathBuf, Meta)>),
 }
 
-/// Jobs for one background thread, the most wanted first. The list is replaced every frame, so stepping fast through a
+/// Jobs for a few background threads, the most wanted first. The list is replaced every frame, so stepping fast through a
 /// card never piles up reads of frames already passed.
 #[derive(Default)]
 struct Lane {
     jobs: Vec<Job>,
     /// Being done, or done and not yet taken in.
     out: Vec<Job>,
-    running: bool,
+    /// Threads at work.
+    running: usize,
 }
 
 /// A photo's stars, flag and label.
@@ -562,40 +563,44 @@ impl App {
         self.cull_work(ctx, 1, slow);
     }
 
-    /// Replace the jobs waiting in a lane, and start its thread when it isn't running.
+    /// Replace the jobs waiting in a lane, and start its threads when they aren't running.
     fn cull_work(&self, ctx: &egui::Context, lane: usize, jobs: Vec<Job>) {
-        let lock = self.cull.lanes[lane].clone();
-        {
+        let lock = &self.cull.lanes[lane];
+        // Two pictures at once, so the frame you step to doesn't wait for the one being read ahead. Whole files are
+        // read one at a time.
+        let most = if lane == 0 { 2 } else { 1 };
+        let start = {
             let mut l = lock.lock().unwrap_or_else(|e| e.into_inner());
             l.jobs = jobs.into_iter().filter(|j| !l.out.contains(j)).collect();
-            if l.running || l.jobs.is_empty() {
-                return;
-            }
-            l.running = true;
+            let n = l.jobs.len().min(most - l.running);
+            l.running += n;
+            n
+        };
+        for _ in 0..start {
+            let (lock, tx, ctx) = (lock.clone(), self.tx.clone(), ctx.clone());
+            std::thread::spawn(move || loop {
+                // One whole file at a time, here and in Develop: each can take several hundred MB.
+                let _one = (lane == 1).then(|| DECODE.lock().unwrap_or_else(|e| e.into_inner()));
+                let job = {
+                    let mut l = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if l.jobs.is_empty() {
+                        l.running -= 1;
+                        return;
+                    }
+                    let job = l.jobs.remove(0);
+                    l.out.push(job.clone());
+                    job
+                };
+                // On threads of their own: a new card's thumbnails keep the shared ones busy for minutes.
+                static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+                let done = match POOL.get_or_init(|| rayon::ThreadPoolBuilder::new().build().ok()) {
+                    Some(pool) => pool.install(|| job.run()),
+                    None => job.run(),
+                };
+                let _ = tx.send(Msg::Cull(Box::new(done)));
+                ctx.request_repaint();
+            });
         }
-        let (tx, ctx) = (self.tx.clone(), ctx.clone());
-        std::thread::spawn(move || loop {
-            // Whole files are read one at a time, here and in Develop: each can take several hundred MB.
-            let _one = (lane == 1).then(|| DECODE.lock().unwrap_or_else(|e| e.into_inner()));
-            let job = {
-                let mut l = lock.lock().unwrap_or_else(|e| e.into_inner());
-                if l.jobs.is_empty() {
-                    l.running = false;
-                    return;
-                }
-                let job = l.jobs.remove(0);
-                l.out.push(job.clone());
-                job
-            };
-            // On threads of their own: a new card's thumbnails keep the shared ones busy for minutes.
-            static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
-            let done = match POOL.get_or_init(|| rayon::ThreadPoolBuilder::new().build().ok()) {
-                Some(pool) => pool.install(|| job.run()),
-                None => job.run(),
-            };
-            let _ = tx.send(Msg::Cull(Box::new(done)));
-            ctx.request_repaint();
-        });
     }
 
     /// Take in what a background thread made.
