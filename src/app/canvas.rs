@@ -389,9 +389,9 @@ impl App {
         if self.module == Module::Cull { self.cull.eye } else { self.zoom.as_ref().map(|z| z.eye) }
     }
 
-    /// Switch between the whole photo and 100% with `center` in the middle.
+    /// Zoom to 100% with `center` in the middle, or from there back to the whole photo.
     pub(super) fn toggle_zoom(&mut self, center: [f32; 2]) {
-        self.set_eye(if self.eye().is_some() { None } else { Some(Eye::at(center, 1.0)) });
+        self.set_eye(if self.eye().is_some_and(|e| !e.fill && e.scale == 1.0) { None } else { Some(Eye::at(center, 1.0)) });
     }
 
     /// The middle of the view, or of the photo when all of it shows.
