@@ -38,12 +38,14 @@ impl Applied {
         p.sanitize();
         p
     }
-}
 
-impl Applied {
     /// Whether any of what the preset set is still there. Once it has all been put back or changed by hand, the
     /// preset isn't on the photo any more.
     fn still_on(&self, now: &Params) -> bool {
+        // "Ferro Natural" on an untouched photo sets nothing: it is on until the look is changed at all.
+        if crate::presets::changed_keys(&self.base, &self.full).is_empty() {
+            return crate::presets::changed_keys(&self.full, now).is_empty();
+        }
         let map = |p: &Params| serde_json::to_value(p).unwrap_or_default();
         let (base, set, now) = (map(&self.base), map(&self.mixed(self.amt)), map(now));
         let mut keys = NAMES.iter().filter(|(k, ..)| base.get(k) != set.get(k)).peekable();
@@ -525,6 +527,21 @@ mod tests {
     }
 
     #[test]
+    fn marks_follow_the_photo_unless_they_came_with_the_new_frame() {
+        let spot = |x: f32| develop::Spot { x, y: 0.2, r: 0.02, sx: x + 0.1, sy: 0.2, ..Default::default() };
+        let old = Params { spots: vec![spot(0.2)], ..Default::default() };
+        // Straightened by hand: the spot moves with what it covers.
+        let mut turned = Params { t_rot: 10.0, ..old.clone() };
+        move_marks(&old, &mut turned, 300, 200);
+        assert!((turned.spots[0].x - 0.2).abs() + (turned.spots[0].y - 0.2).abs() > 0.02);
+        // A snapshot made on the straightened frame has its spot in the right place already.
+        let snap = Params { t_rot: 10.0, spots: vec![spot(0.6)], ..Default::default() };
+        let mut back = snap.clone();
+        move_marks(&old, &mut back, 300, 200);
+        assert!(back == snap);
+    }
+
+    #[test]
     fn amount_keeps_what_was_changed_since_and_stays_in_range() {
         let base = Params { exposure: 0.4, ..Default::default() };
         let preset = crate::presets::Preset::of_changes("x".into(), Params { contrast: 30.0, saturation: -100.0, ..Default::default() });
@@ -536,6 +553,14 @@ mod tests {
         assert_eq!((half.contrast, half.saturation, half.exposure, half.clarity), (15.0, -50.0, 1.2, 10.0));
         assert_eq!(on.mixed(200.0).saturation, -100.0);
         assert_eq!(on.mixed(200.0).contrast, 60.0);
+        assert!(on.still_on(&on.full) && !on.still_on(&on.base));
+        // At 0 % it is still the one the Amount is for.
+        assert!(Applied { amt: 0.0, ..on.clone() }.still_on(&Params { exposure: 1.0, ..on.base.as_ref().clone() }));
+        // A preset that set nothing goes with the first change to the look, not with a rating.
+        let d = Arc::new(Params::default());
+        let none = Applied { name: "x".into(), base: d.clone(), full: d.clone(), amt: 100.0 };
+        assert!(none.still_on(&Params { rating: 3, ..d.as_ref().clone() }));
+        assert!(!none.still_on(&Params { bw: true, ..d.as_ref().clone() }));
     }
 
     #[test]

@@ -587,7 +587,8 @@ impl App {
             // Its settings, with the rating, keywords and snapshots the photo has now.
             self.params = keep_own(s.params, &self.params);
             self.applied = None;
-            self.name_step(format!("Snapshot {}", s.name));
+            // The names given by "+ New" say it already.
+            self.name_step(if s.name.starts_with("Snapshot") { s.name } else { format!("Snapshot {}", s.name) });
         }
         if let Some((i, to)) = name_it {
             let mut all = self.params.snapshots.clone();
@@ -624,8 +625,8 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(caps("History"));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                on = ui.add_enabled_ui(self.hist_pos + 1 < self.history.len(), |ui| small_action(ui, "Redo", false)).inner.on_hover_text("Shift+Ctrl/Cmd+Z").clicked();
-                back = ui.add_enabled_ui(self.hist_pos > 0, |ui| small_action(ui, "Undo", false)).inner.on_hover_text("Ctrl/Cmd+Z").clicked();
+                on = ui.add_enabled_ui(self.hist_pos + 1 < self.history.len(), |ui| small_action(ui, "Redo", false)).inner.on_hover_text("Shift+Ctrl/Cmd+Z").on_disabled_hover_text("Nothing has been undone").clicked();
+                back = ui.add_enabled_ui(self.hist_pos > 0, |ui| small_action(ui, "Undo", false)).inner.on_hover_text("Ctrl/Cmd+Z").on_disabled_hover_text("Nothing to undo on this photo").clicked();
             });
         });
         if back || on {
