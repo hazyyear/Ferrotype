@@ -5002,7 +5002,7 @@ impl App {
         if undo_rename && let Some(d) = self.folder.clone() {
             self.commit();
             let r = crate::rename::undo(&d);
-            self.status = match &r { Ok(n) => format!("Put back {n} names"), Err(e) => format!("Could not undo: {e}") };
+            self.status = match &r { Ok(_) => "The old names are back".into(), Err(e) => format!("Could not undo: {e}") };
             if r.is_ok() {
                 // The file of collections has the old names again, and undo knew the photos by the new ones.
                 self.collections = crate::library::load();
