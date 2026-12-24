@@ -184,6 +184,7 @@ const CLIP: f32 = 0.987;
 ///
 /// It can guess wrong where a clipped area touches something of a different colour (a lamp against a red wall):
 /// the edge colour is averaged over the whole photo.
+#[cfg(test)]
 pub fn reconstruct_highlights(data: &mut [f32], pattern: &[u8], w: usize, h: usize, wb: [f32; 3]) -> usize {
     highlights(data, pattern, w, h, wb, None)
 }

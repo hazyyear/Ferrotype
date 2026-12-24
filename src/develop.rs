@@ -491,6 +491,123 @@ impl Params {
         }
     }
 
+    /// Keep every setting in the range its slider allows, and replace NaN or infinite values with the default.
+    /// Settings come from files anyone can write (sidecars, Lightroom presets, XMPs beside a RAW): one with
+    /// `SharpenRadius="1e9"` asked for a 24 GB blur and aborted the app. Called wherever settings are read.
+    pub fn sanitize(&mut self) {
+        self.sanitize_ex(false);
+    }
+
+    /// `offsets`: a mask's settings, which are added to the photo's, so they may also go below the slider's minimum.
+    fn sanitize_ex(&mut self, offsets: bool) {
+        let d = Params::default();
+        let fix = |v: &mut f32, lo: f32, hi: f32, def: f32| {
+            let lo = if offsets { lo.min(-hi.abs().max(lo.abs())) } else { lo };
+            *v = if v.is_finite() { v.clamp(lo, hi) } else { def };
+        };
+        macro_rules! clamp {
+            ($lo:expr, $hi:expr; $($f:ident),*) => { $( fix(&mut self.$f, $lo, $hi, d.$f); )* };
+        }
+        clamp!(-100.0, 100.0; contrast, highlights, shadows, whites, blacks, texture, clarity, dehaze, vibrance, saturation, c_hi, c_li, c_da, c_sh, g_bal,
+            cal_sh, o_dist, o_vig, t_vert, t_hor, vig, vig_round);
+        clamp!(0.0, 100.0; g_blend, sh_det, sh_mask, nr_lum, nr_det, nr_col, vig_mid, vig_fea, vig_hi, gr_amt, gr_size, gr_rough, gr_hi, hal_amt, hal_size,
+            hal_thr, gr_color, fs_dir, lut_amt, ai_nr, ir_clean);
+        clamp!(0.0, 200.0; lens_dist, lens_vig);
+        clamp!(0.0, 150.0; sh_amt);
+        clamp!(0.5, 3.0; sh_rad);
+        clamp!(0.0, 20.0; o_fringe);
+        clamp!(-5.0, 5.0; exposure);
+        clamp!(-45.0, 45.0; t_rot);
+        clamp!(50.0, 150.0; t_scale);
+        clamp!(-150.0, 150.0; tint);
+        clamp!(1000.0, 50000.0; temp);
+        clamp!(0.0, 2000.0; lens_focal);
+        clamp!(0.0, 100.0; lens_f, lens_crop);
+        for b in self.hsl.iter_mut().chain(self.grade.iter_mut()) {
+            for v in b.iter_mut() {
+                fix(v, -360.0, 360.0, 0.0);
+            }
+        }
+        for v in self.bw_mix.iter_mut().chain(self.cal.iter_mut().flatten()) {
+            fix(v, -100.0, 100.0, 0.0);
+        }
+        for c in self.crop.iter_mut() {
+            *c = if c.is_finite() { c.clamp(0.0, 0.95) } else { 0.0 };
+        }
+        for pt in self.curves.iter_mut().flatten().flatten().chain(self.cam_curve.iter_mut().flatten()) {
+            *pt = if pt.is_finite() { pt.clamp(0.0, 64.0) } else { 0.0 };
+        }
+        self.rot90 %= 4;
+        self.rating = self.rating.min(5);
+        self.flag = self.flag.clamp(-1, 1);
+        self.label = self.label.min(5);
+        let b = &mut self.border;
+        b.width = if b.width.is_finite() { b.width.clamp(0.0, 20.0) } else { 0.0 };
+        // 0 = follow the photo; otherwise no narrower than 1:4 or wider than 4:1.
+        b.aspect = if b.aspect.is_finite() && b.aspect > 0.0 { b.aspect.clamp(0.25, 4.0) } else { 0.0 };
+        let n = &mut self.neg;
+        let dn = crate::negative::NegParams::default();
+        for (v, def) in [(&mut n.density, dn.density), (&mut n.contrast, dn.contrast), (&mut n.cy, dn.cy), (&mut n.mg, dn.mg), (&mut n.yb, dn.yb), (&mut n.toe, dn.toe), (&mut n.shoulder, dn.shoulder)] {
+            *v = if v.is_finite() { v.clamp(-200.0, 200.0) } else { def };
+        }
+        n.grade = if n.grade.is_finite() { n.grade.clamp(0.0, 5.0) } else { dn.grade };
+        n.print_exp = if n.print_exp.is_finite() { n.print_exp.clamp(-10.0, 10.0) } else { 0.0 };
+        let fine = |c: &[f32; 3]| c.iter().all(|v| v.is_finite() && *v > 0.0);
+        if n.base.as_ref().is_some_and(|b| !fine(b)) {
+            n.base = None;
+        }
+        if n.levels.as_ref().is_some_and(|l| !l.iter().flatten().all(|v| v.is_finite())) {
+            n.levels = None;
+        }
+        n.greys.retain(fine);
+        // Marks: positions are frame fractions, sizes fractions of the long side.
+        let pos = |v: &mut f32| *v = if v.is_finite() { v.clamp(-4.0, 5.0) } else { 0.5 };
+        let size = |v: &mut f32| *v = if v.is_finite() { v.clamp(0.0, 2.0) } else { 0.05 };
+        for s in &mut self.spots {
+            (pos(&mut s.x), pos(&mut s.y), pos(&mut s.sx), pos(&mut s.sy), size(&mut s.r));
+            s.path.iter_mut().flatten().for_each(pos);
+            if !s.angle.is_finite() {
+                s.angle = 0.0;
+            }
+        }
+        for m in &mut self.masks {
+            fix(&mut m.opacity, 0.0, 100.0, 100.0);
+            fix(&mut m.feather, 0.0, 100.0, 0.0);
+            for part in &mut m.parts {
+                match &mut part.shape {
+                    Shape::Linear { a, b } => a.iter_mut().chain(b.iter_mut()).for_each(pos),
+                    Shape::Radial { c, rx, ry, angle, feather } => {
+                        c.iter_mut().for_each(pos);
+                        (size(rx), size(ry));
+                        *angle = if angle.is_finite() { *angle % 360.0 } else { 0.0 };
+                        *feather = if feather.is_finite() { feather.clamp(0.0, 100.0) } else { 50.0 };
+                    }
+                    Shape::Brush { dabs } => {
+                        for d in dabs {
+                            (pos(&mut d[0]), pos(&mut d[1]), size(&mut d[2]));
+                            d[3] = if d[3] < 0.0 { -1.0 } else { 1.0 };
+                        }
+                    }
+                    Shape::Luminance { lo, hi, soft } => {
+                        for v in [lo, hi, soft] {
+                            *v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.5 };
+                        }
+                    }
+                    Shape::Color { rgb, range } => {
+                        rgb.iter_mut().for_each(|v| *v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.5 });
+                        *range = if range.is_finite() { range.clamp(0.0, 100.0) } else { 30.0 };
+                    }
+                    Shape::All => {}
+                }
+            }
+            m.adj.masks.clear();
+            m.adj.sanitize_ex(true);
+        }
+        for s in &mut self.snapshots {
+            s.params.sanitize();
+        }
+    }
+
     /// These settings with a mask's changes added: what the photo looks like where the mask is fully on.
     pub fn with_mask(&self, a: &Params) -> Params {
         let d = Params::default();
@@ -945,6 +1062,7 @@ fn exp2_fast(y: f32) -> f32 {
 
 /// `fpow(x, p)` on every value of `xs`, the same result bit for bit. When all of them are normal, finite and
 /// positive (nearly always) it is one pass with no branches, so it runs on all SIMD lanes; otherwise one by one.
+#[cfg(test)]
 pub(crate) fn fpow_slice(xs: &mut [f32], p: f32) {
     if xs.iter().fold(true, |ok, v| ok & (*v >= f32::MIN_POSITIVE) & (*v <= f32::MAX)) {
         xs.iter_mut().for_each(|x| *x = exp2_fast(p * log2_normal(*x)));
@@ -1092,6 +1210,7 @@ pub fn hue_rotate(c: [f32; 3], deg: f32) -> [f32; 3] {
 type M3 = [[f32; 3]; 3];
 
 #[inline]
+#[cfg(test)]
 fn mul(m: &M3, c: [f32; 3]) -> [f32; 3] {
     [0, 1, 2].map(|i| m[i][0] * c[0] + m[i][1] * c[1] + m[i][2] * c[2])
 }
@@ -1641,6 +1760,7 @@ fn agx_curve(x: f32) -> f32 {
 /// AgX tone mapping (Troy Sobotka's, as in Blender and darktable): linear scene light in, display-encoded colour
 /// out (like `linear_to_srgb` gives). Primaries in, per-channel log2 encoding around mid grey, the S-curve, then
 /// primaries out. Highlights several stops past white still roll off to white without a hue shift.
+#[cfg(test)]
 pub fn agx(c: [f32; 3]) -> [f32; 3] {
     let c = mul(&AGX_IN, c.map(|v| v.max(1e-10)));
     let c = c.map(|v| {

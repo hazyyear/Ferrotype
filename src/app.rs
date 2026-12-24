@@ -230,6 +230,8 @@ enum Msg {
     Loaded(PathBuf, Result<Box<Opened>, String>),
     /// A preview render finished on the render thread.
     Rendered(Box<RenderOut>),
+    /// A preview render panicked: the busy flag is cleared so the next change renders again.
+    RenderFailed(String),
     /// The looks panel's thumbnails, for the photo and presets of this generation.
     Looks(u64, Vec<ColorImage>),
     Status(String),
@@ -731,6 +733,17 @@ fn app_icon() -> std::sync::Arc<egui::IconData> {
     })
 }
 
+/// Run a background job's work, turning a panic into an error, so the job still reports back: a panic used to
+/// leave its busy flag set (a preview that never updated again, panorama, HDR and focus stack greyed out) until
+/// the app was restarted.
+pub(crate) fn caught<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|e| Err(format!("it stopped unexpectedly ({})", panic_text(&*e))))
+}
+
+pub(crate) fn panic_text(e: &(dyn std::any::Any + Send)) -> String {
+    e.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| e.downcast_ref::<String>().cloned()).unwrap_or_else(|| "internal error".into())
+}
+
 fn user_preset_dir() -> Option<PathBuf> {
     Some(crate::keys::dirs_config()?.join("presets"))
 }
@@ -1059,6 +1072,7 @@ impl App {
                 let name = p.file_stem()?.to_str()?.to_string();
                 let mut q: Params = serde_json::from_str(&std::fs::read_to_string(&p).ok()?).ok()?;
                 q.migrate();
+                q.sanitize();
                 Some((name, q))
             }).collect();
             user.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1179,35 +1193,41 @@ impl App {
                 }
                 let params = read_params(f);
                 let meta = params.as_ref().map(Meta::of);
-                let cached = thumb_cache(f).and_then(|c| {
-                    let i = image::open(&c).ok()?;
-                    // A hit counts as a use, so start-up trimming drops thumbnails nobody looks at, not old ones.
-                    let _ = std::fs::File::options().append(true).open(&c).and_then(|f| f.set_modified(std::time::SystemTime::now()));
-                    Some(i)
-                }).map(|i| {
-                    let i = i.to_rgb8();
-                    ColorImage::from_rgba_unmultiplied([i.width() as usize, i.height() as usize], &crate::colour::for_screen(i.as_raw()))
-                });
-                let made = cached.or_else(|| {
-                    let (img, toned) = load::load_quick_toned(f, THUMB).ok()?;
-                    let mut p = params.clone().unwrap_or_default();
-                    if toned {
-                        p.cam_curve.clear(); // the camera's JPEG already has it
-                    }
-                    let out = develop::render(&img, &p, 0.05);
-                    // The cache keeps sRGB; the screen's profile is applied when it's shown.
-                    if let Some(c) = thumb_cache(f) {
-                        let _ = std::fs::create_dir_all(c.parent().unwrap());
-                        let rgb: Vec<u8> = out.iter().map(|v| (v * 255.0 + 0.5) as u8).collect();
-                        let _ = image::save_buffer(&c, &rgb, out.width(), out.height(), image::ExtendedColorType::Rgb8);
-                    }
-                    Some(to_color_image(&out))
-                });
+                // One bad file loses only its own thumbnail, not the rest of the batch.
+                let made = caught(|| Ok(Self::thumb_of(f, &params))).ok().flatten();
                 // Sent even without a picture, so the rating still arrives.
                 let _ = tx.send(Msg::Thumb(gen_now, f.clone(), made.unwrap_or_default(), meta));
                 ctx2.request_repaint();
             });
         });
+    }
+
+    /// A thumbnail from the cache, or decoded and rendered (and then cached).
+    fn thumb_of(f: &Path, params: &Option<Params>) -> Option<ColorImage> {
+        let cached = thumb_cache(f).and_then(|c| {
+            let i = image::open(&c).ok()?;
+            // A hit counts as a use, so start-up trimming drops thumbnails nobody looks at, not old ones.
+            let _ = std::fs::File::options().append(true).open(&c).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+            Some(i)
+        }).map(|i| {
+            let i = i.to_rgb8();
+            ColorImage::from_rgba_unmultiplied([i.width() as usize, i.height() as usize], &crate::colour::for_screen(i.as_raw()))
+        });
+        cached.or_else(|| {
+            let (img, toned) = load::load_quick_toned(f, THUMB).ok()?;
+            let mut p = params.clone().unwrap_or_default();
+            if toned {
+                p.cam_curve.clear(); // the camera's JPEG already has it
+            }
+            let out = develop::render(&img, &p, 0.05);
+            // The cache keeps sRGB; the screen's profile is applied when it's shown.
+            if let Some(c) = thumb_cache(f) {
+                let _ = std::fs::create_dir_all(c.parent().unwrap());
+                let rgb: Vec<u8> = out.iter().map(|v| (v * 255.0 + 0.5) as u8).collect();
+                let _ = image::save_buffer(&c, &rgb, out.width(), out.height(), image::ExtendedColorType::Rgb8);
+            }
+            Some(to_color_image(&out))
+        })
     }
 
     /// Folder watch: every two seconds, pick up photos that arrived in the open folder (a scanner or tethered camera
@@ -1491,6 +1511,10 @@ impl App {
                 }
                 Msg::Loaded(p, r) if Some(&p) == self.current.as_ref() => self.show_opened(ctx, &p, r),
                 Msg::Loaded(..) => {}
+                Msg::RenderFailed(e) => {
+                    self.render_busy = false;
+                    self.status = e;
+                }
                 Msg::Rendered(r) => {
                     self.render_busy = false;
                     if r.generation == self.photo_gen && self.photo.is_some() {
@@ -1891,11 +1915,18 @@ impl App {
         let printer = self.printer.clone();
         let cache = self.caches[draft as usize].clone();
         std::thread::spawn(move || {
-            let out = match darkroom {
+            let out = caught(|| Ok(match darkroom {
                 0 => render_preview(&src, full_w, &shown, overlay, clip_view, proof, printer, scopes, &mut cache.lock().unwrap_or_else(|e| e.into_inner())),
                 v => render_darkroom(&src, full_w, &shown, v),
-            };
-            let _ = tx.send(Msg::Rendered(Box::new(RenderOut { generation, key, ..out })));
+            }));
+            let _ = tx.send(match out {
+                Ok(out) => Msg::Rendered(Box::new(RenderOut { generation, key, ..out })),
+                Err(e) => {
+                    // The stage cache may be half written: start the next render afresh.
+                    *cache.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
+                    Msg::RenderFailed(format!("The preview could not be drawn: {e}"))
+                }
+            });
             ctx2.request_repaint();
         });
     }
@@ -2095,20 +2126,24 @@ impl App {
                 return;
             }
         }
-        if out.canonicalize().ok() == cur.canonicalize().ok() {
+        // A virtual copy (`IMG.jpg.copy2`) is no file of its own: the frame it shows is the original.
+        let orig_file = load::copy_of(cur).unwrap_or_else(|| cur.clone());
+        if out.canonicalize().ok() == orig_file.canonicalize().ok() {
             self.status = "Pick a different name, because that one belongs to the original frame".into();
             return;
         }
         let (orig, delta, params, tx, o, cur) = (photo.orig.clone(), photo.delta.clone(), self.params.clone(), self.tx.clone(), self.export.clone(), cur.clone());
         self.status = "Printing…".into();
         std::thread::spawn(move || {
-            let base = scan::prepare_ir((*orig).clone(), &cur, &params);
-            let src = match (&delta, params.ai_nr > 0.0) {
-                (Some(d), true) => Ok(denoise::apply_delta(&base, d, params.ai_nr / 100.0)),
-                (None, true) => denoise::prepare(base, &cur, &params),
-                _ => Ok(base),
-            };
-            let r = src.and_then(|src| write_export(&src, &params, &o, &out, &cur));
+            let r = caught(|| {
+                let base = scan::prepare_ir((*orig).clone(), &cur, &params);
+                let src = match (&delta, params.ai_nr > 0.0) {
+                    (Some(d), true) => Ok(denoise::apply_delta(&base, d, params.ai_nr / 100.0)),
+                    (None, true) => denoise::prepare(base, &cur, &params),
+                    _ => Ok(base),
+                };
+                src.and_then(|src| write_export(&src, &params, &o, &out, &cur))
+            });
             let _ = tx.send(Msg::Status(match r { Ok(()) => format!("Printed {}", out.file_name().unwrap_or_default().to_string_lossy()), Err(e) => format!("Print failed: {e}") }));
         });
     }
@@ -2131,7 +2166,7 @@ impl App {
             // (The next photo is read while this one is encoded, which leaves most cores idle: `export_sources`.)
             let failed: Vec<String> = crate::export_sources(&files, |_, _| {}, |i, f, src| {
                 let out = &jobs[i].0;
-                let r = std::fs::create_dir_all(out).map_err(|e| e.to_string()).and_then(|_| crate::export_prepared(f, &src?, out, &o, i + 1));
+                let r = caught(|| std::fs::create_dir_all(out).map_err(|e| e.to_string()).and_then(|_| crate::export_prepared(f, &src?, out, &o, i + 1)));
                 let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 let _ = tx.send(Msg::Status(format!("Printed {n}/{}", files.len())));
                 r.err().map(|e| format!("{}: {e}", f.display()))
@@ -2160,7 +2195,7 @@ impl App {
             crate::export_sources(&files, |_, _| {}, |i, f, src| {
                 for t in &targets {
                     let ok = match (t, &src) {
-                        (Some((sub, o)), Ok(src)) => crate::export_prepared(f, src, sub, o, i + 1).is_ok(),
+                        (Some((sub, o)), Ok(src)) => caught(|| crate::export_prepared(f, src, sub, o, i + 1)).is_ok(),
                         _ => false,
                     };
                     failed += !ok as usize;
@@ -6646,10 +6681,10 @@ impl App {
         std::thread::spawn(move || {
             let tx2 = tx.clone();
             let c3 = ctx2.clone();
-            let r = crate::make_pano(&files, proj, warp, &move |m| {
+            let r = caught(|| crate::make_pano(&files, proj, warp, &move |m| {
                 let _ = tx2.send(Msg::Status(format!("Panorama: {m}…")));
                 c3.request_repaint();
-            });
+            }));
             let _ = tx.send(Msg::Pano(r));
             ctx2.request_repaint();
         });
@@ -6669,10 +6704,10 @@ impl App {
             let mut outs = vec![];
             for (k, g) in groups.iter().enumerate() {
                 let (tx2, c3, n) = (tx.clone(), ctx2.clone(), groups.len());
-                let r = crate::hdrmerge::merge_files(g, &move |m| {
+                let r = caught(|| crate::hdrmerge::merge_files(g, &move |m| {
                     let _ = tx2.send(Msg::Status(format!("HDR {}/{n}: {m}…", k + 1)));
                     c3.request_repaint();
-                });
+                }));
                 match r {
                     Ok(o) => outs.push(o),
                     Err(e) => {
@@ -6697,10 +6732,10 @@ impl App {
         let (tx, ctx2) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
             let (tx2, c3) = (tx.clone(), ctx2.clone());
-            let r = crate::focus::stack_files(&files, &move |m| {
+            let r = caught(|| crate::focus::stack_files(&files, &move |m| {
                 let _ = tx2.send(Msg::Status(format!("Focus stack: {m}…")));
                 c3.request_repaint();
-            });
+            }));
             let _ = tx.send(Msg::Stacked(r));
             ctx2.request_repaint();
         });

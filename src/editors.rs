@@ -122,7 +122,10 @@ pub fn launch(editor: &Path, file: &Path) -> Result<(), String> {
     } else {
         std::process::Command::new(editor)
     };
-    cmd.arg(file).spawn().map(|_| ()).map_err(|e| format!("could not start {}: {e}", editor.display()))
+    let mut child = cmd.arg(file).spawn().map_err(|e| format!("could not start {}: {e}", editor.display()))?;
+    // Waited for on a thread of its own, so a closed editor doesn't stay behind as a zombie process.
+    std::thread::spawn(move || child.wait());
+    Ok(())
 }
 
 /// Render `photo` with its edits to a full-size 16-bit TIFF next to it (`<name>-edit.tif`, never overwriting) in

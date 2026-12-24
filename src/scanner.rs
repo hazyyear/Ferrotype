@@ -328,6 +328,7 @@ fn sane_frames(dir: &Path, s: &Settings, areas: &[Area], cancel: &AtomicBool, sa
         let what = if areas.len() > 1 { format!("frame {} of {}", i + 1, areas.len()) } else { "the frame".into() };
         let r = (|| {
             let mut sum: Option<merge::Sum> = None;
+            let mut added = 0u32;
             for p in 0..passes {
                 if cancel.load(Ordering::Relaxed) {
                     return Err("stopped".to_string());
@@ -338,17 +339,24 @@ fn sane_frames(dir: &Path, s: &Settings, areas: &[Area], cancel: &AtomicBool, sa
                 sane_pass(s, &opts, Some(*area), s.resolution, s.depth, &tmp, cancel, &|f| say(Event::Progress((done + f) / all)))?;
                 // One pass in memory at a time: added to the running sum, then dropped.
                 let (w, h, samples, px) = crate::scanfile::read_u16(&tmp, 0).ok_or("couldn't read what the scanner sent")?;
-                match &mut sum {
-                    None => sum = Some(merge::Sum::new(w, h, samples, &px)),
-                    Some(m) => {
-                        m.add(w, h, samples, &px);
+                let fits = match &mut sum {
+                    None => {
+                        sum = Some(merge::Sum::new(w, h, samples, &px));
+                        true
                     }
+                    Some(m) => m.add(w, h, samples, &px),
+                };
+                // A pass of another size (some SANE backends) can't be averaged in: say so, and don't count it.
+                if !fits {
+                    say(Event::Status(format!("Pass {} of {what} didn't line up with the first and was left out", p + 1)));
+                    continue;
                 }
+                added += 1;
             }
             let sum = sum.ok_or("no pass came in")?;
             say(Event::Status(format!("Saving {what}…")));
             let (w, h, samples) = (sum.w, sum.h, sum.samples);
-            write_scan(&part, w, h, samples, &sum.average(), s.resolution as f32, passes, s.linear && opts.linear.is_some(), &s.device_name)
+            write_scan(&part, w, h, samples, &sum.average(), s.resolution as f32, added, s.linear && opts.linear.is_some(), &s.device_name)
         })();
         let _ = std::fs::remove_file(&tmp);
         if let Err(e) = r {

@@ -53,7 +53,18 @@ pub fn sidecar(path: &Path) -> PathBuf {
 
 /// The photo's saved edits; without a Ferrotype sidecar, a Lightroom `photo.xmp` next to it is imported.
 pub fn read_params(path: &Path) -> Option<Params> {
-    let x = std::fs::read_to_string(xmp_path(path)).ok();
+    let mut p = read_params_raw(path)?;
+    p.sanitize();
+    Some(p)
+}
+
+/// A text file that may hold stray non-UTF-8 bytes (a Latin-1 keyword in an XMP): read anyway, for reading only.
+fn read_lossy(path: &Path) -> Option<String> {
+    std::fs::read(path).ok().map(|b| String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+}
+
+fn read_params_raw(path: &Path) -> Option<Params> {
+    let x = read_lossy(&xmp_path(path));
     match std::fs::read_to_string(sidecar(path)) {
         Ok(t) => {
             let mut p: Params = serde_json::from_str(&t).ok()?;
@@ -73,7 +84,10 @@ pub fn read_params(path: &Path) -> Option<Params> {
             p.migrate();
             Some(p)
         }
-        Err(_) => Some(xmp::parse(&x?).1),
+        // Only a missing sidecar means "no Ferrotype edits": one that can't be read (bad bytes, a locked or
+        // offline file) mustn't open as Lightroom's or default settings, which the next edit would save over it.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(xmp::parse(&x?).1),
+        Err(_) => None,
     }
 }
 
@@ -86,7 +100,7 @@ pub fn wants_cam_curve(p: &Params) -> bool {
 
 /// A sidecar that exists but can't be read (damaged, or written by a much newer version).
 pub fn sidecar_damaged(path: &Path) -> bool {
-    std::fs::read_to_string(sidecar(path)).is_ok_and(|t| serde_json::from_str::<Params>(&t).is_err())
+    std::fs::read(sidecar(path)).is_ok_and(|b| serde_json::from_slice::<Params>(&b).is_err())
 }
 
 /// `IMG_0001.xmp`, as Lightroom names it, for RAW files only. A RAW+JPEG pair would otherwise share one file, so
@@ -98,7 +112,7 @@ pub fn xmp_path(path: &Path) -> PathBuf {
 
 /// Lightroom presets (.xmp) as named Ferrotype settings.
 pub fn import_xmp_preset(path: &Path) -> Option<(String, Params)> {
-    let (name, p) = xmp::parse(&std::fs::read_to_string(path).ok()?);
+    let (name, p) = xmp::parse(&read_lossy(path)?);
     Some((name.unwrap_or_else(|| path.file_stem().unwrap_or_default().to_string_lossy().into()), p))
 }
 
@@ -117,9 +131,10 @@ pub fn save_contact_sheets(files: &[PathBuf], cols: u32, out: &Path) -> Result<V
         let path = if pages == 1 {
             out.to_path_buf()
         } else {
+            // Pages never replace a file already there (a `roll-p2.jpg` from an earlier run): the next free name.
             let stem = out.file_stem().unwrap_or_default().to_string_lossy();
             let ext = out.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_else(|| "jpg".into());
-            out.with_file_name(format!("{stem}-p{}.{ext}", n + 1))
+            claim_output(out.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")), &format!("{stem}-p{}", n + 1), &ext)?
         };
         save_output(contact_sheet(chunk, cols, n * per_page), &path, 90)?;
         written.push(path);
@@ -167,17 +182,33 @@ fn contact_sheet(files: &[PathBuf], cols: u32, first: usize) -> Rgb32FImage {
 /// Save a photo's edits (atomically) and mirror rating and label into its XMP.
 pub fn write_params(path: &Path, p: &Params) -> std::io::Result<()> {
     let dest = sidecar(path);
-    // Never write over edits we couldn't read: keep them as `….ferrotype.json.damaged` for repair by hand.
-    if sidecar_damaged(path) {
-        let mut keep = dest.clone().into_os_string();
-        keep.push(".damaged");
-        std::fs::rename(&dest, &keep)?;
+    match std::fs::read(&dest) {
+        // Never write over edits we couldn't read: keep them as `….ferrotype.json.damaged` (or `.damaged-2`…, so
+        // an earlier damaged copy isn't replaced) for repair by hand.
+        Ok(b) if serde_json::from_slice::<Params>(&b).is_err() => {
+            let keep = (1..).map(|k| {
+                let mut s = dest.clone().into_os_string();
+                s.push(if k == 1 { ".damaged".to_string() } else { format!(".damaged-{k}") });
+                PathBuf::from(s)
+            }).find(|p| !p.exists()).unwrap();
+            std::fs::rename(&dest, &keep)?;
+        }
+        // Can't tell what's there (locked by a sync client, a share gone offline): don't write over it.
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
     }
     write_atomic(&dest, serde_json::to_string_pretty(p)?.as_bytes())?;
-    // Rating, reject and colour label also go to the standard XMP sidecar so other apps see them.
+    // Rating, reject and colour label also go to the standard XMP sidecar so other apps see them. Lightroom keeps
+    // all its edits for the photo in that file, so one we can't read as text is left alone rather than replaced.
     let xp = xmp_path(path);
+    let old = match std::fs::read_to_string(&xp) {
+        Ok(t) => Some(Some(t)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+        Err(_) => None,
+    };
     if !xp.as_os_str().is_empty()
-        && let Some(x) = xmp::with_rating_label(std::fs::read_to_string(&xp).ok().as_deref(), p)
+        && let Some(old) = old
+        && let Some(x) = xmp::with_rating_label(old.as_deref(), p)
     {
         // Lightroom keeps all its edits for the photo in this file: never leave it half written.
         write_atomic(&xp, x.as_bytes())?;
@@ -472,6 +503,22 @@ pub fn export_embed(p: &Params, o: &ExportOpts, src: &Path) -> output::Embed {
 /// Export one rendered photo to `out`, as an HDR gain-map JPEG when asked. `src` is the original file (for the
 /// camera and lens details written with `o.meta`).
 pub fn write_export(full: &Rgb32FImage, p: &Params, o: &ExportOpts, out: &Path, src: &Path) -> Result<(), String> {
+    // Replacing a file the user chose to replace: write beside it and swap, so a full disk or a crash midway
+    // leaves the old file rather than neither. (A name `claim_output` just reserved is still empty.)
+    if std::fs::metadata(out).is_ok_and(|m| m.len() > 0) {
+        let stem = out.file_stem().unwrap_or_default().to_string_lossy();
+        let ext = out.extension().unwrap_or_default().to_string_lossy();
+        let tmp = out.with_file_name(format!(".{stem}.part-{}.{ext}", std::process::id()));
+        let r = write_export_to(full, p, o, &tmp, src).and_then(|()| std::fs::rename(&tmp, out).map_err(|e| e.to_string()));
+        if r.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        return r;
+    }
+    write_export_to(full, p, o, out, src)
+}
+
+fn write_export_to(full: &Rgb32FImage, p: &Params, o: &ExportOpts, out: &Path, src: &Path) -> Result<(), String> {
     let e = export_embed(p, o, src);
     if o.hdr && o.ext == "jpg" {
         // The gain map is defined on sRGB here: HDR exports stay sRGB.

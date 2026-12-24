@@ -105,6 +105,7 @@ pub fn parse(x: &str) -> (Option<String>, Params) {
     let (r, l) = rating_label(x);
     apply_rating_label(&mut p, r, l);
     p.keywords = keywords(x).unwrap_or_default();
+    p.sanitize();
     (name, p)
 }
 
@@ -178,7 +179,11 @@ pub(crate) fn escape(s: &str) -> String {
 
 /// Replace (or add, or remove when empty) the dc:subject keywords on the first rdf:Description.
 fn set_keywords(x: &mut String, kws: &[String]) {
-    if let (Some(i), Some(j)) = (x.find("<dc:subject"), x.find("</dc:subject>")) {
+    // The closing tag after the opening one: one that comes first (in a comment, or text another app wrote) made
+    // this an end-before-start range and closed the app.
+    if let Some(i) = x.find("<dc:subject")
+        && let Some(j) = x[i..].find("</dc:subject>").map(|j| i + j)
+    {
         let mut start = i;
         // Take the line's leading whitespace with it.
         while start > 0 && matches!(x.as_bytes()[start - 1], b' ' | b'\t') {
