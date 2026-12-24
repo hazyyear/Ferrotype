@@ -2,6 +2,7 @@
 use crate::develop::{self, HUE_CENTERS, Params, hue_rotate, luma, wb_gains};
 
 mod masks;
+mod organise;
 mod scan_view;
 mod scanner_view;
 use masks::{Draw, MaskUi};
@@ -272,6 +273,8 @@ enum Msg {
     Renamed(Result<Vec<(PathBuf, PathBuf)>, String>),
     /// Settings synced to these frames (with their new summaries), and the change itself, for the open photo.
     Synced(Vec<(PathBuf, Meta)>, Arc<dyn Fn(&Params) -> Params + Send + Sync>),
+    /// Something read for the Library (see `organise`).
+    Lib(organise::LibMsg),
 }
 
 /// A drag with the heal tool: painting a new stroke, or moving a spot's source (with the grab offset).
@@ -522,14 +525,14 @@ pub struct App {
     open_error: Option<String>,
     /// Edited / film scan / rating / flag of each photo with a sidecar. Read once per folder, not every frame.
     meta: std::collections::HashMap<PathBuf, Meta>,
-    /// 0 all, 1 = 1 star or more, 2 = 3 stars or more, 3 = picks only. Rejects are hidden except under "All".
+    /// Only photos with this many stars or more (0 all). Rejects are hidden while it is on.
     lib_rating: usize,
     subdirs: Vec<PathBuf>,
     thumb_size: f32,
     lib_sel: Option<PathBuf>,
     lib_query: String,
     lib_filter: [bool; 4], // RAW, JPEG, TIFF, Other
-    /// Library status filter: 0 all, 1 edited, 2 film scans, 3 rejects.
+    /// Library status filter: 0 all, 1 edited, 2 film scans, 3 rejects, 4 picks, 5 neither rated nor flagged.
     lib_status: usize,
     /// Library: show bursts and duplicates as one thumbnail. `bursts` are the groups found for `bursts_key`
     /// (folder generation, photo count), `burst_open` the groups shown expanded (by their first photo).
@@ -579,8 +582,8 @@ pub struct App {
     picking_greys: bool,
     status: String,
     presets: Vec<(String, Params)>,
-    /// The Library panel's camera details: the photo they are for, read once when it is selected.
-    info_shot: Option<(PathBuf, Option<crate::lens::Shot>)>,
+    /// The Library panel's camera and file details: the photo they are for, read once when it is selected.
+    info_shot: Option<(PathBuf, organise::Details)>,
     /// The first this many presets are built in (they change only what they set); the rest are the user's.
     builtin_presets: usize,
     preset_tex: Vec<TextureHandle>,
@@ -701,6 +704,8 @@ pub struct App {
     ai_busy: bool,
     tx: mpsc::Sender<Msg>,
     rx: mpsc::Receiver<Msg>,
+    /// The Library's order, selection, info panel and undo (see `organise`).
+    lib: organise::Lib,
 }
 
 pub fn run(start: Option<PathBuf>) -> eframe::Result {
@@ -721,6 +726,7 @@ pub fn run(start: Option<PathBuf>) -> eframe::Result {
         if !app.colour.printer.is_empty() {
             app.load_printer();
         }
+        app.restore_library(&cc.egui_ctx, start.is_none());
         if let Some(p) = start {
             app.open_path(&cc.egui_ctx, &p);
         }
@@ -944,11 +950,15 @@ fn cover_uv(tex: &TextureHandle, aspect: f32) -> Rect {
     }
 }
 
-/// Rendered thumbnails are kept in the user cache folder, keyed by the photo and its edits, so reopening a folder is instant.
-fn thumb_cache(f: &Path) -> Option<PathBuf> {
-    let modified = |p: &Path| std::fs::metadata(p).ok().and_then(|m| m.modified().ok());
+/// Rendered thumbnails are kept in the user cache folder, keyed by the photo and its edits (`params`), so reopening a
+/// folder is instant. Ratings, keywords and the like don't show in the picture, so they don't count: a folder just
+/// culled used to make every thumbnail again.
+fn thumb_cache(f: &Path, params: &Option<Params>) -> Option<PathBuf> {
+    let modified = std::fs::metadata(load::copy_of(f).as_deref().unwrap_or(f)).ok().and_then(|m| m.modified().ok());
+    let edits = params.as_ref().map(|p| Params { rating: 0, flag: 0, label: 0, keywords: vec![], title: String::new(), caption: String::new(), gps: None, snapshots: vec![], ..p.clone() })
+        .filter(|p| *p != Params::for_file(f)).map(|p| serde_json::to_string(&p).unwrap_or_default());
     // `v2`: embedded colour profiles are read since; older thumbnails of tagged JPEGs (Display P3) are stale.
-    let mut key = format!("v2|{}|{:?}|{:?}", f.display(), modified(load::copy_of(f).as_deref().unwrap_or(f)), modified(&crate::sidecar(f)));
+    let mut key = format!("v2|{}|{modified:?}|{}", f.display(), edits.unwrap_or("None".into()));
     // TIFF scans: read through their colour profile, and the roll can say its untagged scans are linear.
     if f.to_string_lossy().to_ascii_lowercase().contains(".tif") {
         let data = f.parent().and_then(crate::roll::read).map(|r| r.scan_data).unwrap_or_default();
@@ -1120,6 +1130,7 @@ impl App {
             watch: false, watch_open: true, watch_apply: false, watch_at: 0.0, watch_sizes: Default::default(), wipe: 0.5, wipe_tex: None,
             cull: Default::default(), scan: ScanUi::default(), ai_busy: false, tx, rx, roll: Default::default(), roll_dir: None,
             search: Default::default(), search_gen: 0, search_busy: false, collections: crate::library::load(), collection: None, new_coll: None, kw_text: String::new(),
+            lib: Default::default(),
         }
     }
 
@@ -1128,10 +1139,19 @@ impl App {
     fn open_path(&mut self, ctx: &egui::Context, path: &Path) {
         // `ferrotype photo.jpg` has an empty parent: that means the current folder.
         let (dir, file) = if path.is_dir() { (path.to_path_buf(), None) } else { (path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf(), Some(path.to_path_buf())) };
-        let entries: Vec<PathBuf> = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path()).collect();
+        let listing = match std::fs::read_dir(&dir) {
+            Ok(d) => d,
+            // Gone, or not allowed: stay where we are and say so, rather than show it as an empty folder.
+            Err(e) => {
+                self.status = format!("Could not open {}: {e}", dir.display());
+                return;
+            }
+        };
+        let entries: Vec<std::fs::DirEntry> = listing.flatten().collect();
+        self.subdirs = entries.iter().filter(|e| organise::is_folder(e)).map(|e| e.path()).collect();
+        self.subdirs.sort_by(|a, b| crate::library::natural(&a.to_string_lossy(), &b.to_string_lossy()));
+        let entries: Vec<PathBuf> = entries.into_iter().map(|e| e.path()).collect();
         let files = crate::photos_in(&entries);
-        self.subdirs = entries.into_iter().filter(|p| p.is_dir() && !p.file_name().unwrap_or_default().to_string_lossy().starts_with('.')).collect();
-        self.subdirs.sort();
         self.collection = None;
         // Ratings and edit marks arrive with each thumbnail: reading every sidecar here froze the window on cloud folders.
         self.meta.clear();
@@ -1141,28 +1161,47 @@ impl App {
         self.edit_watch.retain(|(f, _)| f.parent() == Some(dir.as_path()));
         self.show_files(ctx, files, Some(dir));
         if let Some(f) = file {
-            self.select(ctx, f);
+            if load::is_supported(&f) {
+                self.select(ctx, f);
+            } else {
+                self.status = format!("{} can't be opened: it isn't a photo. This is the folder it is in", f.file_name().unwrap_or_default().to_string_lossy());
+            }
         }
     }
 
-    /// Show these photos in the Library: a folder's (with `dir`), or a collection's (from anywhere).
+    /// Show these photos in the Library: a folder's (with `dir`), or a collection's (from anywhere). Showing the
+    /// same folder again (after a merge, a rename, an import) keeps the selection and the place in the grid.
     fn show_files(&mut self, ctx: &egui::Context, files: Vec<PathBuf>, dir: Option<PathBuf>) {
+        self.flush_info();
         if dir.is_none() {
             self.subdirs.clear();
             self.meta.clear();
         }
+        let same = dir.is_some() && dir == self.folder;
         self.folder = dir;
         self.files = files.clone();
-        self.thumbs.clear();
+        if same {
+            let here: std::collections::HashSet<&PathBuf> = files.iter().collect();
+            self.thumbs.retain(|f, _| here.contains(f));
+            self.lib_multi.retain(|f| here.contains(f));
+        } else {
+            self.thumbs.clear();
+            self.lib_multi.clear();
+        }
         self.thumb_used.borrow_mut().clear();
         self.thumb_pending.clear();
         self.thumb_ready.clear();
-        self.lib_sel = files.first().cloned();
-        self.lib_multi.clear();
+        self.lib.fresh = !same || self.lib_sel.as_ref().is_none_or(|s| !files.contains(s));
+        if self.lib.fresh {
+            self.lib_sel = files.first().cloned();
+        }
         self.search.clear();
         use std::sync::atomic::Ordering::Relaxed;
         let gen_now = self.thumb_gen.fetch_add(1, Relaxed) + 1;
-        self.spawn_thumbs(ctx, files, gen_now);
+        let dir = self.folder.clone();
+        self.library_opened(ctx, dir.as_deref(), same);
+        self.keep_sorted(ctx);
+        self.spawn_thumbs(ctx, self.files.clone(), gen_now);
     }
 
     /// Build the search details for the photos shown, in the background, the first time they're searched.
@@ -1184,14 +1223,6 @@ impl App {
         });
     }
 
-    /// Refresh one photo's search details after its keywords or rating changed.
-    fn reindex(&mut self, f: &Path) {
-        if self.search.contains_key(f) {
-            let p = params_for(f);
-            self.search.insert(f.to_path_buf(), crate::library::entry(f, &p));
-        }
-    }
-
     /// Open a collection: its photos are found off the UI thread (a smart one searches its folder tree).
     fn open_collection(&mut self, i: usize) {
         let Some(c) = self.collections.get(i).cloned() else { return };
@@ -1209,29 +1240,40 @@ impl App {
         }
     }
 
-    /// Decode (or read from the cache) thumbnails for `files` in the background.
-    fn spawn_thumbs(&self, ctx: &egui::Context, files: Vec<PathBuf>, gen_now: usize) {
+    /// Decode (or read from the cache) thumbnails for `files` in the background: the ones on screen first, then the
+    /// rest in order. On threads of their own: as jobs on the shared workers they took turns before an opened
+    /// photo's decode and render, which then waited for a whole folder.
+    fn spawn_thumbs(&mut self, ctx: &egui::Context, files: Vec<PathBuf>, gen_now: usize) {
         use std::sync::atomic::Ordering::Relaxed;
-        let (tx, ctx2, gen_) = (self.tx.clone(), ctx.clone(), self.thumb_gen.clone());
-        std::thread::spawn(move || {
-            files.par_iter().for_each(|f| {
-                if gen_.load(Relaxed) != gen_now {
-                    return; // another folder was opened: stop decoding this one
+        self.thumb_pending.extend(files.iter().cloned());
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(files.len());
+        let queue = Arc::new(Mutex::new(organise::ThumbQueue::new(files)));
+        for _ in 0..threads {
+            let (tx, ctx2, gen_, queue, first) = (self.tx.clone(), ctx.clone(), self.thumb_gen.clone(), queue.clone(), self.lib.first.clone());
+            std::thread::spawn(move || {
+                let next = || queue.lock().ok()?.next(&first.lock().ok()?);
+                while let Some(f) = next() {
+                    if gen_.load(Relaxed) != gen_now {
+                        return; // another folder was opened: stop decoding this one
+                    }
+                    let params = read_params(&f);
+                    let meta = params.as_ref().map(Meta::of);
+                    if let Some(t) = params.as_ref().and_then(organise::Texts::any) {
+                        let _ = tx.send(Msg::Lib(organise::LibMsg::Texts(gen_now, f.clone(), t)));
+                    }
+                    // One bad file loses only its own thumbnail, not the rest of the batch.
+                    let made = caught(|| Ok(Self::thumb_of(&f, &params))).ok().flatten();
+                    // Sent even without a picture, so the rating still arrives.
+                    let _ = tx.send(Msg::Thumb(gen_now, f, made.unwrap_or_default(), meta));
+                    ctx2.request_repaint();
                 }
-                let params = read_params(f);
-                let meta = params.as_ref().map(Meta::of);
-                // One bad file loses only its own thumbnail, not the rest of the batch.
-                let made = caught(|| Ok(Self::thumb_of(f, &params))).ok().flatten();
-                // Sent even without a picture, so the rating still arrives.
-                let _ = tx.send(Msg::Thumb(gen_now, f.clone(), made.unwrap_or_default(), meta));
-                ctx2.request_repaint();
             });
-        });
+        }
     }
 
     /// A thumbnail from the cache, or decoded and rendered (and then cached).
     fn thumb_of(f: &Path, params: &Option<Params>) -> Option<ColorImage> {
-        let cached = thumb_cache(f).and_then(|c| {
+        let cached = thumb_cache(f, params).and_then(|c| {
             let i = image::open(&c).ok()?;
             // A hit counts as a use, so start-up trimming drops thumbnails nobody looks at, not old ones.
             let _ = std::fs::File::options().append(true).open(&c).and_then(|f| f.set_modified(std::time::SystemTime::now()));
@@ -1248,7 +1290,7 @@ impl App {
             }
             let out = develop::render(&img, &p, 0.05);
             // The cache keeps sRGB; the screen's profile is applied when it's shown.
-            if let Some(c) = thumb_cache(f) {
+            if let Some(c) = thumb_cache(f, params) {
                 let _ = std::fs::create_dir_all(c.parent().unwrap());
                 let rgb: Vec<u8> = out.iter().map(|v| (v * 255.0 + 0.5) as u8).collect();
                 let _ = image::save_buffer(&c, &rgb, out.width(), out.height(), image::ExtendedColorType::Rgb8);
@@ -1304,8 +1346,8 @@ impl App {
                 self.meta.insert(f.clone(), Meta::of(&p));
             }
         }
+        // `keep_sorted` puts them in their place.
         self.files.extend(ready.iter().cloned());
-        load::sort_photos(&mut self.files);
         self.spawn_thumbs(ctx, ready.clone(), self.thumb_gen.load(std::sync::atomic::Ordering::Relaxed));
         let newest = ready.last().unwrap().clone();
         self.status = format!("New: {}", newest.file_name().unwrap_or_default().to_string_lossy());
@@ -1492,13 +1534,14 @@ impl App {
         let t = self.thumbs.get(f);
         if t.is_some() {
             self.thumb_used.borrow_mut().insert(f.to_path_buf(), self.frame);
-        } else if self.thumb_ready.contains(f) {
+        } else if !self.lib.failed.contains(f) {
             self.thumb_want.borrow_mut().push(f.to_path_buf());
         }
         t
     }
 
-    /// Keep at most THUMB_KEEP textures (dropping the longest unseen), and reload the evicted ones that came back into view.
+    /// Keep at most THUMB_KEEP textures (dropping the longest unseen). Thumbnails asked for on screen are made next
+    /// when they are still waiting their turn, and made (again) when nobody is: evicted, edited, or a new photo.
     fn manage_thumbs(&mut self, ctx: &egui::Context) {
         self.frame += 1;
         if self.thumbs.len() > THUMB_KEEP {
@@ -1510,14 +1553,18 @@ impl App {
                 used.remove(&k);
             }
         }
-        let want: Vec<PathBuf> = std::mem::take(&mut *self.thumb_want.borrow_mut()).into_iter()
-            .filter(|f| !self.thumbs.contains_key(f) && self.thumb_pending.insert(f.clone())).collect();
+        let asked = std::mem::take(&mut *self.thumb_want.borrow_mut());
+        let (waiting, want): (Vec<PathBuf>, Vec<PathBuf>) = asked.into_iter().filter(|f| !self.thumbs.contains_key(f)).partition(|f| self.thumb_pending.contains(f));
+        if let Ok(mut first) = self.lib.first.lock() {
+            *first = waiting;
+        }
         if !want.is_empty() {
             self.spawn_thumbs(ctx, want, self.thumb_gen.load(std::sync::atomic::Ordering::Relaxed));
         }
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        self.library_poll(ctx);
         self.manage_thumbs(ctx);
         while let Ok(m) = self.rx.try_recv() {
             match m {
@@ -1528,10 +1575,16 @@ impl App {
                         if let Some(m) = meta {
                             self.meta.entry(p.clone()).or_insert(m);
                         }
-                        if img.size[0] > 0 {
-                            let t = ctx.load_texture(p.display().to_string(), img, TextureOptions::LINEAR);
-                            self.thumbs.insert(p.clone(), t);
-                            self.thumb_used.borrow_mut().entry(p.clone()).or_insert(self.frame);
+                        if img.size[0] == 0 {
+                            self.lib.failed.insert(p);
+                        } else {
+                            self.lib.failed.remove(&p);
+                            // Past what is kept, only the ones on screen: the rest wait on disk until they are.
+                            if self.thumbs.len() < THUMB_KEEP || self.lib.first.lock().is_ok_and(|f| f.contains(&p)) {
+                                let t = ctx.load_texture(p.display().to_string(), img, TextureOptions::LINEAR);
+                                self.thumbs.insert(p.clone(), t);
+                                self.thumb_used.borrow_mut().entry(p.clone()).or_insert(self.frame);
+                            }
                             self.thumb_ready.insert(p);
                         }
                     }
@@ -1577,7 +1630,6 @@ impl App {
                             && !self.files.contains(&out)
                         {
                             self.files.push(out);
-                            load::sort_photos(&mut self.files);
                         }
                     }
                     Err(e) => self.status = format!("Edit in: {e}"),
@@ -1656,13 +1708,19 @@ impl App {
                 Msg::Indexed(generation, entries) => {
                     self.search_busy = false;
                     if generation == self.thumb_gen.load(std::sync::atomic::Ordering::Relaxed) {
-                        self.search = entries.into_iter().collect();
+                        self.search.extend(entries);
                         self.search_gen = generation;
                     }
                 }
+                Msg::Lib(m) => self.library_msg(ctx, m),
                 Msg::Collection(name, files) => {
                     self.show_files(ctx, files, None);
                     self.status = format!("{name}: {} photo{}", self.files.len(), if self.files.len() == 1 { "" } else { "s" });
+                    // A hand-picked list keeps photos it can't find (a drive that isn't plugged in): say how many.
+                    let gone = self.collections.iter().find(|c| c.name == name && !c.is_smart()).map_or(0, |c| c.files.len().saturating_sub(self.files.len()));
+                    if gone > 0 {
+                        self.status += &format!(". Can't find {gone} more: moved, or on a drive that isn't connected");
+                    }
                     self.collection = Some(name);
                 }
                 Msg::IrCleaned(p, amt, r) => {
@@ -1764,12 +1822,15 @@ impl App {
                 Msg::Renamed(r) => match r {
                     Ok(moved) => {
                         let photos = moved.iter().filter(|(a, _)| load::is_supported(a)).count();
-                        self.status = format!("Renamed {photos} photos. Right-click a photo to undo.");
+                        self.status = match photos {
+                            0 => "Nothing to rename: the names are like that already".into(),
+                            n => format!("Renamed {n} photo{}. Undo last rename is in the right-click menu", if n == 1 { "" } else { "s" }),
+                        };
                         // A virtual copy moves only as its sidecar: `moved_to` finds its new name too.
                         let map = |p: &mut Option<PathBuf>| if let Some(new) = p.as_deref().and_then(|c| crate::rename::moved_to(&moved, c)) { *p = Some(new) };
                         map(&mut self.current);
                         map(&mut self.lib_sel);
-                        self.lib_multi.clear();
+                        self.lib_multi = std::mem::take(&mut self.lib_multi).into_iter().map(|f| crate::rename::moved_to(&moved, &f).unwrap_or(f)).collect();
                         // The roll notes on disk now use the new frame names: read them again.
                         self.roll_dir = None;
                         if let Some(d) = self.folder.clone() {
@@ -1893,7 +1954,12 @@ impl App {
 
     fn refresh_thumb(&mut self) {
         let Some(cur) = self.current.clone() else { return };
-        if let (Some(ci), Some(t)) = (&self.last_rgb, self.thumbs.get_mut(&cur))
+        // A virtual copy starts with its photo's texture: changing that in place changed the photo's thumbnail too.
+        let shared = self.thumbs.get(&cur).is_some_and(|t| self.thumbs.iter().any(|(f, o)| *f != cur && o.id() == t.id()));
+        if shared {
+            self.thumbs.remove(&cur);
+            self.thumb_pending.remove(&cur);
+        } else if let (Some(ci), Some(t)) = (&self.last_rgb, self.thumbs.get_mut(&cur))
             && let Some(rgba) = image::RgbaImage::from_raw(ci.size[0] as u32, ci.size[1] as u32, ci.as_raw().to_vec())
         {
             let small = image::imageops::thumbnail(&rgba, THUMB, THUMB * ci.size[1] as u32 / ci.size[0].max(1) as u32);
@@ -2259,7 +2325,13 @@ impl App {
     }
 
     /// Jump in history. Saved straight away, or an undone edit would come back next time the photo opens.
+    /// In Library and Cull, the last rating, label, keyword or caption instead: the photo open in Develop is out of
+    /// sight there.
     fn undo(&mut self, d: isize) {
+        if matches!(self.module, Module::Library | Module::Cull) {
+            self.undo_marks(d < 0);
+            return;
+        }
         self.goto_history((self.hist_pos as isize + d).clamp(0, self.history.len() as isize - 1) as usize);
     }
 
@@ -3568,6 +3640,10 @@ impl App {
             };
             self.cull.flash = Some((text, std::time::Instant::now()));
         }
+        if matches!(self.module, Module::Library | Module::Cull) {
+            self.rate_shown(f, rating, flag, label);
+            return;
+        }
         if let (Some(r), Some(e)) = (rating, self.search.get_mut(f)) {
             e.rating = r;
         }
@@ -3721,6 +3797,7 @@ impl App {
         }
         let (mut picked, mut rejected) = (0, 0);
         let mut undo: Vec<(PathBuf, i8)> = vec![];
+        self.lib.own_undo = true; // one undo for all of them, below
         for g in &groups {
             // Flags and stars as saved: `meta` only holds photos whose thumbnails have loaded.
             let state: std::collections::HashMap<PathBuf, (i8, u8)> = g.iter().map(|f| {
@@ -3733,6 +3810,7 @@ impl App {
                 if flag > 0 { picked += 1 } else { rejected += 1 }
             }
         }
+        self.lib.own_undo = false;
         self.cull.flash = Some((format!("Picked {picked} \u{b7} rejected {rejected}"), std::time::Instant::now()));
         self.status = format!("{} burst{}: picked {picked} sharpest, marked {rejected} as rejects. Nothing is deleted; Ctrl+Z puts every flag back.", groups.len(), if groups.len() == 1 { "" } else { "s" });
         self.cull.burst_undo = (!undo.is_empty()).then_some(undo);
@@ -3741,9 +3819,11 @@ impl App {
     /// Put back the flags the last Pick the sharpest changed, in one step.
     fn undo_bursts(&mut self) {
         let Some(undo) = self.cull.burst_undo.take() else { return };
+        self.lib.own_undo = true;
         for (f, flag) in &undo {
             self.rate(f, None, Some(*flag), None);
         }
+        self.lib.own_undo = false;
         self.cull.flash = Some(("Burst picks undone".into(), std::time::Instant::now()));
         self.status = format!("Put back the flags on {} frame{}", undo.len(), if undo.len() == 1 { "" } else { "s" });
     }
@@ -4781,6 +4861,10 @@ impl App {
         if !self.export_sel.is_empty() {
             return self.export_sel.clone();
         }
+        // The photos selected together, as the Print button says.
+        if self.lib_multi.len() >= 2 && matches!(self.module, Module::Library | Module::Cull) {
+            return self.in_shown_order(&self.lib_multi);
+        }
         self.lib_visible().into_iter().filter(|f| self.meta.get(f).is_none_or(|m| m.flag >= 0)).collect()
     }
 
@@ -4791,14 +4875,15 @@ impl App {
             let e = ext_of(&real).to_lowercase();
             let kind = if load::is_raw(&real) { 0 } else if e == "jpg" || e == "jpeg" { 1 } else if e == "tif" || e == "tiff" { 2 } else { 3 };
             let m = self.meta.get(*f).copied().unwrap_or_default();
-            let rating_ok = match self.lib_rating { 1 => m.rating >= 1 && m.flag >= 0, 2 => m.rating >= 3 && m.flag >= 0, 3 => m.flag > 0, _ => true };
+            let rating_ok = self.lib_rating == 0 || (m.rating as usize >= self.lib_rating && (m.flag >= 0 || self.lib_status == 3));
+            let label_ok = self.lib.labels == [false; 5] || m.label.checked_sub(1).is_some_and(|k| self.lib.labels[(k as usize).min(4)]);
             // The full search once its details are in; the file name meanwhile.
             let found = q.trim().is_empty() || match self.search.get(*f) {
                 Some(e) => crate::library::matches(e, &q),
                 None => f.file_name().unwrap_or_default().to_string_lossy().to_lowercase().contains(q.trim()),
             };
-            let status_ok = match self.lib_status { 1 => m.edited, 2 => m.neg, 3 => m.flag < 0, _ => true };
-            self.lib_filter[kind] && status_ok && rating_ok && found
+            let status_ok = match self.lib_status { 1 => m.edited, 2 => m.neg, 3 => m.flag < 0, 4 => m.flag > 0, 5 => m.flag == 0 && m.rating == 0, _ => true };
+            self.lib_filter[kind] && status_ok && rating_ok && label_ok && found
         }).cloned().collect();
         if self.stack_bursts && !self.bursts.is_empty() {
             let shown: std::collections::HashSet<PathBuf> = v.iter().cloned().collect();
@@ -4848,89 +4933,56 @@ impl App {
     }
 
     fn library_left(&mut self, ui: &mut Ui) {
-        ui.label(caps("Roll"));
-        ui.add_space(2.0);
-        match self.folder.clone() {
-            None if self.collection.is_none() => {
-                ui.label(RichText::new("No roll open").color(TEXT3));
-            }
-            None => {
-                ui.label(RichText::new("Showing a collection").size(12.0).color(TEXT2));
-            }
-            Some(dir) => {
-                if let Some(parent) = dir.parent()
-                    && ui.add(egui::Button::new(RichText::new("‹  Up one level").color(TEXT2)).fill(Color32::TRANSPARENT).stroke(Stroke::NONE)).clicked()
-                {
-                    self.open_path(ui.ctx(), &parent.to_path_buf());
-                    return;
-                }
-                let name = dir.file_name().unwrap_or_default().to_string_lossy().to_string();
-                list_row(ui, &name, &self.files.len().to_string(), true);
-                for s in self.subdirs.clone().iter().take(40) {
-                    if list_row(ui, &format!("   {}", s.file_name().unwrap_or_default().to_string_lossy()), "", false).clicked() {
-                        self.open_path(ui.ctx(), s);
-                        return;
-                    }
-                }
-            }
+        // Previews progress, only while they are still being made. It keeps its place; the rest scrolls.
+        let left = self.previews_left();
+        if left > 0 {
+            egui::Panel::bottom("lib_previews").show_separator_line(false).frame(egui::Frame::new().fill(PANEL)).show(ui, |ui| {
+                egui::Frame::new().fill(CARD).corner_radius(8).inner_margin(10.0).show(ui, |ui| ui.vertical(|ui| {
+                    let (n, made) = (self.files.len(), self.files.len().saturating_sub(left));
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Previews").size(12.0).color(TEXT2));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(RichText::new(format!("{made}/{n}")).monospace().color(TEXT2)));
+                    });
+                    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 4.0), Sense::hover());
+                    ui.painter().rect_filled(r, 2.0, BTN_BORDER);
+                    ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(r.width() * made as f32 / n.max(1) as f32, 4.0)), 2.0, ACCENT);
+                }));
+            });
         }
-        self.collections_panel(ui);
-        ui.add_space(18.0);
-        // Every filter in one place: type, rating and status.
-        ui.label(caps("Show"));
-        ui.horizontal_wrapped(|ui| {
-            for (i, n) in ["RAW", "JPEG", "TIFF", "Other"].into_iter().enumerate() {
-                if filter_chip(ui, n, self.lib_filter[i]).clicked() {
-                    self.lib_filter[i] = !self.lib_filter[i];
-                }
+        egui::ScrollArea::vertical().id_salt("lib_left").auto_shrink([false, false]).show(ui, |ui| {
+            ui.label(caps("Roll"));
+            ui.add_space(2.0);
+            self.folder_list(ui);
+            self.collections_panel(ui);
+            ui.add_space(18.0);
+            self.filters_panel(ui);
+            ui.add_space(18.0);
+            ui.label(caps("Watch folder"));
+            let toggle = |ui: &mut Ui, label: &str, v: &mut bool, tip: &str| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(label).size(12.5).color(LABEL)).on_hover_text(tip);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| switch(ui, v));
+                });
+            };
+            toggle(ui, "Pick up new frames", &mut self.watch, "For a scanner or tethered camera that saves into this folder. New files appear within two seconds");
+            if self.watch {
+                toggle(ui, "Open each new photo", &mut self.watch_open, "Jump straight to the newest arrival");
+                toggle(ui, "Give it these settings", &mut self.watch_apply, "New frames get the open photo's look and film conversion (handy when scanning a roll)");
             }
         });
-        ui.add_space(8.0);
-        segmented(ui, &mut self.lib_rating, &["All", "1+ stars", "3+ stars", "Picks"]);
-        ui.add_space(8.0);
-        // One status at a time; click the chosen one again to show everything.
-        let counts = [self.files.len(), self.meta.values().filter(|m| m.edited).count(), self.meta.values().filter(|m| m.neg).count(), self.meta.values().filter(|m| m.flag < 0).count()];
-        for (k, name) in ["Any status", "Edited", "Film scans", "Rejects"].into_iter().enumerate() {
-            if list_row(ui, name, &counts[k].to_string(), self.lib_status == k).clicked() {
-                self.lib_status = if self.lib_status == k { 0 } else { k };
-            }
-        }
-        ui.add_space(18.0);
-        ui.label(caps("Watch folder"));
-        let toggle = |ui: &mut Ui, label: &str, v: &mut bool, tip: &str| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(label).size(12.5).color(LABEL)).on_hover_text(tip);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| switch(ui, v));
-            });
-        };
-        toggle(ui, "Pick up new frames", &mut self.watch, "For a scanner or tethered camera that saves into this folder. New files appear within two seconds");
-        if self.watch {
-            toggle(ui, "Open each new photo", &mut self.watch_open, "Jump straight to the newest arrival");
-            toggle(ui, "Give it these settings", &mut self.watch_apply, "New frames get the open photo's look and film conversion (handy when scanning a roll)");
-        }
-        // Previews progress only while it is still working.
-        if self.thumb_ready.len() >= self.files.len() {
-            return;
-        }
-        ui.add_space((ui.available_height() - 62.0).max(18.0));
-        let loaded = self.thumb_ready.len() as f32 / self.files.len().max(1) as f32;
-        egui::Frame::new().fill(CARD).corner_radius(8).inner_margin(10.0).show(ui, |ui| ui.vertical(|ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Previews").size(12.0).color(TEXT2));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(RichText::new(format!("{}/{}", self.thumb_ready.len(), self.files.len())).monospace().color(TEXT2)));
-            });
-            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 4.0), Sense::hover());
-            ui.painter().rect_filled(r, 2.0, BTN_BORDER);
-            ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(r.width() * loaded, 4.0)), 2.0, ACCENT);
-        }));
     }
 
     fn library_toolbar(&mut self, ui: &mut Ui) {
         ui.horizontal_centered(|ui| {
             // Filters live in the left column; the toolbar holds how the grid looks and what to make from it.
+            self.sort_menu(ui);
             if filter_chip(ui, "Stack bursts", self.stack_bursts).on_hover_text("Show bursts and duplicate shots as one thumbnail with a count. Right-click one to open its stack").clicked() {
                 self.stack_bursts = !self.stack_bursts;
+            }
+            let wide = ui.available_width() > 330.0;
+            if wide {
+                ui.label(RichText::new(self.shown_count()).size(12.0).color(TEXT2));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let has = !self.files.is_empty();
@@ -4957,8 +5009,10 @@ impl App {
                     });
                 });
                 ui.add_space(8.0);
-                plain_slider(ui, &mut self.thumb_size, 120.0, 320.0, 110.0).on_hover_text("Thumbnail size");
-                ui.label(RichText::new("Size").size(12.0).color(TEXT3));
+                plain_slider(ui, &mut self.thumb_size, 120.0, 320.0, if wide { 110.0 } else { 70.0 }).on_hover_text("Thumbnail size");
+                if wide {
+                    ui.label(RichText::new("Size").size(12.0).color(TEXT3));
+                }
             });
         });
     }
@@ -4966,26 +5020,11 @@ impl App {
     fn library_grid(&mut self, ui: &mut Ui) {
         self.want_bursts(&ui.ctx().clone());
         let visible = self.lib_visible();
-        if self.files.is_empty() {
-            ui.centered_and_justified(|ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(ui.available_height() / 2.0 - 110.0);
-                    let (r, _) = ui.allocate_exact_size(vec2(56.0, 56.0), Sense::hover());
-                    paint_mark(ui.painter(), r, TEXT2);
-                    ui.add_space(10.0);
-                    ui.label(RichText::new("No roll yet").family(display()).size(30.0).color(BONE).extra_letter_spacing(-0.4));
-                    ui.label(RichText::new("Open a folder of RAW, JPEG or TIFF frames, or drop them here.").color(TEXT2));
-                    ui.add_space(8.0);
-                    if primary(ui, "Open roll…", true).clicked()
-                        && let Some(d) = rfd::FileDialog::new().pick_folder()
-                    {
-                        self.open_path(ui.ctx(), &d);
-                    }
-                    if ui.button("Import from a memory card…").clicked() {
-                        self.open_import();
-                    }
-                });
-            });
+        self.keep_selection_shown(&visible);
+        let area = ui.max_rect();
+        if visible.is_empty() {
+            self.library_empty(ui);
+            self.drop_hint(ui, area);
             return;
         }
         let (mut select, mut open, mut copy, mut remove) = (None, None, None, None);
@@ -5005,9 +5044,16 @@ impl App {
         let cols = ((ui.available_width() + gap) / (self.thumb_size + gap)).floor().max(1.0) as usize;
         let cell = (ui.available_width() - gap * (cols - 1) as f32) / cols as f32 - 0.5;
         let rows: Vec<&[PathBuf]> = visible.chunks(cols).collect();
+        self.grid_keys(&ui.ctx().clone(), &visible, cols);
+        // Set out here, where `show_rows` reads it: with another gap inside, every row jumped 6 px as it scrolled by.
+        ui.spacing_mut().item_spacing = vec2(gap, gap);
+        let (row_h, pitch) = (cell / 1.5 + 26.0, cell / 1.5 + 26.0 + gap);
+        let mut scroll = egui::ScrollArea::vertical().auto_shrink([false, false]);
+        if let Some(y) = self.grid_scroll(&visible, cols, pitch) {
+            scroll = scroll.vertical_scroll_offset(y);
+        }
         // Only the rows on screen are laid out, so folders of thousands of photos scroll smoothly.
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, cell / 1.5 + 26.0, rows.len(), |ui, range| {
-            ui.spacing_mut().item_spacing = vec2(gap, gap);
+        let drawn = scroll.show_rows(ui, row_h, rows.len(), |ui, range| {
             for row in &rows[range] {
                 ui.horizontal(|ui| {
                     for f in row.iter() {
@@ -5019,6 +5065,8 @@ impl App {
                             ui.painter().rect_filled(r, 6.0, CARD);
                             if let Some(t) = self.thumb(f) {
                                 egui::Image::new(t).corner_radius(4).paint_at(ui, fit_rect(t, r));
+                            } else if self.lib.failed.contains(f) {
+                                ui.painter().text(r.center(), Align2::CENTER_CENTER, "Can't read this file", FontId::proportional(12.0), TEXT2);
                             }
                             let r = resp.rect;
                             // Type badge and edited mark, as in the mockup.
@@ -5043,8 +5091,14 @@ impl App {
                                 ui.painter().rect_filled(Rect::from_center_size(c, vec2(18.0, 18.0)), 4.0, Color32::from_rgba_unmultiplied(20, 20, 22, 215));
                                 ui.painter().circle_filled(c, 3.5, ACCENT);
                             }
+                            if m.flag < 0 {
+                                ui.painter().text(r.center(), Align2::CENTER_CENTER, "×", FontId::proportional(28.0), TEXT2);
+                            }
                             if m.label > 0 {
-                                ui.painter().rect_filled(Rect::from_min_max(pos2(r.right() - 26.0, r.bottom() - 6.0), pos2(r.right() - 6.0, r.bottom() - 2.0)), 2.0, LABEL_COLORS[(m.label - 1).min(4) as usize]);
+                                // A dot, as in the filmstrip.
+                                let c = pos2(r.right() - 14.0, r.bottom() - 14.0);
+                                ui.painter().circle_filled(c, 6.0, LABEL_COLORS[(m.label - 1).min(4) as usize]);
+                                ui.painter().circle_stroke(c, 6.5, Stroke::new(1.5, INK));
                             }
                             let (stacked, in_open) = self.burst_badge(f);
                             if stacked > 0 {
@@ -5057,6 +5111,9 @@ impl App {
                                     ui.painter().rect_stroke(Rect::from_min_size(b.min + vec2(4.0 + o, 4.0 - o + 2.0), vec2(5.0, 6.0)), 1.0, Stroke::new(1.0, TEXT), egui::StrokeKind::Inside);
                                 }
                                 ui.painter().galley(b.min + vec2(14.0, 2.0), g, TEXT);
+                                if ui.interact(b.expand(4.0), resp.id.with("stack"), Sense::click()).on_hover_text("Open this stack").clicked() {
+                                    burst_toggle = Some(f.clone());
+                                }
                             }
                             if in_open {
                                 ui.painter().hline(r.x_range(), r.bottom() + 2.0, Stroke::new(2.0, TEXT2));
@@ -5157,7 +5214,8 @@ impl App {
                             });
                             let sel = self.lib_sel.as_ref() == Some(f) || in_multi;
                             if sel {
-                                ui.painter().rect_stroke(r.expand(2.0), 7.0, Stroke::new(2.0, ACCENT), egui::StrokeKind::Outside);
+                                // 3 px beyond the picture is what the scroll area lets through at its edges.
+                                ui.painter().rect_stroke(r.expand(1.0), 7.0, Stroke::new(2.0, ACCENT), egui::StrokeKind::Outside);
                             } else if resp.hovered() {
                                 ui.painter().rect_stroke(r.expand(1.0), 7.0, Stroke::new(1.0, hex(0x55555C)), egui::StrokeKind::Outside);
                             }
@@ -5171,41 +5229,20 @@ impl App {
                                 Some(o) => format!("{} · {}", o.file_name().unwrap_or_default().to_string_lossy(), f.extension().unwrap_or_default().to_string_lossy().replace("copy", "copy ")),
                                 None => f.file_name().unwrap_or_default().to_string_lossy().to_string(),
                             };
-                            ui.add(egui::Label::new(RichText::new(name).size(12.0).color(if sel { TEXT } else { LABEL })).truncate());
+                            // Among several selected, the one the panel on the right shows is inverted.
+                            let main = in_multi && self.lib_sel.as_ref() == Some(f);
+                            let text = RichText::new(name).size(12.0).color(if main { INK } else if sel { TEXT } else { LABEL });
+                            ui.add(egui::Label::new(if main { text.background_color(BONE) } else { text }).truncate());
                         });
                     }
                 });
             }
         });
+        self.grid_drawn(drawn.state.clamped_offset().y, drawn.inner_rect.height(), cols, pitch);
+        self.drop_hint(ui, area);
         if let Some(f) = select {
-            // Ctrl/Cmd-click adds or removes one photo; Shift-click selects a run (for panoramas).
-            if cmd || shift {
-                if self.lib_multi.is_empty()
-                    && let Some(s) = &self.lib_sel
-                {
-                    self.lib_multi.push(s.clone());
-                }
-                if shift {
-                    let (a, b) = (self.lib_sel.as_ref().and_then(|s| visible.iter().position(|v| v == s)), visible.iter().position(|v| *v == f));
-                    if let (Some(a), Some(b)) = (a, b) {
-                        for v in &visible[a.min(b)..=a.max(b)] {
-                            if !self.lib_multi.contains(v) {
-                                self.lib_multi.push(v.clone());
-                            }
-                        }
-                    }
-                } else if let Some(i) = self.lib_multi.iter().position(|v| *v == f) {
-                    self.lib_multi.remove(i);
-                } else {
-                    self.lib_multi.push(f.clone());
-                }
-                if self.lib_multi.len() >= 2 {
-                    self.status = format!("{} photos selected: right-click to merge them into a panorama", self.lib_multi.len());
-                }
-            } else {
-                self.lib_multi.clear();
-            }
-            self.lib_sel = Some(f);
+            // Ctrl/Cmd-click adds or removes one photo; Shift-click selects everything up to it.
+            self.click_photo(&visible, &f, cmd, shift);
         }
         if let Some(sel) = hdr {
             let groups = sel.then(|| {
@@ -5362,226 +5399,6 @@ impl App {
             }
             self.save_collections();
         }
-    }
-
-    /// Keywords of the selected photo (or of every selected photo, when several are): chips with ×, and a field.
-    /// Title and caption of the selected photo, saved with its edits when a field loses focus.
-    fn caption_panel(&mut self, ui: &mut Ui, f: &Path) {
-        if self.info_text.0.as_deref() != Some(f) {
-            let q = if self.current.as_deref() == Some(f) { self.params.clone() } else { params_for(f) };
-            self.info_text = (Some(f.to_path_buf()), q.title, q.caption);
-        }
-        ui.add_space(12.0);
-        ui.label(caps("Title and caption"));
-        let t = ui.add(egui::TextEdit::singleline(&mut self.info_text.1).hint_text("Title").desired_width(f32::INFINITY));
-        let c = ui.add(egui::TextEdit::multiline(&mut self.info_text.2).hint_text("Caption").desired_rows(2).desired_width(f32::INFINITY));
-        if t.lost_focus() || c.lost_focus() {
-            let (title, caption) = (self.info_text.1.trim().to_string(), self.info_text.2.trim().to_string());
-            let mut q = params_for(f);
-            if q.title != title || q.caption != caption {
-                (q.title, q.caption) = (title.clone(), caption.clone());
-                if write_params(f, &q).is_ok() && self.current.as_deref() == Some(f) {
-                    (self.params.title, self.params.caption) = (title.clone(), caption.clone());
-                    for h in &mut self.history {
-                        (h.title, h.caption) = (title.clone(), caption.clone());
-                    }
-                }
-                self.reindex(f);
-            }
-        }
-    }
-
-    fn keywords_panel(&mut self, ui: &mut Ui, f: &Path) {
-        let targets: Vec<PathBuf> = if self.lib_multi.len() >= 2 && self.lib_multi.iter().any(|m| m == f) { self.lib_multi.clone() } else { vec![f.to_path_buf()] };
-        let kws = params_for(f).keywords;
-        ui.add_space(12.0);
-        ui.horizontal(|ui| {
-            ui.label(caps("Keywords"));
-            if targets.len() > 1 {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(RichText::new(format!("{} photos", targets.len())).size(11.0).color(TEXT3)));
-            }
-        });
-        let mut remove = None;
-        // Only take a row for chips when there are some; an empty row left a gap under the heading.
-        if !kws.is_empty() { ui.horizontal_wrapped(|ui| {
-            for k in &kws {
-                if chip(ui, &format!("{k}  ×"), false).on_hover_text("Remove").clicked() {
-                    remove = Some(k.clone());
-                }
-            }
-        }); }
-        let resp = ui.add(egui::TextEdit::singleline(&mut self.kw_text).hint_text("Add keywords, for example street, Lisbon").desired_width(f32::INFINITY));
-        let add = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        let mut change: Option<(Vec<String>, Option<String>)> = None;
-        if add {
-            let new = crate::library::split_keywords(&self.kw_text);
-            self.kw_text.clear();
-            if !new.is_empty() {
-                change = Some((new, None));
-            }
-            resp.request_focus();
-        }
-        if let Some(r) = remove {
-            change = Some((vec![], Some(r)));
-        }
-        if let Some((add, rm)) = change {
-            for t in &targets {
-                let mut q = params_for(t);
-                for k in &add {
-                    if !q.keywords.iter().any(|o| o.eq_ignore_ascii_case(k)) {
-                        q.keywords.push(k.clone());
-                    }
-                }
-                if let Some(r) = &rm {
-                    q.keywords.retain(|o| !o.eq_ignore_ascii_case(r));
-                }
-                if write_params(t, &q).is_ok() {
-                    self.meta.insert(t.clone(), Meta::of(&q));
-                    // The open photo's settings in memory must not write the old keywords back.
-                    if self.current.as_deref() == Some(t.as_path()) {
-                        self.params.keywords = q.keywords.clone();
-                        for h in &mut self.history {
-                            h.keywords = q.keywords.clone();
-                        }
-                    }
-                }
-                self.reindex(t);
-            }
-        }
-    }
-
-    fn library_info(&mut self, ui: &mut Ui) {
-        let Some(f) = self.lib_sel.clone() else {
-            ui.label(RichText::new("Select a frame").color(TEXT3));
-            return;
-        };
-        let w = ui.available_width();
-        match self.thumb(&f) {
-            Some(t) => {
-                let (r, _) = ui.allocate_exact_size(vec2(w, w / 1.5), Sense::hover());
-                ui.painter().rect_filled(r, 6.0, CARD);
-                egui::Image::new(t).corner_radius(4).paint_at(ui, fit_rect(t, r));
-            }
-            None => {
-                let (r, _) = ui.allocate_exact_size(vec2(w, w / 1.5), Sense::hover());
-                ui.painter().rect_filled(r, 6.0, CARD);
-            }
-        }
-        ui.add_space(6.0);
-        ui.add(egui::Label::new(RichText::new(f.file_name().unwrap_or_default().to_string_lossy()).family(semi()).size(14.0)).truncate());
-        ui.add_space(8.0);
-        let real = load::copy_of(&f).unwrap_or(f.clone());
-        let meta = std::fs::metadata(&real).ok();
-        let mm = self.meta.get(&f).copied();
-        // The camera's details, read once for the selected photo (search already finds by them: iso>1600, f<2.8).
-        if self.info_shot.as_ref().is_none_or(|(p, _)| *p != real) {
-            self.info_shot = Some((real.clone(), crate::lens::shot(&real)));
-        }
-        let shot = self.info_shot.as_ref().and_then(|(_, s)| s.clone()).unwrap_or_default();
-        let camera = [shot.make.trim(), shot.model.trim()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" ");
-        // "NIKON CORPORATION NIKON D3S" reads as "NIKON D3S".
-        let camera = match shot.make.split_whitespace().next() { Some(m) if shot.model.to_lowercase().starts_with(&m.to_lowercase()) => shot.model.trim().to_string(), _ => camera };
-        let shutter = if shot.shutter <= 0.0 { String::new() } else if shot.shutter < 0.5 { format!("1/{} s", (1.0 / shot.shutter).round()) } else { format!("{} s", (shot.shutter * 10.0).round() / 10.0) };
-        let exposure = [
-            if shot.focal > 0.0 { format!("{:.0} mm", shot.focal) } else { String::new() },
-            if shot.fnum > 0.0 { format!("f/{}", (shot.fnum * 10.0).round() / 10.0) } else { String::new() },
-            shutter,
-            if shot.iso > 0.0 { format!("ISO {:.0}", shot.iso) } else { String::new() },
-        ].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("  ");
-        let taken = shot.taken.get(..16).map(|t| t.replacen(':', "-", 2)).unwrap_or_default();
-        let rows = [
-            ("Type", if load::is_raw(&real) { format!("{} raw", ext_of(&real)) } else { ext_of(&real) }),
-            ("File size", meta.as_ref().map(|m| if m.len() < 1_000_000 { format!("{:.0} KB", (m.len() as f64 / 1e3).ceil()) } else { format!("{:.1} MB", m.len() as f64 / 1e6) }).unwrap_or_default()),
-            ("Status", match mm { Some(m) if m.neg => "Film scan".into(), Some(m) if m.edited => "Edited".into(), _ => if real != f { "Virtual copy".into() } else { "Unedited".into() } }),
-            ("Camera", camera),
-            ("Lens", shot.lens.trim().to_string()),
-            ("Exposure", exposure),
-            ("Taken", taken),
-        ];
-        let rows: Vec<_> = rows.into_iter().filter(|(_, v)| !v.is_empty()).collect();
-        for (k, v) in rows {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(k).size(12.0).color(TEXT3));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(RichText::new(v).size(12.0)));
-            });
-        }
-        let gps = if self.current.as_ref() == Some(&f) { self.params.gps } else { mm.and_then(|m| m.gps) };
-        if let Some(g) = gps {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Location").size(12.0).color(TEXT3));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add(egui::Button::new(RichText::new("Map").size(12.0)).small()).on_hover_text("Open this place on OpenStreetMap").clicked() {
-                        ui.ctx().open_url(egui::OpenUrl::new_tab(crate::geotag::map_url(&g.gps())));
-                    }
-                    ui.label(RichText::new(crate::geotag::describe(&g.gps())).size(12.0));
-                });
-            });
-        }
-        // Rating and flag, also on the keyboard: 0–5, P pick, X reject, U clear.
-        let m = self.meta.get(&f).copied().unwrap_or_default();
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Rating").size(12.0).color(TEXT3));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                for (flag, name) in [(-1i8, "Reject"), (1, "Pick")] {
-                    if chip(ui, name, m.flag == flag).on_hover_text(if flag > 0 { "P" } else { "X" }).clicked() {
-                        self.rate(&f, None, Some(if m.flag == flag { 0 } else { flag }), None);
-                    }
-                }
-                // 24 px per star: the minimum target size. Empty stars use the control border colour (3:1).
-                let (r, resp) = ui.allocate_exact_size(vec2(120.0, 24.0), Sense::click());
-                let hover = resp.hover_pos().map(|p| (((p.x - r.left()) / 24.0) as u8 + 1).min(5));
-                for i in 0..5u8 {
-                    let c = pos2(r.left() + 12.0 + i as f32 * 24.0, r.center().y);
-                    let lit = i < hover.unwrap_or(m.rating);
-                    paint_stars(ui.painter(), c, 1, 6.5, if lit { if hover.is_some() { TEXT2 } else { ACCENT } } else { BTN_BORDER });
-                }
-                if resp.clicked()
-                    && let Some(p) = resp.interact_pointer_pos()
-                {
-                    let n = (((p.x - r.left()) / 24.0) as u8 + 1).min(5);
-                    self.rate(&f, Some(if n == m.rating { 0 } else { n }), None, None);
-                }
-            });
-        });
-        ui.horizontal(|ui| {
-            // The colour's name too, so the label doesn't rely on colour alone.
-            let name = m.label.checked_sub(1).and_then(|k| ["Red", "Yellow", "Green", "Blue", "Purple"].get(k as usize)).map_or(String::new(), |n| format!(" · {n}"));
-            ui.label(RichText::new(format!("Label{name}")).size(12.0).color(TEXT3));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                for k in (0..5u8).rev() {
-                    let (r, resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
-                    let on = m.label == k + 1;
-                    ui.painter().circle_filled(r.center(), if on { 6.5 } else { 5.5 }, LABEL_COLORS[k as usize].gamma_multiply(if on { 1.0 } else { 0.8 }));
-                    if on {
-                        ui.painter().circle_stroke(r.center(), 7.5, Stroke::new(1.0, TEXT));
-                    }
-                    if resp.on_hover_text(["Red", "Yellow", "Green", "Blue", "Purple"][k as usize]).clicked() {
-                        self.rate(&f, None, None, Some(k + 1));
-                    }
-                }
-            });
-        });
-        self.keywords_panel(ui, &f);
-        self.caption_panel(ui, &f);
-        ui.add_space(12.0);
-        ui.columns(2, |c| {
-            if c[0].add(egui::Button::new("Open as negative").min_size(vec2(c[0].available_width(), 32.0))).clicked() {
-                let mut q = params_for(&f);
-                q.neg.enabled = true;
-                if write_params(&f, &q).is_ok() {
-                    self.meta.insert(f.clone(), Meta::of(&q));
-                }
-                self.module = Module::Negative;
-                self.select(c[0].ctx(), f.clone());
-            }
-            c[1].scope(|ui| {
-                ui.spacing_mut().interact_size.x = ui.available_width();
-                if ui.add(egui::Button::new(RichText::new("Open in Develop").color(INK).family(semi())).fill(BONE).stroke(Stroke::NONE).min_size(vec2(ui.available_width(), 32.0))).clicked() {
-                    self.module = Module::Develop;
-                    self.select(ui.ctx(), f.clone());
-                }
-            });
-        });
     }
 
     /// Roll notes for the open folder, and the selected frame's own notes. Saved as they are typed.
@@ -7495,6 +7312,8 @@ impl App {
             return;
         }
         let cur = self.lib_sel.as_ref().and_then(|s| vis.iter().position(|f| f == s));
+        self.lib.fresh = false;
+        self.lib_multi.clear();
         if self.module == Module::Cull && self.cull.skip_soft
             && let Some(c) = cur
         {
@@ -7512,6 +7331,7 @@ impl App {
         }
         let i = cur.map_or(0, |i| (i as isize + d).clamp(0, vis.len() as isize - 1) as usize);
         self.lib_sel = Some(vis[i].clone());
+        self.select_one();
     }
 
     fn new_copy_of_current(&mut self) {
@@ -7898,6 +7718,7 @@ impl eframe::App for App {
     /// A caption still being typed is not saved until its field loses focus: save it when the window closes.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.commit();
+        self.close_library();
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {

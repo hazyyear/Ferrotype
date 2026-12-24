@@ -4,6 +4,7 @@
 
 use crate::develop::Params;
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
 /// What a search looks at for one photo.
@@ -19,14 +20,9 @@ pub struct Entry {
     pub date: String,
 }
 
-/// Gather the searchable details of `path` (reads its EXIF, so do it off the UI thread).
-pub fn entry(path: &Path, p: &Params) -> Entry {
-    let roll = path.parent().and_then(crate::roll::read);
-    entry_in(path, p, roll.as_ref())
-}
-
-/// `entry`, with the roll notes of the photo's folder already read (`Rolls` reads each folder's once).
-pub fn entry_in(path: &Path, p: &Params, roll: Option<&crate::roll::Roll>) -> Entry {
+/// Gather the searchable details of `path` (reads its EXIF, so do it off the UI thread), with the roll notes of its
+/// folder already read (`Rolls` reads each folder's once).
+fn entry_in(path: &Path, p: &Params, roll: Option<&crate::roll::Roll>) -> Entry {
     let mut shot = crate::lens::shot(path).unwrap_or_default();
     if let Some(r) = roll {
         crate::roll::fill_shot_from(r, &r.frame(path), &mut shot);
@@ -64,83 +60,353 @@ pub fn entry_in(path: &Path, p: &Params, roll: Option<&crate::roll::Roll>) -> En
 enum Term {
     /// Must appear somewhere (or must not, with a leading `-`).
     Word(String, bool),
-    /// iso, focal, f, stars or date compared with a value: `iso>=1600`, `focal<35`, `f<2.8`, `stars>=3`, `date>2026-05`.
-    Cmp(String, String, String),
+    /// iso, focal, f, stars or date compared with a value: `iso>=1600`, `focal<35`, `f<2.8`, `stars>=3`, `date>2026-05`
+    /// (or, with a leading `-`, not so).
+    Cmp(String, String, String, bool),
+}
+
+/// What can be compared with a number (or, for date, with a day, a month or a year).
+const FIELDS: [&str; 6] = ["iso", "focal", "f", "stars", "rating", "date"];
+const OPS: [&str; 6] = [">=", "<=", "=", ">", "<", ":"];
+
+/// The words of a search. "Quoted phrases" stay together, and "iso > 1600" reads as "iso>1600".
+fn tokens(q: &str) -> Vec<(String, bool)> {
+    let mut raw: Vec<(String, bool)> = vec![];
+    let mut rest = q.trim();
+    while !rest.is_empty() {
+        // -"two words" leaves out a phrase.
+        let (minus, body) = match rest.strip_prefix("-\"") {
+            Some(r) => ("-", Some(r)),
+            None => ("", rest.strip_prefix('"')),
+        };
+        let (tok, next) = match body {
+            Some(r) => r.find('"').map_or((r, ""), |e| (&r[..e], &r[e + 1..])),
+            None => rest.find(char::is_whitespace).map_or((rest, ""), |e| (&rest[..e], &rest[e..])),
+        };
+        rest = next.trim_start();
+        let t = tok.trim().to_lowercase();
+        if !t.is_empty() {
+            raw.push((format!("{minus}{t}"), body.is_some()));
+        }
+    }
+    let mut out: Vec<(String, bool)> = vec![];
+    for (t, quoted) in raw {
+        // A comparison typed with spaces: "iso", ">", "1600".
+        if !quoted && let Some((prev, false)) = out.last_mut() {
+            let field = |s: &str| FIELDS.contains(&s.trim_start_matches('-'));
+            let open = OPS.iter().any(|o| prev.strip_suffix(o).is_some_and(field));
+            if open || (field(prev) && OPS.iter().any(|o| t.starts_with(o))) {
+                prev.push_str(&t);
+                continue;
+            }
+        }
+        out.push((t, quoted));
+    }
+    out
+}
+
+/// Field, comparison and value of "iso>=1600", when `tok` is one (the value may be missing or wrong).
+fn comparison(tok: &str) -> Option<(&'static str, &'static str, String)> {
+    FIELDS.iter().find_map(|f| {
+        let r = tok.strip_prefix(f)?;
+        let op = OPS.iter().find(|o| r.starts_with(**o))?;
+        Some((*f, *op, r[op.len()..].trim_end_matches("mm").trim_start_matches("f/").to_string()))
+    })
 }
 
 fn parse(q: &str) -> Vec<Term> {
-    let mut out = vec![];
-    // "quoted phrases" stay together.
-    let mut rest = q.trim();
-    while !rest.is_empty() {
-        let (tok, next) = if let Some(r) = rest.strip_prefix('"') {
-            match r.find('"') {
-                Some(e) => (&r[..e], &r[e + 1..]),
-                None => (r, ""),
-            }
-        } else {
-            match rest.find(char::is_whitespace) {
-                Some(e) => (&rest[..e], &rest[e..]),
-                None => (rest, ""),
-            }
+    tokens(q).into_iter().filter_map(|(tok, quoted)| {
+        let (want, word) = match tok.strip_prefix('-') {
+            Some(w) if !w.is_empty() => (false, w),
+            _ => (true, tok.as_str()),
         };
-        rest = next.trim_start();
-        let tok = tok.trim().to_lowercase();
-        if tok.is_empty() {
-            continue;
+        match comparison(word).filter(|_| !quoted) {
+            // Still being typed ("iso>"): it says nothing yet, so it hides nothing.
+            Some((_, _, v)) if v.is_empty() => None,
+            Some((f, op, v)) => Some(Term::Cmp(f.to_string(), op.to_string(), v, want)),
+            None => Some(Term::Word(word.to_string(), want)),
         }
-        let field = ["iso", "focal", "f", "stars", "rating", "date"].iter().find_map(|f| {
-            let r = tok.strip_prefix(f)?;
-            let op = [">=", "<=", "=", ">", "<", ":"].iter().find(|o| r.starts_with(**o))?;
-            let v = r[op.len()..].trim_end_matches("mm").to_string();
-            (!v.is_empty()).then(|| Term::Cmp(f.to_string(), op.to_string(), v))
-        });
-        out.push(field.unwrap_or_else(|| match tok.strip_prefix('-') {
-            Some(w) if !w.is_empty() => Term::Word(w.to_string(), false),
-            _ => Term::Word(tok, true),
-        }));
-    }
-    out
+    }).collect()
+}
+
+/// What is wrong with a search, in words, when it can never find anything: a number that isn't one.
+pub fn search_problem(q: &str) -> Option<String> {
+    parse(q).into_iter().find_map(|t| match t {
+        Term::Cmp(f, _, v, _) if f == "date" => (!v.starts_with(|c: char| c.is_ascii_digit())).then(|| "A date is a year, a month or a day, for example date:2026-05 or date>2026-05-04.".to_string()),
+        Term::Cmp(f, _, v, _) => v.parse::<f32>().is_err().then(|| {
+            let example = match f.as_str() { "iso" => "iso>1600", "focal" => "focal<35", "f" => "f<2.8", _ => "stars>=3" };
+            format!("\u{201c}{v}\u{201d} isn't a number. Try {example}.")
+        }),
+        Term::Word(..) => None,
+    })
 }
 
 /// Whether `e` matches the search `q` (every condition must hold; empty matches everything).
 pub fn matches(e: &Entry, q: &str) -> bool {
     parse(q).iter().all(|t| match t {
         Term::Word(w, want) => e.text.contains(w.as_str()) == *want,
-        Term::Cmp(f, op, v) => {
-            if f == "date" {
-                // Compare as text: 2026-05 is before 2026-05-04, which is before 2026-06.
-                if e.date.is_empty() {
-                    return false;
-                }
-                let d = &e.date[..e.date.len().min(v.len())];
-                return match op.as_str() {
-                    ">" => d > v.as_str(),
-                    ">=" => d >= v.as_str(),
-                    "<" => d < v.as_str(),
-                    "<=" => d <= v.as_str(),
-                    _ => d == v.as_str(),
-                };
-            }
-            let Ok(v) = v.trim_start_matches('f').trim_start_matches('/').parse::<f32>() else { return false };
-            let x = match f.as_str() {
-                "iso" => e.iso,
-                "focal" => e.focal,
-                "f" => e.fnum,
-                _ => e.rating as f32,
-            };
-            if f != "stars" && f != "rating" && x <= 0.0 {
-                return false; // unknown: doesn't match a number
-            }
-            match op.as_str() {
-                ">" => x > v,
-                ">=" => x >= v,
-                "<" => x < v,
-                "<=" => x <= v,
-                _ => (x - v).abs() < 0.05 * v.abs().max(1.0),
+        Term::Cmp(f, op, v, want) => compares(e, f, op, v).is_some_and(|m| m == *want),
+    })
+}
+
+/// Whether a comparison holds; None when the photo doesn't say, or the value isn't one.
+fn compares(e: &Entry, f: &str, op: &str, v: &str) -> Option<bool> {
+    if f == "date" {
+        // Compare as text: 2026-05 is before 2026-05-04, which is before 2026-06.
+        if e.date.is_empty() {
+            return None;
+        }
+        let d = &e.date[..e.date.len().min(v.len())];
+        return Some(match op {
+            ">" => d > v,
+            ">=" => d >= v,
+            "<" => d < v,
+            "<=" => d <= v,
+            _ => d == v,
+        });
+    }
+    let v = v.parse::<f32>().ok()?;
+    let x = match f {
+        "iso" => e.iso,
+        "focal" => e.focal,
+        "f" => e.fnum,
+        _ => e.rating as f32,
+    };
+    if f != "stars" && f != "rating" && x <= 0.0 {
+        return None; // unknown: doesn't match a number
+    }
+    Some(match op {
+        ">" => x > v,
+        ">=" => x >= v,
+        "<" => x < v,
+        "<=" => x <= v,
+        _ => (x - v).abs() < 0.05 * v.abs().max(1.0),
+    })
+}
+
+/// What the Library's photos are ordered by.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum Sort {
+    #[default]
+    Name,
+    Taken,
+    Rating,
+    Edited,
+}
+
+impl Sort {
+    /// Every order: its name, and what it's called forwards and backwards.
+    pub const ALL: [(Sort, &'static str, [&'static str; 2]); 4] = [
+        (Sort::Name, "Name", ["A to Z", "Z to A"]),
+        (Sort::Taken, "Capture time", ["Oldest first", "Newest first"]),
+        (Sort::Rating, "Rating", ["Highest first", "Lowest first"]),
+        (Sort::Edited, "Last edited", ["Latest first", "Earliest first"]),
+    ];
+}
+
+/// Width and height of a photo in pixels, as it is shown (turned upright), without decoding it.
+pub fn pixel_size(path: &Path) -> Option<(u32, u32)> {
+    if !crate::load::is_raw(path) {
+        use image::ImageDecoder;
+        let mut d = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.into_decoder().ok()?;
+        let turned = d.orientation().is_ok_and(|o| matches!(o.to_exif(), 5..=8));
+        let (w, h) = d.dimensions();
+        return Some(if turned { (h, w) } else { (w, h) });
+    }
+    use rawler::{decoders::RawDecodeParams, rawsource::RawSource};
+    let src = RawSource::new(path).ok()?;
+    // `true`: only the frame's size, not its pixels.
+    let raw = rawler::get_decoder(&src).ok()?.raw_image(&src, &RawDecodeParams::default(), true).ok()?;
+    let (w, h) = raw.crop_area.or(raw.active_area).map_or((raw.width, raw.height), |r| (r.d.w, r.d.h));
+    let turned = matches!(raw.orientation.to_u16(), 5..=8);
+    Some(if turned { (h as u32, w as u32) } else { (w as u32, h as u32) })
+}
+
+/// "scan 2" before "scan 10": runs of digits compare as numbers, and capitals don't matter.
+pub fn natural(a: &str, b: &str) -> Ordering {
+    if a == b {
+        return Ordering::Equal;
+    }
+    let digits = |s: &[char]| s.iter().take_while(|c| c.is_ascii_digit()).count();
+    let (x, y): (Vec<char>, Vec<char>) = (a.chars().flat_map(char::to_lowercase).collect(), b.chars().flat_map(char::to_lowercase).collect());
+    let (mut i, mut j) = (0, 0);
+    while i < x.len() && j < y.len() {
+        let (n, m) = (digits(&x[i..]), digits(&y[j..]));
+        let o = if n > 0 && m > 0 {
+            let bare = |s: &[char]| s[s.iter().take_while(|c| **c == '0').count()..].to_vec();
+            let (p, q) = (bare(&x[i..i + n]), bare(&y[j..j + m]));
+            (i, j) = (i + n, j + m);
+            p.len().cmp(&q.len()).then(p.cmp(&q))
+        } else {
+            (i, j) = (i + 1, j + 1);
+            x[i - 1].cmp(&y[j - 1])
+        };
+        if o != Ordering::Equal {
+            return o;
+        }
+    }
+    (x.len() - i).cmp(&(y.len() - j)).then_with(|| a.cmp(b))
+}
+
+/// Put photos in order. `vals` holds what each is ordered by (`Rolls::sort_value`; not used for Name): photos
+/// without a value come last either way round, and equal ones go by name. Virtual copies follow their photo in
+/// number order.
+pub fn order(files: &mut Vec<PathBuf>, sort: Sort, reversed: bool, vals: &std::collections::HashMap<PathBuf, i64>) {
+    struct Key {
+        val: Option<i64>,
+        dir: String,
+        name: String,
+        copy: u64,
+    }
+    let text = |s: &std::ffi::OsStr| s.to_string_lossy().to_string();
+    let mut keyed: Vec<(Key, PathBuf)> = std::mem::take(files).into_iter().map(|p| {
+        let real = crate::load::copy_of(&p);
+        let copy = if real.is_some() { p.extension().and_then(|e| e.to_str()?.strip_prefix("copy")?.parse().ok()).unwrap_or(1) } else { 0 };
+        let real = real.as_deref().unwrap_or(&p);
+        let k = Key { val: vals.get(&p).copied(), dir: text(real.parent().unwrap_or(Path::new("")).as_os_str()), name: text(real.file_name().unwrap_or_default()), copy };
+        (k, p)
+    }).collect();
+    keyed.sort_by(|(a, _), (b, _)| {
+        let turn = |o: Ordering, back: bool| if back { o.reverse() } else { o };
+        let name = || natural(&a.dir, &b.dir).then_with(|| natural(&a.name, &b.name));
+        if sort == Sort::Name {
+            return turn(name(), reversed).then(a.copy.cmp(&b.copy));
+        }
+        // Capture time runs upwards; ratings and edits start from the highest and the latest.
+        let by_value = match (a.val, b.val) {
+            (Some(x), Some(y)) => turn(x.cmp(&y), (sort != Sort::Taken) != reversed),
+            (x, y) => y.is_some().cmp(&x.is_some()),
+        };
+        by_value.then_with(name).then(a.copy.cmp(&b.copy))
+    });
+    files.extend(keyed.into_iter().map(|(_, p)| p));
+}
+
+/// The Library's selection after a click (or a move with the keys) on `f`, one of the photos `shown`: the photo
+/// the panels show, the others selected with it (empty when there is only one), and where a range starts.
+/// `toggle` adds or takes away one photo; `range` selects everything from the start of the range to `f`.
+pub fn click(shown: &[PathBuf], active: &mut Option<PathBuf>, multi: &mut Vec<PathBuf>, anchor: &mut Option<PathBuf>, f: &Path, toggle: bool, range: bool) {
+    let mut all = if multi.is_empty() { active.iter().cloned().collect() } else { std::mem::take(multi) };
+    let at = |p: &Path| shown.iter().position(|s| s == p);
+    let mut now = f.to_path_buf();
+    if range {
+        let from = anchor.as_deref().and_then(at).or_else(|| active.as_deref().and_then(at)).or_else(|| at(f)).unwrap_or(0);
+        let to = at(f).unwrap_or(from);
+        *anchor = shown.get(from).cloned();
+        if !toggle {
+            all.clear();
+        }
+        for p in shown.get(from.min(to)..=from.max(to)).unwrap_or_default() {
+            if !all.contains(p) {
+                all.push(p.clone());
             }
         }
-    })
+    } else if toggle {
+        *anchor = Some(now.clone());
+        match all.iter().position(|p| p == f) {
+            // The last one stays selected.
+            Some(i) if all.len() > 1 => {
+                all.remove(i);
+                now = match active { Some(a) if a.as_path() != f => a.clone(), _ => all[i.min(all.len() - 1)].clone() };
+            }
+            Some(_) => {}
+            None => all.push(now.clone()),
+        }
+    } else {
+        *anchor = Some(now.clone());
+        all.clear();
+    }
+    *active = Some(now);
+    if all.len() >= 2 {
+        *multi = all;
+    }
+}
+
+/// Keywords to offer while `typed` is in the keyword field (its last word, after a comma, is the one being
+/// typed): ones used `lately` first, then the others `known`, leaving out those the photos `have`.
+pub fn suggest(typed: &str, lately: &[String], known: &std::collections::BTreeMap<String, String>, have: &[String], most: usize) -> Vec<String> {
+    let part = typed.rsplit([',', ';']).next().unwrap_or("").trim().to_lowercase();
+    let taken: Vec<String> = split_keywords(typed).iter().chain(have).map(|k| k.to_lowercase()).filter(|k| *k != part).collect();
+    let mut out: Vec<String> = vec![];
+    let mut offer = |k: &String, fits: bool| {
+        let l = k.to_lowercase();
+        if fits && l != part && !taken.contains(&l) && out.len() < most && !out.iter().any(|o| o.to_lowercase() == l) {
+            out.push(k.clone());
+        }
+    };
+    if part.is_empty() {
+        lately.iter().for_each(|k| offer(k, true));
+        return out;
+    }
+    // Keywords that start with it, then ones with a later word that does ("bridge" finds "Tower Bridge").
+    let starts = |k: &String| k.to_lowercase().starts_with(&part);
+    let word = |k: &String| k.to_lowercase().split_whitespace().skip(1).any(|w| w.starts_with(&part));
+    lately.iter().chain(known.values()).for_each(|k| offer(k, starts(k)));
+    lately.iter().chain(known.values()).for_each(|k| offer(k, word(k)));
+    out
+}
+
+/// How the Library was left, for next time (`library.json` in the settings folder).
+#[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
+#[serde(default)]
+pub struct Prefs {
+    pub sort: Sort,
+    pub reversed: bool,
+    /// Thumbnail width, and whether bursts are stacked.
+    pub thumb: f32,
+    pub stack: bool,
+    /// Folders opened lately, the last one first.
+    pub recent: Vec<PathBuf>,
+    /// Keywords added lately, the last one first, offered while typing.
+    pub keywords: Vec<String>,
+    /// The last name pattern used in Rename.
+    pub rename: String,
+    /// The app was closed properly. After a crash the last folder isn't opened by itself, in case it's to blame.
+    pub closed: bool,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Prefs { sort: Sort::Name, reversed: false, thumb: 190.0, stack: false, recent: vec![], keywords: vec![], rename: "{date}-{n}".into(), closed: false }
+    }
+}
+
+/// Put `x` at the front of a list of things used lately.
+fn lately<T: PartialEq>(list: &mut Vec<T>, x: T, most: usize) {
+    list.retain(|o| *o != x);
+    list.insert(0, x);
+    list.truncate(most);
+}
+
+impl Prefs {
+    fn path() -> Option<PathBuf> {
+        Some(crate::keys::dirs_config()?.join("library.json"))
+    }
+
+    pub fn load() -> Prefs {
+        let mut p: Prefs = Self::path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        p.thumb = if p.thumb.is_finite() { p.thumb.clamp(120.0, 320.0) } else { 190.0 };
+        p
+    }
+
+    /// Best effort: losing it only loses the layout.
+    pub fn save(&self) {
+        if let Some(p) = Self::path() {
+            let _ = std::fs::create_dir_all(p.parent().unwrap_or(&p));
+            let _ = crate::write_atomic(&p, serde_json::to_string_pretty(self).unwrap_or_default().as_bytes());
+        }
+    }
+
+    pub fn opened(&mut self, dir: &Path) {
+        lately(&mut self.recent, dir.to_path_buf(), 8);
+    }
+
+    pub fn used(&mut self, keywords: &[String]) {
+        for k in keywords.iter().rev() {
+            self.keywords.retain(|o| !o.eq_ignore_ascii_case(k));
+            lately(&mut self.keywords, k.clone(), 200);
+        }
+    }
 }
 
 /// A collection: hand-picked files, or (with a query) a saved search over `folder` and its subfolders.
@@ -197,12 +463,32 @@ pub struct Rolls(std::sync::Mutex<std::collections::HashMap<PathBuf, Option<std:
 
 impl Rolls {
     pub fn entry(&self, path: &Path, p: &Params) -> Entry {
+        entry_in(path, p, self.of(path).as_deref())
+    }
+
+    /// What `path` is ordered by (`order`): capture time in seconds, stars (rejects lowest, a pick just above the
+    /// same stars), or when its edits were last saved. None when there is nothing to go by.
+    pub fn sort_value(&self, sort: Sort, path: &Path) -> Option<i64> {
+        let secs = |f: &Path| Some(std::fs::metadata(f).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as i64);
+        match sort {
+            Sort::Name => None,
+            Sort::Taken => {
+                let mut shot = crate::lens::shot(path).unwrap_or_default();
+                if let Some(r) = self.of(path) {
+                    crate::roll::fill_shot_from(&r, &r.frame(path), &mut shot);
+                }
+                // A scan or a drawing says nothing about when: go by the file's date, on the same clock (from 2000).
+                crate::geotag::camera_seconds(&shot.taken).or_else(|| Some(secs(crate::load::copy_of(path).as_deref().unwrap_or(path))? / 1000 - 946_684_800))
+            }
+            Sort::Rating => Some(crate::read_params(path).map_or(0, |p| if p.flag < 0 { -1 } else { p.rating as i64 * 2 + (p.flag > 0) as i64 })),
+            Sort::Edited => crate::read_params(path).filter(Params::is_edited).and_then(|_| secs(&crate::sidecar(path))),
+        }
+    }
+
+    fn of(&self, path: &Path) -> Option<std::sync::Arc<crate::roll::Roll>> {
         let dir = path.parent().unwrap_or(Path::new("")).to_path_buf();
-        let roll = {
-            let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            m.entry(dir).or_insert_with_key(|d| crate::roll::read(d).map(std::sync::Arc::new)).clone()
-        };
-        entry_in(path, p, roll.as_deref())
+        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        m.entry(dir).or_insert_with_key(|d| crate::roll::read(d).map(std::sync::Arc::new)).clone()
     }
 }
 
@@ -245,6 +531,99 @@ mod tests {
     }
 
     #[test]
+    fn searches_as_people_type_them() {
+        let e = e();
+        // Spaces around the sign, a phrase left out, a comparison left out.
+        assert!(matches(&e, "iso > 1600 lisbon"));
+        assert!(!matches(&e, "iso < 1600"));
+        assert!(matches(&e, "iso >= 1600 focal <50"));
+        assert!(!matches(&e, "-\"z 6\"") && matches(&e, "-\"z 7\""));
+        assert!(!matches(&e, "-iso>1600") && matches(&e, "-iso>6400"));
+        assert!(matches(&e, "f<f/2"));
+        // Half-typed, it hides nothing; a wrong number is named.
+        assert!(matches(&e, "iso>") && search_problem("iso>").is_none());
+        assert!(search_problem("iso>high").unwrap().contains("isn't a number"));
+        assert!(search_problem("date:may").is_some());
+        assert!(search_problem("lisbon iso>1600 date:2026-05 \"iso>high\"").is_none());
+        // A photo that doesn't say its ISO matches neither way.
+        assert!(!matches(&Entry::default(), "iso>100") && !matches(&Entry::default(), "-iso>100"));
+    }
+
+    #[test]
+    fn names_sort_by_number() {
+        let mut v = vec!["IMG_10.jpg", "img_9.jpg", "IMG_2.jpg", "a.jpg", "IMG_002.jpg", "B.jpg"];
+        v.sort_by(|a, b| natural(a, b));
+        assert_eq!(v, ["a.jpg", "B.jpg", "IMG_002.jpg", "IMG_2.jpg", "img_9.jpg", "IMG_10.jpg"]);
+    }
+
+    #[test]
+    fn photos_are_ordered_both_ways() {
+        let p = |n: &str| PathBuf::from("/r").join(n);
+        let files = ["b2.jpg", "b10.jpg", "b2.jpg.copy10", "b2.jpg.copy2", "a.jpg"].map(p).to_vec();
+        let names = |v: &[PathBuf]| v.iter().map(|f| f.file_name().unwrap().to_string_lossy().to_string()).collect::<Vec<_>>();
+        let go = |sort, rev, vals: &[(&str, i64)]| {
+            let mut f = files.clone();
+            order(&mut f, sort, rev, &vals.iter().map(|(n, v)| (p(n), *v)).collect());
+            names(&f)
+        };
+        assert_eq!(go(Sort::Name, false, &[]), ["a.jpg", "b2.jpg", "b2.jpg.copy2", "b2.jpg.copy10", "b10.jpg"]);
+        assert_eq!(go(Sort::Name, true, &[]), ["b10.jpg", "b2.jpg", "b2.jpg.copy2", "b2.jpg.copy10", "a.jpg"]);
+        let taken = [("a.jpg", 30), ("b2.jpg", 20), ("b2.jpg.copy2", 20), ("b2.jpg.copy10", 20), ("b10.jpg", 10)];
+        assert_eq!(go(Sort::Taken, false, &taken), ["b10.jpg", "b2.jpg", "b2.jpg.copy2", "b2.jpg.copy10", "a.jpg"]);
+        assert_eq!(go(Sort::Taken, true, &taken), ["a.jpg", "b2.jpg", "b2.jpg.copy2", "b2.jpg.copy10", "b10.jpg"]);
+        // Never edited: last, whichever way round.
+        let edited = [("b10.jpg", 5), ("a.jpg", 9)];
+        assert_eq!(go(Sort::Edited, false, &edited)[..2], ["a.jpg", "b10.jpg"]);
+        assert_eq!(go(Sort::Edited, true, &edited)[..3], ["b10.jpg", "a.jpg", "b2.jpg"]);
+    }
+
+    #[test]
+    fn clicks_select_as_in_a_file_manager() {
+        let p = |n: &str| PathBuf::from(n);
+        let shown = ["a", "b", "c", "d", "e"].map(p).to_vec();
+        let (mut active, mut multi, mut anchor) = (Some(p("b")), vec![], None);
+        let mut go = |f: &str, toggle, range| {
+            click(&shown, &mut active, &mut multi, &mut anchor, Path::new(f), toggle, range);
+            (active.clone().unwrap().display().to_string(), multi.iter().map(|m| m.display().to_string()).collect::<String>())
+        };
+        // A range from the selected photo, then a shorter one from the same start.
+        assert_eq!(go("e", false, true), ("e".into(), "bcde".into()));
+        assert_eq!(go("c", false, true), ("c".into(), "bc".into()));
+        assert_eq!(go("a", false, true), ("a".into(), "ab".into()));
+        // Ctrl adds and takes away one; taking away down to one leaves a plain selection.
+        assert_eq!(go("d", true, false), ("d".into(), "abd".into()));
+        assert_eq!(go("a", true, false), ("d".into(), "bd".into()));
+        assert_eq!(go("d", true, false), ("b".into(), "".into()));
+        assert_eq!(go("b", true, false), ("b".into(), "".into()), "the last one stays selected");
+        assert_eq!(go("c", true, false), ("c".into(), "bc".into()));
+        assert_eq!(go("e", true, true), ("e".into(), "bcde".into()), "Ctrl+Shift adds a range");
+        assert_eq!(go("c", false, false), ("c".into(), "".into()));
+    }
+
+    #[test]
+    fn keywords_used_before_are_offered() {
+        let known: std::collections::BTreeMap<String, String> = ["Lisbon", "Tower Bridge", "light", "night"].iter().map(|k| (k.to_lowercase(), k.to_string())).collect();
+        let lately = vec!["Lisa".to_string(), "street".to_string()];
+        assert_eq!(suggest("", &lately, &known, &["street".into()], 6), ["Lisa"]);
+        assert_eq!(suggest("street, li", &lately, &known, &[], 6), ["Lisa", "light", "Lisbon"]);
+        assert_eq!(suggest("bri", &lately, &known, &[], 6), ["Tower Bridge"]);
+        assert!(suggest("lisbon", &lately, &known, &[], 6).is_empty(), "typed in full already");
+        assert!(suggest("li", &lately, &known, &["lisbon".into(), "LIGHT".into(), "lisa".into()], 6).is_empty());
+    }
+
+    #[test]
+    fn layout_settings_load_whatever_is_in_the_file() {
+        let p: Prefs = serde_json::from_str("{}").unwrap();
+        assert_eq!(p, Prefs::default());
+        let mut p: Prefs = serde_json::from_str(r#"{"sort":"Taken","recent":["/a","/b"],"unknown":1}"#).unwrap();
+        p.opened(Path::new("/b"));
+        assert_eq!((p.sort, p.recent.clone()), (Sort::Taken, vec![PathBuf::from("/b"), PathBuf::from("/a")]));
+        p.used(&["Lisbon".into(), "street".into()]);
+        p.used(&["lisbon".into()]);
+        assert_eq!(p.keywords, ["lisbon", "street"]);
+    }
+
+    #[test]
     fn keyword_lists_are_cleaned() {
         assert_eq!(split_keywords(" street, Lisbon ;night,  street , LISBON"), vec!["street", "Lisbon", "night"]);
         assert!(split_keywords(" , ;").is_empty());
@@ -258,7 +637,7 @@ mod tests {
         image::RgbImage::new(4, 4).save(&photo).unwrap();
         crate::roll::write(&dir, &crate::roll::Roll { roll: "7".into(), stock: "trix400".into(), iso: 400.0, ei: 1600.0, ..Default::default() }).unwrap();
         let p = Params { keywords: vec!["Harbour".into()], rating: 5, ..Default::default() };
-        let en = entry(&photo, &p);
+        let en = Rolls::default().entry(&photo, &p);
         assert!(matches(&en, "harbour tri-x \"roll 7\" stars:5"), "{}", en.text);
         assert!(matches(&en, "push"));
         // A smart collection over the folder finds it once its sidecar has the keyword.

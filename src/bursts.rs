@@ -79,8 +79,11 @@ pub fn group(items: &[(PathBuf, Info)]) -> Vec<Vec<PathBuf>> {
     out
 }
 
-/// Find the stacks among `files` (already in the Library's order). Slow-ish: run it off the UI thread.
+/// Find the stacks among `files`, by name order whatever the Library is sorted by (a burst's names follow each
+/// other). Slow-ish: run it off the UI thread.
 pub fn find(files: &[PathBuf]) -> Vec<Vec<PathBuf>> {
+    let mut files = files.to_vec();
+    crate::library::order(&mut files, crate::library::Sort::Name, false, &Default::default());
     let items: Vec<(PathBuf, Info)> = files.par_iter().filter(|f| crate::load::copy_of(f).is_none()).filter_map(|f| Some((f.clone(), info(f)?))).collect();
     group(&items)
 }
