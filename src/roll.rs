@@ -89,7 +89,7 @@ impl Roll {
 
     /// The film stock's display name: a known stock's full name, else what was typed.
     pub fn stock_name(&self) -> String {
-        crate::negative::STOCKS.iter().find(|s| s.id == self.stock).map_or_else(|| self.stock.trim().to_string(), |s| format!("{} {}", s.brand, s.name))
+        crate::negative::STOCKS.iter().find(|s| s.id == self.stock).map_or_else(|| self.stock.trim().to_string(), crate::negative::full_name)
     }
 
     /// One line for metadata and the info panel: "Roll 12 · Kodak Tri-X 400 at 1600 (+2 push) · D-76".
@@ -177,20 +177,25 @@ pub const CONTRAST_PER_STOP: f32 = 12.0;
 /// a contrast nudge for a push or pull. Turns the conversion on only for a known stock.
 pub fn apply_stock(r: &Roll, p: &mut Params) {
     let known = crate::negative::STOCKS.iter().any(|s| s.id == r.stock);
+    // Saved before `push` was kept: the same film with just this push on Contrast has had it already.
+    let push = r.push_stops().clamp(-3.0, 3.0) * CONTRAST_PER_STOP;
+    let push = if push.abs() > 0.6 { push } else { 0.0 };
+    let had = if p.neg.push == 0.0 && p.neg.enabled && p.neg.stock == r.stock && (p.neg.contrast - push).abs() < 0.01 { push } else { p.neg.push };
     let custom = (!known && !r.stock.trim().is_empty()).then(|| crate::negative::custom_stocks().into_iter().find(|(_, c)| c.name == r.stock.trim())).flatten().map(|x| x.1);
     if let Some(c) = custom {
         let base = p.neg.base;
-        p.neg = crate::negative::NegParams { enabled: true, base, levels: p.neg.levels, ..c.neg };
+        p.neg = crate::negative::NegParams { enabled: true, base, levels: p.neg.levels, contrast: c.neg.contrast + had, push: had, ..c.neg };
     } else if known {
         p.neg.enabled = true;
         p.neg.stock = r.stock.clone();
     } else {
         return;
     }
-    let push = r.push_stops().clamp(-3.0, 3.0);
-    if push.abs() > 0.05 {
-        p.neg.contrast = (p.neg.contrast + push * CONTRAST_PER_STOP).clamp(-100.0, 100.0);
-    }
+    // The push takes the place of the one before: converting the roll again, or as another film, used to add it
+    // a second time. What was set by hand stays.
+    let own = p.neg.contrast - had;
+    p.neg.contrast = (own + push).clamp(-100.0, 100.0);
+    p.neg.push = p.neg.contrast - own;
 }
 
 /// Fill in what a scan's own metadata lacks (a camera's file keeps its own values) from the roll notes.
@@ -326,6 +331,19 @@ mod tests {
         apply_stock(&r, &mut p);
         assert!(p.neg.enabled && p.neg.stock == "portra400");
         assert!((p.neg.contrast - CONTRAST_PER_STOP).abs() < 1e-3);
+        // Converting again, or as another film or speed, replaces the push; what was set by hand stays.
+        p.neg.contrast += 10.0;
+        apply_stock(&r, &mut p);
+        assert!((p.neg.contrast - CONTRAST_PER_STOP - 10.0).abs() < 1e-3);
+        apply_stock(&Roll { stock: "trix400".into(), ei: 1600.0, ..r.clone() }, &mut p);
+        assert!((p.neg.contrast - 2.0 * CONTRAST_PER_STOP - 10.0).abs() < 1e-3);
+        apply_stock(&Roll { ei: 0.0, ..r.clone() }, &mut p);
+        assert!((p.neg.contrast - 10.0).abs() < 1e-3 && p.neg.push == 0.0);
+        // A frame converted by an earlier version has the push on Contrast with no note of it.
+        let mut old = Params::default();
+        (old.neg.enabled, old.neg.stock, old.neg.contrast) = (true, r.stock.clone(), CONTRAST_PER_STOP);
+        apply_stock(&r, &mut old);
+        assert!((old.neg.contrast - CONTRAST_PER_STOP).abs() < 1e-3);
         // An unknown stock leaves the photo alone.
         let mut q = Params::default();
         apply_stock(&Roll { stock: "Mystery 200".into(), ..Default::default() }, &mut q);

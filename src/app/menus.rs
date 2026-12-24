@@ -258,6 +258,9 @@ pub(super) enum Place {
 /// How a batch works out one photo's new settings.
 type Change = Arc<dyn Fn(&Path, &Params) -> Params + Send + Sync>;
 
+/// What to say when it is done, given how many photos changed.
+type Say = Box<dyn Fn(usize) -> String + Send>;
+
 /// A change to several photos, as its thread reports it back.
 pub(super) struct Batch {
     /// Photos changed, with their settings before and after.
@@ -265,10 +268,12 @@ pub(super) struct Batch {
     /// Photos that already were as asked.
     same: usize,
     failed: Vec<(PathBuf, Params, String)>,
+    /// The photo that was open when it began. One opened since may have been read after its file was changed.
+    open: Option<PathBuf>,
     change: Change,
     /// What Undo calls it (None: this was an undo).
     undo: Option<&'static str>,
-    say: String,
+    say: Say,
 }
 
 /// One change to frames' saved settings, for Undo.
@@ -277,6 +282,8 @@ struct Step {
     photos: Vec<(PathBuf, Params, Params)>,
     /// Where the open photo's own history was then: while it is still there, this change is the latest one.
     at: (Option<PathBuf>, usize, usize),
+    /// What was said when it was done.
+    said: String,
 }
 
 /// A question before something that can't be taken back.
@@ -302,8 +309,9 @@ pub(super) struct MenuUi {
     /// Changes to photos' saved settings run one after another on one thread, so two quick ones (3 stars, then 5)
     /// can't finish in the wrong order.
     jobs: mpsc::Sender<Box<dyn FnOnce() + Send>>,
-    /// Batches still running.
+    /// Batches still running, and how many of them change the roll.
     running: usize,
+    roll_running: usize,
     /// Only the photo: side panels, toolbar and filmstrip are hidden.
     pub bare: bool,
     /// Put the cursor in the search field.
@@ -329,7 +337,7 @@ impl Default for MenuUi {
         });
         MenuUi {
             ctx: None, chosen: Default::default(), recent: recent_file().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
-            steps: vec![], step_at: 0, jobs, running: 0, bare: false, find: false, paste_on: vec![], about: false, ask: None, rename: None, keys_note: String::new(), keys_before: None,
+            steps: vec![], step_at: 0, jobs, running: 0, roll_running: 0, bare: false, find: false, paste_on: vec![], about: false, ask: None, rename: None, keys_note: String::new(), keys_before: None,
         }
     }
 }
@@ -356,19 +364,47 @@ fn file_name(f: &Path) -> String {
 
 /// `now` with a change (from `from` to `to`) taken back, setting by setting. A setting changed again since keeps
 /// its newer value, so undoing a rating in the Library never throws away edits made in Develop after it.
-fn take_back(now: &Params, from: &Params, to: &Params) -> Params {
-    use serde_json::Value::Object;
-    let (Ok(Object(mut n)), Ok(Object(a)), Ok(Object(b))) = (serde_json::to_value(now), serde_json::to_value(from), serde_json::to_value(to)) else { return now.clone() };
-    let keys: std::collections::BTreeSet<&String> = a.keys().chain(b.keys()).collect();
-    for k in keys {
-        if a.get(k) != b.get(k) && n.get(k) == b.get(k) {
-            match a.get(k) {
-                Some(v) => { n.insert(k.clone(), v.clone()); }
-                None => { n.remove(k); }
-            }
+/// The second value says whether any did.
+fn take_back(now: &Params, from: &Params, to: &Params) -> (Params, bool) {
+    let (mut n, a, b) = (fields(now), fields(from), fields(to));
+    let mut kept = false;
+    for k in changed(&a, &b) {
+        if n.get(k) == a.get(k) {
+            continue;
         }
+        if n.get(k) != b.get(k) {
+            kept = true;
+            continue;
+        }
+        match a.get(k) {
+            Some(v) => n.insert(k.clone(), v.clone()),
+            None => n.remove(k),
+        };
     }
-    serde_json::from_value(Object(n)).unwrap_or_else(|_| now.clone())
+    match serde_json::from_value(serde_json::Value::Object(n)) {
+        Ok(p) => (p, kept),
+        Err(_) => (now.clone(), true),
+    }
+}
+
+/// Whether `p` already holds what changed between `from` and `to` (a photo opened after its file was written).
+fn has_change(p: &Params, from: &Params, to: &Params) -> bool {
+    let (n, a, b) = (fields(p), fields(from), fields(to));
+    changed(&a, &b).into_iter().all(|k| n.get(k) == b.get(k))
+}
+
+type Fields = serde_json::Map<String, serde_json::Value>;
+
+fn fields(p: &Params) -> Fields {
+    match serde_json::to_value(p) {
+        Ok(serde_json::Value::Object(m)) => m,
+        _ => Default::default(),
+    }
+}
+
+/// The settings that differ. One at its default isn't written at all, so both sides are looked through.
+fn changed<'a>(a: &'a Fields, b: &'a Fields) -> std::collections::BTreeSet<&'a String> {
+    a.keys().chain(b.keys()).filter(|k| a.get(*k) != b.get(*k)).collect()
 }
 
 /// A photo's Develop settings cleared. What belongs to the photo stays: stars, flag, label, keywords, title, caption,
@@ -1504,15 +1540,20 @@ impl App {
     /// Change the saved settings of `files` on the jobs thread: a cloud or network folder of a thousand frames is
     /// thousands of slow file operations. The open photo among them is changed on screen too, when the result arrives.
     pub(super) fn batch(&mut self, undo: Option<&'static str>, say: String, files: Vec<PathBuf>, change: Change) {
+        self.batch_saying(undo, Box::new(move |_| say.clone()), files, change);
+    }
+
+    pub(super) fn batch_saying(&mut self, undo: Option<&'static str>, say: Say, files: Vec<PathBuf>, change: Change) {
         self.commit();
         self.menu.running += 1;
+        self.menu.roll_running += (undo == Some(roll_apply::ROLL)) as usize;
         if files.len() > 50 {
             self.status = format!("Changing {} frames…", files.len());
         }
-        let (tx, ctx) = (self.tx.clone(), self.menu.ctx.clone());
+        let (tx, ctx, open) = (self.tx.clone(), self.menu.ctx.clone(), self.current.clone());
         let _ = self.menu.jobs.send(Box::new(move || {
             let _job = crate::saver::job("Changing frames");
-            let mut b = Batch { done: vec![], same: 0, failed: vec![], change, undo, say };
+            let mut b = Batch { done: vec![], same: 0, failed: vec![], open, change, undo, say };
             for f in files {
                 let was = params_for(&f);
                 // Moved away since: its edits must not be written beside nothing.
@@ -1552,14 +1593,18 @@ impl App {
     /// A batch finished.
     pub(super) fn batch_done(&mut self, b: Batch) {
         self.menu.running = self.menu.running.saturating_sub(1);
+        self.menu.roll_running = self.menu.roll_running.saturating_sub((b.undo == Some(roll_apply::ROLL)) as usize);
+        let said = (b.say)(b.done.len());
         self.status = match b.failed.first() {
-            None => b.say,
+            None => said.clone(),
             Some((f, _, e)) => format!("Could not change {} of {}. First: {}: {e}", b.failed.len(), frames(b.failed.len() + b.done.len() + b.same), file_name(f)),
         };
         // A frame opened while it ran: its file may hold the change without the edits made on screen since, or the
         // reverse. Applying the change to what's on screen keeps both.
         if let Some(cur) = self.current.clone()
-            && b.done.iter().any(|(p, ..)| *p == cur)
+            && let Some((_, was, now)) = b.done.iter().find(|(p, ..)| *p == cur)
+            // Opened since, with the change already in its file: turning it again would turn it twice.
+            && (b.open.as_ref() == Some(&cur) || !has_change(&self.params, was, now) && self.history.first().is_none_or(|h| !has_change(h, was, now)))
         {
             self.params = (b.change)(&cur, &self.params);
             self.commit();
@@ -1574,8 +1619,11 @@ impl App {
         let last = self.menu.running == 0;
         for (p, was, now) in &b.done {
             if self.current.as_ref() == Some(p) {
+                self.scan.note_frame(p, &self.params);
                 continue;
             }
+            self.scan.note_frame(p, now);
+            self.scan.frame_changed(p, now);
             let m = Meta::of(now);
             let e = self.meta.entry(p.clone()).or_insert(m);
             if last { *e = m } else { (e.edited, e.neg) = (m.edited, m.neg) }
@@ -1588,6 +1636,9 @@ impl App {
         }
         if let Some(what) = b.undo && !b.done.is_empty() {
             self.add_step(what, b.done);
+            if let Some(s) = self.menu.steps.last_mut() {
+                s.said = said;
+            }
         }
     }
 
@@ -1610,7 +1661,7 @@ impl App {
 
     pub(super) fn add_step(&mut self, what: &'static str, photos: Vec<(PathBuf, Params, Params)>) {
         self.menu.steps.truncate(self.menu.step_at);
-        self.menu.steps.push(Step { what, photos, at: self.history_at() });
+        self.menu.steps.push(Step { what, photos, at: self.history_at(), said: String::new() });
         while self.menu.steps.len() > 1 && self.menu.steps.iter().map(|s| s.photos.len()).sum::<usize>() > UNDO_PHOTOS {
             self.menu.steps.remove(0);
         }
@@ -1621,6 +1672,23 @@ impl App {
 
     pub(super) fn batch_running(&self) -> bool {
         self.menu.running > 0
+    }
+
+    /// Whether frames are being changed from the panels that change the whole roll.
+    pub(super) fn roll_running(&self) -> bool {
+        self.menu.roll_running > 0
+    }
+
+    /// The last change to frames, when that was to this roll as a whole: what was done, and the step to undo. No
+    /// step when it was just taken back.
+    pub(super) fn last_roll_change(&self) -> Option<(String, Option<usize>)> {
+        let at = self.menu.step_at;
+        let of = |i: usize| self.menu.steps.get(i).filter(|s| s.what == roll_apply::ROLL && s.photos.first().is_some_and(|p| self.files.contains(&p.0)));
+        if let Some(s) = of(at) {
+            return Some((format!("Put {} back as before", frames(s.photos.len())), None));
+        }
+        let i = at.checked_sub(1)?;
+        of(i).map(|s| (s.said.clone(), Some(i)))
     }
 
     /// Run a command from a button in a panel: the same as choosing it in a menu.
@@ -1674,7 +1742,18 @@ impl App {
         if self.module == Module::Cull {
             self.cull.flash = Some((if back { "Undone" } else { "Redone" }.into(), std::time::Instant::now()));
         }
-        self.batch(None, say, map.keys().cloned().collect(), Arc::new(move |f, p| match map.get(f) { Some((to, from)) => take_back(p, to, from), None => p.clone() }));
+        let kept = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = kept.clone();
+        let say = move |_| match kept.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => say.clone(),
+            k => format!("{say}. {} changed since, so what you set there stays", frames(k)),
+        };
+        self.batch_saying(None, Box::new(say), map.keys().cloned().collect(), Arc::new(move |f, p| {
+            let Some((to, from)) = map.get(f) else { return p.clone() };
+            let (q, newer) = take_back(p, to, from);
+            count.fetch_add(newer as usize, std::sync::atomic::Ordering::Relaxed);
+            q
+        }));
     }
 
     // ---------- recent rolls ----------
@@ -2248,10 +2327,45 @@ mod tests {
         let was = Params::default();
         let now = Params { rating: 4, ..was.clone() };
         let later = Params { exposure: 1.0, ..now.clone() };
-        assert!(take_back(&later, &was, &now) == Params { exposure: 1.0, ..was.clone() });
-        // Rated again since: that rating stays.
+        assert!(take_back(&later, &was, &now) == (Params { exposure: 1.0, ..was.clone() }, false));
+        // Rated again since: that rating stays, and is counted.
         let again = Params { rating: 2, ..now.clone() };
-        assert_eq!(take_back(&again, &was, &now).rating, 2);
+        let (p, kept) = take_back(&again, &was, &now);
+        assert!(p.rating == 2 && kept);
+        // Already as before: nothing to do, nothing to count.
+        assert!(take_back(&was, &was, &now) == (was.clone(), false));
+        // Settings at their default aren't written at all: taking them back means taking the key away.
+        let turned = Params { strip_frame: true, flip_h: true, ..was.clone() };
+        assert!(take_back(&turned, &was, &turned).0 == was);
+    }
+
+    #[test]
+    fn a_frame_opened_meanwhile_is_told_apart() {
+        let was = Params::default();
+        let now = Params { rot90: 1, ..was.clone() };
+        assert!(!has_change(&was, &was, &now), "read before the turn: it must be turned on screen");
+        assert!(has_change(&Params { exposure: 1.0, ..now.clone() }, &was, &now), "read after the turn: turning again would be twice");
+    }
+
+    #[test]
+    fn a_change_to_the_roll_is_undone_from_its_panel_or_with_the_key() {
+        let (mut app, files, d) = roll("roll-change", 3);
+        let turn = |app: &mut App| {
+            app.change_frames(app.files.clone(), |_, p| Params { rot90: (p.rot90 + 1) % 4, ..p.clone() }, |n| format!("Turned {n}"));
+            settle(app);
+        };
+        turn(&mut app);
+        assert_eq!(app.last_roll_change(), Some(("Turned 3".into(), Some(0))));
+        assert!(files.iter().all(|f| params_for(f).rot90 == 1));
+        undo(&mut app, true);
+        assert_eq!(app.last_roll_change(), Some(("Put 3 frames back as before".into(), None)));
+        assert!(files.iter().all(|f| params_for(f).rot90 == 0));
+        // Another change to frames since: the row no longer offers to take back something older.
+        turn(&mut app);
+        app.rate(&files[0], Some(3), None, None);
+        settle(&mut app);
+        assert!(app.last_roll_change().is_none() && !app.can_undo_roll());
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]
