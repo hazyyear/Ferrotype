@@ -2603,6 +2603,18 @@ struct ToneArgs<'a> {
     classic_gr: f32,
 }
 
+/// How much of the classic grain is left in a picture at `scale`: grains smaller than a pixel average out within
+/// it. Measured on full-size pictures made smaller, so that the preview and a small export have as much grain as
+/// the full one seen at their size. (`film::grain` does the same for the film layers' grain.)
+fn grain_left(p: &Params, scale: f32) -> f32 {
+    if scale >= 1.0 {
+        return 1.0;
+    }
+    let left = |cell: f32| { let x = 0.83 * cell; x / (1.0 + x * x).sqrt() };
+    let cell = 1.0 + p.gr_size / 25.0;
+    left(cell * scale.max(0.05)) / left(cell).powf(scale)
+}
+
 impl<'a> ToneArgs<'a> {
     fn new(aux: &'a Aux, p: &'a Params, at: Place, w: usize) -> Self {
         let ((full_w, full_h), scale) = (at.full, at.scale);
@@ -2636,7 +2648,7 @@ impl<'a> ToneArgs<'a> {
             grade_on: p.grade.iter().any(|g| g[1] != 0.0 || g[2] != 0.0),
             grain_px: (1.0 + p.gr_size / 25.0) * scale.max(0.05),
             // Film-layer grain is its own pass after this stage (`film::grain`).
-            classic_gr: if p.gr_type == crate::film::GrainType::Classic { p.gr_amt } else { 0.0 },
+            classic_gr: if p.gr_type == crate::film::GrainType::Classic { p.gr_amt * grain_left(p, scale) } else { 0.0 },
         }
     }
 }
@@ -3504,6 +3516,28 @@ mod tests {
             }
             let share = ab / aa;
             assert!(share > least && share < 1.6, "{name}: {share}");
+        }
+    }
+
+    #[test]
+    fn grain_is_as_strong_in_a_small_picture_as_in_a_big_one_made_small() {
+        use crate::film::GrainType;
+        let grey = |w: u32, h: u32| Rgb32FImage::from_pixel(w, h, image::Rgb([0.18; 3]));
+        let spread = |i: &Rgb32FImage| {
+            let l: Vec<f64> = px3(i).iter().map(|c| luma(*c) as f64).collect();
+            let m = l.iter().sum::<f64>() / l.len() as f64;
+            (l.iter().map(|v| (v - m).powi(2)).sum::<f64>() / l.len() as f64).sqrt()
+        };
+        for gr_type in [GrainType::Classic, GrainType::Colour, GrainType::Cubic] {
+            for gr_size in [25.0, 60.0] {
+                let p = Params { gr_amt: 60.0, gr_type, gr_size, sh_amt: 0.0, nr_col: 0.0, ..Default::default() };
+                let full = render(&grey(3600, 600), &p, 1.0);
+                for (w, h) in [(1950, 325), (1270, 212), (690, 115), (410, 68)] {
+                    let made_small = spread(&image::imageops::resize(&full, w, h, image::imageops::FilterType::Triangle));
+                    let share = spread(&render(&grey(w, h), &p, w as f32 / 3600.0)) / made_small;
+                    assert!((0.7..1.45).contains(&share), "{gr_type:?} {gr_size} at {w}: {share}");
+                }
+            }
         }
     }
 
