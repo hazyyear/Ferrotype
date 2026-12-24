@@ -141,7 +141,7 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 // Many files at once: the button says how many.
                 let verb = if sync { format!("Sync {}", photos(n)) } else if open_one { "Paste".into() } else { format!("Paste onto {}", photos(n)) };
-                go = primary(ui, &verb, groups.iter().any(|g| *g) && n > 0).clicked();
+                go = primary_enter(ui, &verb, groups.iter().any(|g| *g) && n > 0);
             });
         });
         if go {
