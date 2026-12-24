@@ -1631,7 +1631,7 @@ impl App {
                     if self.bursts_key == Some(key) {
                         self.burst_of = groups.iter().enumerate().flat_map(|(k, g)| g.iter().map(move |f| (f.clone(), k))).collect();
                         let n: usize = groups.iter().map(|g| g.len() - 1).sum();
-                        self.status = if groups.is_empty() { "No bursts or duplicates found".into() } else { format!("Stacked {} bursts and duplicates ({n} photos tucked away)", groups.len()) };
+                        self.status = if groups.is_empty() { "No bursts or duplicates found".into() } else { format!("{} stack{}, {n} photo{} tucked away", groups.len(), if groups.len() == 1 { "" } else { "s" }, if n == 1 { "" } else { "s" }) };
                         self.bursts = groups;
                     }
                 }
@@ -4635,6 +4635,15 @@ impl App {
         }
     }
 
+    /// Open the stack `f` is in, or close it.
+    fn toggle_stack(&mut self, f: &PathBuf) {
+        if let Some(first) = self.burst_of.get(f).map(|k| self.bursts[*k][0].clone())
+            && !self.burst_open.remove(&first)
+        {
+            self.burst_open.insert(first);
+        }
+    }
+
     /// Start finding bursts for the open folder, unless they are known or being found.
     fn want_bursts(&mut self, ctx: &egui::Context) {
         let key = (self.thumb_gen.load(std::sync::atomic::Ordering::Relaxed), self.files.len());
@@ -4779,11 +4788,10 @@ impl App {
         if let Some(y) = self.grid_scroll(&visible, cols, pitch) {
             scroll = scroll.vertical_scroll_offset(y);
         }
-        // The selection's outline is drawn just outside the thumbnail: the first row's was cut off at the top.
-        let clip = ui.clip_rect().expand(5.0);
         // Only the rows on screen are laid out, so folders of thousands of photos scroll smoothly.
         let drawn = scroll.show_rows(ui, row_h, rows.len(), |ui, range| {
-            ui.set_clip_rect(clip);
+            // The selection's outline is drawn just outside the thumbnail: the first row's was cut off at the top.
+            ui.set_clip_rect(ui.clip_rect().expand(4.0));
             for row in &rows[range] {
                 ui.horizontal(|ui| {
                     for f in row.iter() {
@@ -4831,18 +4839,21 @@ impl App {
                                 ui.painter().circle_stroke(c, 6.5, Stroke::new(1.5, INK));
                             }
                             let (stacked, in_open) = self.burst_badge(f);
-                            if stacked > 0 {
+                            // On the top frame, also while its stack is open: the same place closes it again.
+                            let n = if in_open { self.burst_of.get(f).map(|k| &self.bursts[*k]).filter(|g| g[0] == *f).map_or(0, |g| g.len()) } else { stacked };
+                            if n > 0 {
                                 // A count over two offset cards, top right (left of the edited mark).
-                                let g = ui.painter().layout_no_wrap(stacked.to_string(), FontId::monospace(10.0), TEXT);
+                                let (fill, ink) = if in_open { (BONE, INK) } else { (Color32::from_rgba_unmultiplied(20, 20, 22, 215), TEXT) };
+                                let g = ui.painter().layout_no_wrap(n.to_string(), FontId::monospace(10.0), ink);
                                 let b = Rect::from_min_size(pos2(r.right() - 34.0 - g.size().x - 12.0, r.top() + 6.0), g.size() + vec2(18.0, 4.0));
-                                ui.painter().rect_filled(b, 4.0, Color32::from_rgba_unmultiplied(20, 20, 22, 215));
+                                ui.painter().rect_filled(b, 4.0, fill);
                                 for k in 0..2 {
                                     let o = k as f32 * 2.0;
-                                    ui.painter().rect_stroke(Rect::from_min_size(b.min + vec2(4.0 + o, 4.0 - o + 2.0), vec2(5.0, 6.0)), 1.0, Stroke::new(1.0, TEXT), egui::StrokeKind::Inside);
+                                    ui.painter().rect_stroke(Rect::from_min_size(b.min + vec2(4.0 + o, 4.0 - o + 2.0), vec2(5.0, 6.0)), 1.0, Stroke::new(1.0, ink), egui::StrokeKind::Inside);
                                 }
-                                ui.painter().galley(b.min + vec2(14.0, 2.0), g, TEXT);
-                                if ui.interact(b.expand(4.0), resp.id.with("stack"), Sense::click()).on_hover_text("Open this stack").clicked() {
-                                    burst_toggle = Some(f.clone());
+                                ui.painter().galley(b.min + vec2(14.0, 2.0), g, ink);
+                                if ui.interact(b.expand(5.0), resp.id.with("stack"), Sense::click()).on_hover_text(if in_open { "Close this stack" } else { "Open this stack" }).clicked() {
+                                    self.toggle_stack(f);
                                 }
                             }
                             if in_open {
@@ -4985,12 +4996,8 @@ impl App {
         if let Some((f, e)) = edit_in {
             self.edit_in(ui.ctx(), f, e);
         }
-        if let Some(f) = burst_toggle
-            && let Some(first) = self.burst_of.get(&f).map(|k| self.bursts[*k][0].clone())
-        {
-            if !self.burst_open.remove(&first) {
-                self.burst_open.insert(first);
-            }
+        if let Some(f) = burst_toggle {
+            self.toggle_stack(&f);
         }
         if focus_stack {
             let mut files = self.lib_multi.clone();
@@ -5276,6 +5283,9 @@ impl App {
             let mut fr = r.frame(&f);
             ui.add_space(10.0);
             ui.label(caps("This frame"));
+            if self.module == Module::Library && self.lib_multi.len() > 1 {
+                ui.label(RichText::new(format!("Only {key}, not all that are selected.")).size(11.5).color(TEXT2));
+            }
             let mut fc = false;
             let (ap_empty, fl_empty) = (fr.aperture <= 0.0, fr.focal <= 0.0);
             fc |= row(ui, "Aperture", &mut |ui: &mut Ui| number(ui, ap_empty, |ui| ui.add(egui::DragValue::new(&mut fr.aperture).range(0.0..=64.0).speed(0.1).custom_formatter(|v, _| if v <= 0.0 { "Not noted".into() } else { format!("f/{v:.1}") }))));

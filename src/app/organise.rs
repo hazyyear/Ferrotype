@@ -189,7 +189,8 @@ fn side_by_side<R: Send>(files: &[PathBuf], f: impl Fn(&PathBuf) -> R + Sync) ->
     let f = &f;
     std::thread::scope(|s| {
         let parts: Vec<_> = files.chunks(files.len().div_ceil(8)).map(|c| s.spawn(move || c.iter().map(f).collect::<Vec<R>>())).collect();
-        parts.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+        // Never a shorter list: the results are matched to the files by place.
+        parts.into_iter().flat_map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
     })
 }
 
@@ -1365,4 +1366,54 @@ fn label_dot(ui: &mut Ui, k: usize, on: bool) -> egui::Response {
         ui.painter().circle_stroke(r.center(), 7.5 + on as u8 as f32, Stroke::new(1.0 + on as u8 as f32 * 0.5, if on { TEXT } else { TEXT3 }));
     }
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn paths(names: &[&str]) -> Vec<PathBuf> {
+        names.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn thumbnails_on_screen_come_first_and_each_once() {
+        let mut q = ThumbQueue::new(paths(&["a", "b", "c", "d", "e"]));
+        assert_eq!(q.next(&[]), Some("a".into()));
+        let screen = paths(&["d", "e", "gone"]);
+        assert_eq!([q.next(&screen), q.next(&screen), q.next(&screen)], [Some("d".into()), Some("e".into()), Some("b".into())]);
+        assert_eq!([q.next(&screen), q.next(&screen)], [Some("c".into()), None]);
+    }
+
+    #[test]
+    fn undo_puts_back_only_what_the_change_changed() {
+        let was = Params { rating: 1, caption: "old".into(), ..Params::default() };
+        let now = Params { rating: 4, ..was.clone() };
+        // Edited and captioned since: undoing the stars leaves both.
+        let mut later = Params { exposure: 1.5, caption: "new".into(), ..now.clone() };
+        Marks::of(&now).step(&Marks::of(&was), &mut later);
+        assert_eq!((later.rating, later.exposure, later.caption.as_str()), (1, 1.5, "new"));
+    }
+
+    #[test]
+    fn keywords_of_several_photos_are_counted() {
+        let t = |k: &[&str]| Texts { keywords: k.iter().map(|k| k.to_string()).collect(), ..Default::default() };
+        assert_eq!(merge_keywords(&[t(&["Lisbon", "tram"]), t(&["lisbon"]), t(&[])]), [("Lisbon".to_string(), 2), ("tram".to_string(), 1)]);
+    }
+
+    #[test]
+    fn results_keep_the_order_of_the_files() {
+        let files: Vec<PathBuf> = (0..100).map(|i| PathBuf::from(i.to_string())).collect();
+        assert_eq!(side_by_side(&files, |f| f.clone()), files);
+    }
+
+    #[test]
+    fn a_cull_does_not_remake_thumbnails() {
+        let f = std::env::temp_dir().join("ferrotype-thumb-key.jpg");
+        let key = |p: Option<Params>| super::super::thumb_cache(&f, &p);
+        let base = Params::for_file(&f);
+        let rated = Params { rating: 5, flag: 1, label: 2, keywords: vec!["x".into()], caption: "c".into(), ..base.clone() };
+        assert_eq!(key(Some(rated)), key(None));
+        assert_ne!(key(Some(Params { exposure: 1.0, ..base })), key(None));
+    }
 }
