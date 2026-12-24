@@ -5637,7 +5637,9 @@ impl App {
     /// The tone curve in a large window you can move and resize.
     fn curve_window(&mut self, ctx: &egui::Context) {
         let mut open = true;
-        egui::Window::new("Tone curve").open(&mut open).default_size([460.0, 470.0]).resizable(true).collapsible(false).show(ctx, |ui| {
+        // Beside the panel it came from: it used to open over the presets and the toolbar.
+        let at = ctx.content_rect().right_top() + vec2(-RIGHT_W - 484.0, 104.0);
+        egui::Window::new("Tone curve").open(&mut open).default_size([460.0, 470.0]).default_pos(at).resizable(true).collapsible(false).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 curve_channels(ui, &mut self.params, &mut self.curve_chan);
                 ui.add_space(12.0);
@@ -5646,7 +5648,8 @@ impl App {
             });
             ui.add_space(6.0);
             let w = ui.available_width().max(240.0);
-            let h = (ui.available_height() - 24.0).max(200.0);
+            // Room for the help on two lines: with less, the window grew a little every frame.
+            let h = (ui.available_height() - 48.0).max(200.0);
             curve_editor(ui, &mut self.params, self.curve_chan, &mut self.curve_grab, Some(vec2(w, h)), &self.bins);
             ui.label(RichText::new(CURVE_HELP).size(11.5).color(TEXT2));
         });
@@ -5828,6 +5831,10 @@ impl App {
                 });
                 if !*curve_big {
                     curve_editor(ui, p, *curve_chan, curve_grab, None, &bins);
+                    // Said until there is a point, or this channel would read like a graph to look at.
+                    if p.curves[*curve_chan].len() < 2 {
+                        ui.label(RichText::new(CURVE_HELP).size(11.5).color(TEXT2));
+                    }
                 } else {
                     ui.label(RichText::new("The curve is open in its own window.").size(11.5).color(TEXT2));
                 }
@@ -6440,6 +6447,7 @@ impl App {
         }
         if crop_tool_on && self.tool != Tool::Crop {
             self.tool = Tool::Crop;
+            self.sections.followed = (Tool::Crop, self.target_mode); // pressed in the section itself: it stays put
             self.zoom = None;
             self.view = View::After;
         }
