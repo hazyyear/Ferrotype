@@ -208,10 +208,16 @@ pub fn primary(ui: &mut Ui, text: &str, enabled: bool) -> egui::Response {
     ui.add_enabled_ui(enabled, |ui| flat(ui, RichText::new(text).size(13.0).family(semi()), None, Rest { fill: BONE, border: BONE, text: INK }, vec2(0.0, 28.0), 3, Sense::click())).inner
 }
 
+/// Whether a control had the keyboard when this frame's dialog began. A field gives it up on Enter, before the
+/// button at the bottom looks: the Enter that ended the typing is not also a press of that button.
+fn typing_id() -> egui::Id {
+    egui::Id::unique("dialog_typing")
+}
+
 /// The primary action of a dialog: `primary`, also pressed by Enter while no other control has the keyboard.
 pub fn primary_enter(ui: &mut Ui, text: &str, enabled: bool) -> bool {
     let clicked = primary(ui, text, enabled).clicked();
-    clicked || (enabled && ui.memory(|m| m.focused().is_none()) && !egui::Popup::is_any_open(ui.ctx()) && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)))
+    clicked || (enabled && !ui.data(|d| d.get_temp(typing_id())).unwrap_or(false) && ui.memory(|m| m.focused().is_none()) && !egui::Popup::is_any_open(ui.ctx()) && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)))
 }
 
 /// Small action inside a panel ("As shot", "Auto", "+ New"): raised like every button that does something, where a
@@ -320,6 +326,8 @@ pub fn dialog_footer(ctx: &egui::Context, id: &str, title: &str, width: f32, bod
 
 fn dialog_with(ctx: &egui::Context, id: &str, title: &str, width: f32, body: impl FnOnce(&mut Ui), footer: Option<impl FnOnce(&mut Ui)>) -> bool {
     let frame = egui::Frame::new().fill(PANEL).stroke(Stroke::new(1.0, BORDER)).corner_radius(6).inner_margin(egui::Margin::same(18));
+    let typing = ctx.memory(|m| m.focused().is_some());
+    ctx.data_mut(|d| d.insert_temp(typing_id(), typing));
     let r = egui::Modal::new(egui::Id::unique(("dialog", id))).frame(frame).backdrop_color(Color32::from_rgba_unmultiplied(8, 8, 9, 160)).show(ctx, |ui| {
         let room = ui.ctx().content_rect().size();
         ui.set_width(width.min(room.x - 60.0));
@@ -1147,6 +1155,21 @@ mod tests {
         let click = format!("Click {},{}", at.get().x, at.get().y);
         keys(&ctx, &[&click, "", "Lab"], &mut draw);
         assert_eq!(name.as_deref(), Some("Lab"), "typing replaces the name");
+    }
+
+    #[test]
+    fn enter_that_ends_typing_does_not_press_the_dialogs_button() {
+        let (ctx, mut long, mut quality, mut pressed) = (ctx(), 3000u32, 50.0, 0);
+        let mut draw = |ui: &mut Ui| {
+            dialog_footer(ui.ctx(), "t", "Print", 300.0, |ui| {
+                number(ui, "Long edge", &mut long, 16..=20000, 10.0, 0, "px");
+                slider(ui, "Quality", &mut quality, 0.0, 100.0, 50.0, None);
+            }, |ui| pressed += primary_enter(ui, "Print", true) as u32);
+        };
+        // × first, then the number.
+        keys(&ctx, &["Tab", "Tab", "", "2500", "Enter", ""], &mut draw);
+        keys(&ctx, &["Enter", ""], &mut draw);
+        assert_eq!((long, pressed), (2500, 1), "the first Enter is the number's, the second the button's");
     }
 
     #[test]

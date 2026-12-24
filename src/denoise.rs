@@ -350,6 +350,45 @@ pub fn is_raw(path: &Path) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_stopped_or_broken_download_leaves_nothing_behind() {
+        use std::io::{Read, Write};
+        let d = std::env::temp_dir().join(format!("ferrotype-dl-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        // A server that says 1 MB is coming and sends `sent` bytes.
+        let serve = |sent: usize| {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/model", l.local_addr().unwrap());
+            let t = std::thread::spawn(move || {
+                let (mut c, _) = l.accept().unwrap();
+                let _ = c.read(&mut [0; 4096]);
+                let _ = c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\nConnection: close\r\n\r\n");
+                for _ in 0..sent / 1000 {
+                    if c.write_all(&[7; 1000]).is_err() {
+                        break;
+                    }
+                }
+            });
+            (url, t)
+        };
+        let left = || std::fs::read_dir(&d).unwrap().count();
+        let (url, t) = serve(400_000);
+        assert!(download(&url, &d.join("m"), None, &|_, _| {}).is_err(), "cut off");
+        t.join().unwrap();
+        assert_eq!(left(), 0);
+        let (url, t) = serve(1_000_000);
+        let r = download(&url, &d.join("m"), None, &|got, _| if got > 100_000 { STOP_DOWNLOAD.store(true, std::sync::atomic::Ordering::Relaxed) });
+        STOP_DOWNLOAD.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(r, Err("stopped".into()));
+        t.join().unwrap();
+        assert_eq!(left(), 0);
+        let (url, t) = serve(1_000_000);
+        download(&url, &d.join("m"), None, &|_, _| {}).unwrap();
+        t.join().unwrap();
+        assert_eq!((left(), std::fs::metadata(d.join("m")).unwrap().len()), (1, 1_000_000));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     /// Needs FERROTYPE_AI_DIR with the runtime and a model in it; `cargo test -- --ignored`.
     #[test]
     #[ignore]

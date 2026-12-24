@@ -75,6 +75,8 @@ pub(super) struct PrintUi {
     logo: (String, bool),
     sheet_open: bool,
     gallery: Option<String>,
+    /// Why the name picked for a file can't be used, shown in the dialog until another is picked.
+    oops: String,
     /// The window was closed while something was still being made: ask first, then stop and close.
     quit: Option<bool>,
 }
@@ -83,7 +85,7 @@ impl Default for PrintUi {
     fn default() -> Self {
         PrintUi {
             prefs: PrintPrefs::load(), preset: None, naming: None, deleted: None, jobs: vec![], why: None, folder: Default::default(), weight: Default::default(),
-            sample: None, logo: (String::new(), true), sheet_open: false, gallery: None, quit: None,
+            sample: None, logo: (String::new(), true), sheet_open: false, gallery: None, oops: String::new(), quit: None,
         }
     }
 }
@@ -576,6 +578,7 @@ impl App {
         // Print here means a file (JPEG, TIFF, PNG), not paper: the words say so, since the Proof menu talks about printers.
         let title = match (n, frames.first()) {
             (1, Some(f)) => format!("Print {} to a file", f.file_name().unwrap_or_default().to_string_lossy()),
+            _ if all && self.export.tree && self.can_print_tree() => "Print this folder and its subfolders to files".into(),
             _ => format!("Print {n} frames to files"),
         };
         let (mut go, mut save_as) = (None, false);
@@ -584,6 +587,9 @@ impl App {
         let open = dialog_footer(ctx, "print", &title, 440.0, |ui| app.borrow_mut().print_body(ui, all, &frames), |ui| {
             let app = &mut *app.borrow_mut();
             hint(ui, app.print_summary(ui.ctx(), all, &frames));
+            if !app.print.oops.is_empty() {
+                warn(ui, app.print.oops.as_str());
+            }
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 let nothing = n == 0 || (app.print.prefs.use_sets && !app.export_sets.iter().any(|b| *b));
@@ -594,7 +600,8 @@ impl App {
                     Some(_) if n == 1 => "Print".into(),
                     Some(_) => format!("Print {n} frames"),
                 };
-                if primary_enter(ui, &label, !nothing) {
+                // Enter belongs to the preset's name while one is asked for.
+                if if app.print.naming.is_some() { primary(ui, &label, !nothing).clicked() } else { primary_enter(ui, &label, !nothing) } {
                     go = Some(app.print_place());
                 }
                 if n == 0 {
@@ -612,14 +619,17 @@ impl App {
             let place = if missing { None } else { place }.or_else(|| self.choose_print_folder().then(|| self.print_place()).flatten());
             if let Some(place) = place {
                 self.export_dialog = None;
+            self.print.oops.clear();
                 self.start_print(ctx, all, place);
             }
         } else if save_as {
             if self.save_print_as(ctx) {
                 self.export_dialog = None;
+            self.print.oops.clear();
             }
         } else if !open {
             self.export_dialog = None;
+            self.print.oops.clear();
             self.export_sel.clear();
             // Settings changed and then closed are there next time too.
             self.print.prefs = PrintPrefs { ext: self.export.ext.into(), sets: self.export_sets, ..self.print.prefs.clone() };
@@ -1012,9 +1022,14 @@ impl App {
     fn print_summary(&mut self, ctx: &egui::Context, all: bool, frames: &[PathBuf]) -> String {
         let o = &self.export;
         let sets = self.print.prefs.use_sets;
+        // How many frames the subfolders hold isn't known until they are read, so no number is given.
+        let tree = all && o.tree && self.can_print_tree();
         let kind = match (sets, o.ext) { (true, _) | (_, "jpg") => "JPEG", (_, "tif") => "16-bit TIFF", _ => "PNG" };
         if sets {
             let k = self.export_sets.iter().filter(|b| **b).count();
+            if tree {
+                return format!("Every frame in this folder and its subfolders but rejects, {k} JPEG file{} for each", if k == 1 { "" } else { "s" });
+            }
             return format!("{} JPEG file{}, {k} for each frame", frames.len() * k, if frames.len() * k == 1 { "" } else { "s" });
         }
         let rejects = if all { self.print_rejects() } else { 0 };
@@ -1040,6 +1055,9 @@ impl App {
         } else {
             "full size".into()
         };
+        if tree {
+            return format!("Every frame in this folder and its subfolders but rejects. {kind}, {size}");
+        }
         format!("{} {kind} file{}, {size}{rejects}", frames.len(), if frames.len() == 1 { "" } else { "s" })
     }
 
@@ -1127,8 +1145,9 @@ impl App {
         if !self.print.prefs.dir.is_empty() {
             d = d.set_directory(&self.print.prefs.dir);
         }
+        self.print.oops.clear();
         let Some(out) = d.save_file() else { return false };
-        match save_target(&out, &cur, ext) {
+        match save_target(&out, &[&self.files[..], std::slice::from_ref(&cur)].concat(), ext) {
             Ok(out) => {
                 let dir = out.parent().unwrap_or(Path::new(".")).to_path_buf();
                 self.commit();
@@ -1152,7 +1171,7 @@ impl App {
                 true
             }
             Err(e) => {
-                self.status = e;
+                self.print.oops = e;
                 false
             }
         }
@@ -1196,7 +1215,9 @@ impl App {
                                 }
                                 let to = st.folder.lock().unwrap().clone();
                                 let page = st.open.lock().unwrap().clone().filter(|p| p.extension().is_some_and(|e| e == "html"));
-                                if to.is_dir() && ui.button("Open folder").on_hover_text(to.display().to_string()).clicked() {
+                                // Not after a failure, nor for a download: there is nothing in it to look at.
+                                let made = !st.unit.is_empty() && !matches!(*st.end.lock().unwrap(), Some(Err(_)));
+                                if made && to.is_dir() && ui.button("Open folder").on_hover_text(to.display().to_string()).clicked() {
                                     open = Some(to);
                                 }
                                 if let Some(p) = page
@@ -1393,7 +1414,7 @@ impl App {
             hint(ui, "One JPEG of the frames in rows, like a darkroom contact print. Edits, crops and conversions show.");
             ui.add_space(4.0);
             let mut cols = o.cols.clamp(3, 10) as f32;
-            if slider(ui, "Frames a row", &mut cols, 3.0, 10.0, 6.0, None) {
+            if slider_step(ui, "Frames a row", None, &mut cols, 3.0, 10.0, 6.0, None, Some(1.0)) {
                 o.cols = cols as u32;
             }
             ui.horizontal(|ui| {
@@ -1416,25 +1437,28 @@ impl App {
             let pages = files.len().div_ceil((o.cols.clamp(1, files.len().max(1) as u32) * 10) as usize).max(1);
             hint(ui, format!("{} frame{} on {pages} page{}{}", files.len(), if files.len() == 1 { "" } else { "s" }, if pages == 1 { "" } else { "s" }, if pages > 1 { ", saved as separate files" } else { "" }));
             ui.add_space(4.0);
+            if !self.print.oops.is_empty() {
+                warn(ui, self.print.oops.as_str());
+            }
             go = primary_enter(ui, "Save contact sheet…", !files.is_empty());
         });
         if go {
+            self.print.oops.clear();
             let name = format!("{}-contact.jpg", crate::gallery::slug(&self.share_title()));
             let mut d = rfd::FileDialog::new().set_file_name(name).add_filter("JPEG", &["jpg"]);
             if !self.print.prefs.share_dir.is_empty() {
                 d = d.set_directory(&self.print.prefs.share_dir);
             }
-            if let Some(mut out) = d.save_file() {
-                if !out.extension().is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg")) {
-                    // Some save dialogs (GTK) drop it. Added after the name, so "Roll 1.5" stays whole.
-                    let mut n = out.into_os_string();
-                    n.push(".jpg");
-                    out = n.into();
+            match d.save_file().map(|out| save_target(&out, &[&self.files[..], &files[..]].concat(), "jpg")) {
+                Some(Ok(out)) => {
+                    self.print.sheet_open = false;
+                    self.start_sheet(ctx, files, out);
                 }
-                self.print.sheet_open = false;
-                self.start_sheet(ctx, files, out);
+                Some(Err(e)) => self.print.oops = e,
+                None => {}
             }
         } else if !open {
+            self.print.oops.clear();
             self.print.sheet_open = false;
             self.print.prefs.save();
         }
@@ -1542,7 +1566,7 @@ impl App {
                 tick();
             });
             let _ = tx.send(Msg::AiInstalled(r.clone()));
-            r
+            r.map_err(|e| e.trim_start_matches("download failed: ").to_string())
         });
     }
 }
@@ -1562,8 +1586,8 @@ fn unknown_token(pattern: &str) -> Option<String> {
 }
 
 /// The file a save dialog's answer means: with its extension put back when the dialog dropped it (the format is
-/// chosen from it, so a TIFF would otherwise come out as a JPEG), and never the original of `photo`.
-fn save_target(out: &Path, photo: &Path, ext: &str) -> Result<PathBuf, String> {
+/// chosen from it, so a TIFF would otherwise come out as a JPEG), and never one of `photos`.
+fn save_target(out: &Path, photos: &[PathBuf], ext: &str) -> Result<PathBuf, String> {
     let mut out = out.to_path_buf();
     let known = |e: &std::ffi::OsStr| ["jpg", "jpeg", "tif", "tiff", "png"].iter().any(|k| e.eq_ignore_ascii_case(k));
     let right = |e: &std::ffi::OsStr| e.eq_ignore_ascii_case(ext) || (ext == "jpg" && e.eq_ignore_ascii_case("jpeg")) || (ext == "tif" && e.eq_ignore_ascii_case("tiff"));
@@ -1582,9 +1606,12 @@ fn save_target(out: &Path, photo: &Path, ext: &str) -> Result<PathBuf, String> {
         }
     }
     // A virtual copy (`IMG.jpg.copy2`) is no file of its own: the frame it shows is the original.
-    let orig = load::copy_of(photo).unwrap_or_else(|| photo.to_path_buf());
-    if out.exists() && out.canonicalize().ok() == orig.canonicalize().ok() {
-        return Err("Pick a different name, because that one belongs to the original frame".into());
+    let same = |p: &PathBuf| {
+        let orig = load::copy_of(p).unwrap_or_else(|| p.clone());
+        orig.file_name().is_some_and(|n| out.file_name().is_some_and(|o| o.eq_ignore_ascii_case(n))) && orig.canonicalize().ok() == out.canonicalize().ok()
+    };
+    if out.exists() && photos.iter().any(same) {
+        return Err("That name belongs to one of your frames. Pick a different one".into());
     }
     Ok(out)
 }
@@ -1772,12 +1799,12 @@ mod tests {
         let d = dir("save-as");
         let me = d.join("me.jpg");
         std::fs::write(&me, "x").unwrap();
-        assert_eq!(save_target(&d.join("Roll 1.5"), &me, "jpg").unwrap(), d.join("Roll 1.5.jpg"));
-        assert_eq!(save_target(&d.join("a.png"), &me, "jpg").unwrap(), d.join("a.jpg"));
-        assert_eq!(save_target(&d.join("a.JPEG"), &me, "jpg").unwrap(), d.join("a.JPEG"));
-        assert!(save_target(&me, &me, "jpg").is_err(), "never over the photo itself");
-        assert!(save_target(&d.join("me"), &me, "jpg").is_err(), "a name the file dialog never asked about");
-        assert!(save_target(&me, &d.join("me.jpg.copy2"), "jpg").is_err(), "a virtual copy is the same photo");
+        assert_eq!(save_target(&d.join("Roll 1.5"), std::slice::from_ref(&me), "jpg").unwrap(), d.join("Roll 1.5.jpg"));
+        assert_eq!(save_target(&d.join("a.png"), std::slice::from_ref(&me), "jpg").unwrap(), d.join("a.jpg"));
+        assert_eq!(save_target(&d.join("a.JPEG"), std::slice::from_ref(&me), "jpg").unwrap(), d.join("a.JPEG"));
+        assert!(save_target(&me, std::slice::from_ref(&me), "jpg").is_err(), "never over the photo itself");
+        assert!(save_target(&d.join("me"), std::slice::from_ref(&me), "jpg").is_err(), "a name the file dialog never asked about");
+        assert!(save_target(&me, &[d.join("other.jpg"), d.join("me.jpg.copy2")], "jpg").is_err(), "a virtual copy is the same photo");
         std::fs::remove_dir_all(&d).unwrap();
     }
 
