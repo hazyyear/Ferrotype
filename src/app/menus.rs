@@ -15,6 +15,9 @@ const RECENT_MAX: usize = 10;
 const UNDO_PHOTOS: usize = 5000;
 /// The undo step of Pick the sharpest of each burst.
 pub(super) const BURST_PICKS: &str = "burst picks";
+/// What Undo calls settings copied to several photos.
+pub(super) const SYNC: &str = "sync";
+const PASTE: &str = "paste";
 const SOURCE: &str = "https://github.com/hazyyear/ferrotype";
 
 #[derive(Clone, Copy, PartialEq)]
@@ -102,9 +105,6 @@ pub(super) enum Cmd {
     RenameCollection(usize),
     DeleteCollection(usize),
     // Snapshots of the open photo
-    RestoreSnapshot(usize),
-    UpdateSnapshot(usize),
-    DeleteSnapshot(usize),
     // Help
     Keys,
     Source,
@@ -407,17 +407,6 @@ fn changed<'a>(a: &'a Fields, b: &'a Fields) -> std::collections::BTreeSet<&'a S
     a.keys().chain(b.keys()).filter(|k| a.get(*k) != b.get(*k)).collect()
 }
 
-/// A photo's Develop settings cleared. What belongs to the photo stays: stars, flag, label, keywords, title, caption,
-/// place and snapshots, the film conversion with the profile it was measured with, and the camera's own curve.
-fn reset_develop(p: &Params, f: &Path) -> Params {
-    let p = p.clone();
-    Params {
-        neg: p.neg, profile: p.profile, ir_clean: p.ir_clean, cam_curve: p.cam_curve, process: p.process, strip_frame: p.strip_frame,
-        rating: p.rating, flag: p.flag, label: p.label, keywords: p.keywords, title: p.title, caption: p.caption, gps: p.gps, snapshots: p.snapshots,
-        ..Params::for_file(f)
-    }
-}
-
 /// Whether two settings differ in more than stars, flag and label, so the picture has to be drawn again.
 fn looks_differ(a: &Params, b: &Params) -> bool {
     Params { rating: b.rating, flag: b.flag, label: b.label, ..a.clone() } != *b
@@ -506,7 +495,7 @@ impl App {
             Cmd::Paste => count("Paste settings", "Paste settings to", ""),
             Cmd::PasteSome => "Paste some…".into(),
             Cmd::PastePrevious => "Paste previous".into(),
-            Cmd::Sync => "Sync settings to the folder…".into(),
+            Cmd::Sync => "Sync settings…".into(),
             Cmd::Reset => count("Reset Develop settings", "Reset", ""),
             Cmd::All => "Select all".into(),
             Cmd::Nothing => "Select none".into(),
@@ -564,9 +553,6 @@ impl App {
             Cmd::AddSelected(_) => match self.selection().len() { 0 | 1 => "Add the selected frame".into(), k => format!("Add the {k} selected frames") },
             Cmd::RenameCollection(_) => "Rename…".into(),
             Cmd::DeleteCollection(_) => "Delete collection…".into(),
-            Cmd::RestoreSnapshot(_) => "Go back to it".into(),
-            Cmd::UpdateSnapshot(_) => "Update with these settings".into(),
-            Cmd::DeleteSnapshot(_) => "Delete".into(),
             Cmd::Keys => "Keyboard shortcuts".into(),
             Cmd::Source => "Guide and source code".into(),
             Cmd::About => "About Ferrotype".into(),
@@ -600,7 +586,6 @@ impl App {
             Cmd::Sync => no(!one_open, "Open the frame to copy from in Develop first"),
             Cmd::Snapshot | Cmd::Clipping => no(!one_open, EDITING),
             Cmd::Scope(_) => no(!matches!(self.module, Module::Develop | Module::Negative), EDITING),
-            Cmd::RestoreSnapshot(_) | Cmd::UpdateSnapshot(_) | Cmd::DeleteSnapshot(_) => no(self.current.is_none(), EDITING),
             Cmd::Show(View::Wipe) => no(self.module != Module::Develop, "Only in Develop").or_else(|| no(self.current.is_none(), EDITING)),
             Cmd::Show(_) => no(!one_open, EDITING),
             Cmd::Zoom => no(!one_open || self.photo.is_none(), EDITING),
@@ -926,11 +911,6 @@ impl App {
         });
     }
 
-    /// The right-click menu of a snapshot in Develop's list.
-    pub(super) fn snapshot_menu(&self, resp: &egui::Response, i: usize) {
-        self.context_menu(resp, || (vec![Row::Do(Cmd::RestoreSnapshot(i)), Row::Do(Cmd::UpdateSnapshot(i)), Row::Line, Row::Do(Cmd::DeleteSnapshot(i))], vec![]));
-    }
-
     /// The Library toolbar's Share & tag menu.
     pub(super) fn share_menu(&self, ui: &mut Ui) {
         ui.add_enabled_ui(!self.files.is_empty(), |ui| {
@@ -1231,9 +1211,10 @@ impl App {
                 self.menu.paste_on = on;
                 self.paste_dlg = Some(false);
             }
-            Cmd::PastePrevious => if let Some(p) = &self.prev_params { self.params = self.params.with_look_of(p) }
+            Cmd::PastePrevious => self.paste_previous(),
             Cmd::Sync => self.paste_dlg = Some(true),
-            Cmd::Reset => self.change("reset", "Reset", on, |f, p| reset_develop(p, f)),
+            Cmd::Reset if self.is_open(&on) => self.reset_settings(),
+            Cmd::Reset => self.change("reset", "Reset", on, |f, p| copying::reset(p, Params::for_file(f))),
             Cmd::All => {
                 if self.on_sheet() {
                     self.scan.sel = self.files.clone();
@@ -1427,22 +1408,6 @@ impl App {
                 self.status = format!("Deleted the collection {}", c.name);
                 self.save_collections();
             }
-            Cmd::RestoreSnapshot(i) => {
-                let snapshots = std::mem::take(&mut self.params.snapshots);
-                let Some(s) = snapshots.get(i) else { return };
-                self.params = Params { snapshots: snapshots.clone(), ..s.params.clone() };
-            }
-            Cmd::UpdateSnapshot(i) => {
-                let now = Params { snapshots: vec![], ..self.params.clone() };
-                if let Some(s) = self.params.snapshots.get_mut(i) {
-                    s.params = now;
-                    self.status = format!("Updated {}", s.name);
-                }
-            }
-            Cmd::DeleteSnapshot(i) => if i < self.params.snapshots.len() {
-                let s = self.params.snapshots.remove(i);
-                self.status = format!("Deleted {}. {} brings it back", s.name, self.key_text(Cmd::Undo));
-            }
             Cmd::Keys => self.keys_open = true,
             Cmd::Source => ctx.open_url(egui::OpenUrl::new_tab(SOURCE)),
             Cmd::About => self.menu.about = true,
@@ -1488,8 +1453,23 @@ impl App {
     pub(super) fn paste_settings(&mut self) {
         let Some(c) = self.copied.clone() else { return };
         let groups = self.paste_groups.clone();
-        let on = match std::mem::take(&mut self.menu.paste_on) { v if v.is_empty() => self.targets(), v => v };
-        self.change("paste", "Pasted settings to", on, move |_, p| p.with_parts_of(&c, &groups));
+        let on = self.paste_targets();
+        self.menu.paste_on.clear();
+        if self.is_open(&on) {
+            self.applied = None;
+            self.name_step("Paste settings");
+        }
+        self.change(PASTE, "Pasted settings to", on, move |_, p| p.with_parts_of(&c, &groups));
+    }
+
+    /// The frames Paste is for.
+    pub(super) fn paste_targets(&self) -> Vec<PathBuf> {
+        if self.menu.paste_on.is_empty() { self.targets() } else { self.menu.paste_on.clone() }
+    }
+
+    /// Whether `on` is just the photo open for editing: changed on screen, as a step of its own history.
+    fn is_open(&self, on: &[PathBuf]) -> bool {
+        !self.browsing() && matches!(on, [one] if Some(one) == self.current.as_ref())
     }
 
     /// New stars, flag or colour label for these frames, as one undo step. A label they all have already is taken
@@ -1529,8 +1509,8 @@ impl App {
 
     /// Change the settings of these frames: the open photo in place, others in their files.
     fn change(&mut self, undo: &'static str, verb: &str, on: Vec<PathBuf>, f: impl Fn(&Path, &Params) -> Params + Send + Sync + 'static) {
-        if !self.browsing() && let [one] = on.as_slice() && Some(one) == self.current.as_ref() {
-            self.params = f(one, &self.params);
+        if self.is_open(&on) {
+            self.params = f(&on[0], &self.params);
             return;
         }
         let say = format!("{verb} {}", if let [one] = on.as_slice() { file_name(one) } else { frames(on.len()) });
@@ -1607,6 +1587,10 @@ impl App {
             && (b.open.as_ref() == Some(&cur) || !has_change(&self.params, was, now) && self.history.first().is_none_or(|h| !has_change(h, was, now)))
         {
             self.params = (b.change)(&cur, &self.params);
+            if matches!(b.undo, Some(SYNC | PASTE)) {
+                self.applied = None;
+                self.name_step(if b.undo == Some(SYNC) { "Sync settings" } else { "Paste settings" });
+            }
             self.commit();
         }
         for (p, was, _) in &b.failed {
@@ -1679,6 +1663,13 @@ impl App {
         self.menu.roll_running > 0
     }
 
+    /// The Sync or paste onto other photos that Undo would take back now: the step, and what was done.
+    pub(super) fn last_sync(&self) -> Option<(usize, String)> {
+        let i = self.step_for(true).filter(|_| !self.browsing())?;
+        let s = &self.menu.steps[i];
+        matches!(s.what, SYNC | PASTE).then(|| (i, s.said.clone()))
+    }
+
     /// The last change to frames, when that was to this roll as a whole: what was done, and the step to undo. No
     /// step when it was just taken back.
     pub(super) fn last_roll_change(&self) -> Option<(String, Option<usize>)> {
@@ -1703,7 +1694,7 @@ impl App {
     /// was updated with the rename; the list in memory wasn't, and its next save put the old names back.)
     pub(super) fn names_moved(&mut self, moved: &[(PathBuf, PathBuf)]) {
         let steps = self.menu.steps.iter_mut().flat_map(|s| &mut s.photos).map(|p| &mut p.0);
-        for f in steps.chain(self.collections.iter_mut().flat_map(|c| &mut c.files)) {
+        for f in steps.chain(self.past.iter_mut().map(|h| &mut h.photo)).chain(self.collections.iter_mut().flat_map(|c| &mut c.files)) {
             if let Some(new) = crate::rename::moved_to(moved, f) {
                 *f = new;
             }
@@ -1718,8 +1709,7 @@ impl App {
         }
         self.current.as_ref().filter(|_| !self.browsing())?;
         let i = if back { self.hist_pos } else { self.hist_pos + 1 };
-        let (a, b) = (self.history.get(i.checked_sub(1)?)?, self.history.get(i)?);
-        let what = describe_change(a, b).0;
+        let what = self.steps.get(i).filter(|_| i > 0)?.name.clone();
         // "Undo exposure", but "Undo AI denoise".
         let mut it = what.chars();
         Some(match (it.next(), it.next()) { (Some(x), Some(y)) if y.is_lowercase() => x.to_lowercase().to_string() + &what[x.len_utf8()..], _ => what })
@@ -2374,7 +2364,7 @@ mod tests {
             exposure: 1.5, rating: 3, flag: 1, label: 2, keywords: vec!["sea".into()], title: "Pier".into(), cam_curve: vec![[0.0, 0.0], [1.0, 1.0]],
             snapshots: vec![develop::Snapshot { name: "One".into(), params: Params::default() }], ..Default::default()
         };
-        let r = reset_develop(&p, Path::new("a.NEF"));
+        let r = copying::reset(&p, Params::for_file(Path::new("a.NEF")));
         assert_eq!(r.exposure, Params::for_file(Path::new("a.NEF")).exposure);
         assert_eq!((r.rating, r.flag, r.label, r.keywords, r.title, r.cam_curve, r.snapshots.len()), (p.rating, p.flag, p.label, p.keywords, p.title, p.cam_curve, 1));
     }

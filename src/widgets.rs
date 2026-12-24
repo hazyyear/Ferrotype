@@ -487,41 +487,6 @@ pub fn switch_named(ui: &mut Ui, name: &str, on: &mut bool) -> egui::Response {
     resp
 }
 
-/// Collapsible panel section: 40 px header, "+"/"−" on the right, hairline below.
-/// A bone dot after the title marks settings that differ from the defaults, so a collapsed panel still shows
-/// where the edits are.
-pub fn section(ui: &mut Ui, title: &str, open: &mut bool, changed: bool, body: impl FnOnce(&mut Ui)) {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
-    if resp.clicked() {
-        *open = !*open;
-    }
-    let (enabled, now) = (ui.is_enabled(), *open);
-    resp.widget_info(|| {
-        let mut i = egui::WidgetInfo::labeled(egui::Role::DisclosureTriangle, enabled, if changed { format!("{title}, changed") } else { title.to_string() });
-        i.selected = Some(now);
-        i
-    });
-    keep_in_view(&resp);
-    let p = ui.painter();
-    if resp.hovered() {
-        p.rect_filled(rect, 0.0, if resp.is_pointer_button_down_on() { SEL } else { hex(0x202024) });
-    }
-    // Panel titles in Plex Sans 500; the mono caps are kept for the groups inside.
-    let t = p.text(pos2(rect.left() + 16.0, rect.center().y), Align2::LEFT_CENTER, title, FontId::new(13.0, semi()), if *open || resp.hovered() { TEXT } else { TEXT2 });
-    if changed {
-        p.circle_filled(pos2(t.right() + 8.0, rect.center().y), 3.0, BONE);
-    }
-    p.text(pos2(rect.right() - 16.0, rect.center().y), Align2::RIGHT_CENTER, if *open { "−" } else { "+" }, FontId::proportional(14.0), TEXT3);
-    if *open {
-        egui::Frame::new().inner_margin(egui::Margin { left: 16, right: 16, top: 0, bottom: 14 }).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 10.0;
-            body(ui);
-        });
-    }
-    let y = ui.cursor().top();
-    ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, DIVIDER));
-}
-
 /// Optional part of a dialog or panel: a title row with "+"/"−" on the right, as in `section`, but inline.
 pub fn disclose(ui: &mut Ui, title: &str, id: &str, body: impl FnOnce(&mut Ui)) {
     disclose_from(ui, title, id, false, body)
