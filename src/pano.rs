@@ -615,7 +615,7 @@ pub fn boundary_warp(img: &Rgb32FImage, mask: &[bool], lw: usize, lh: usize) -> 
             let fx = l + (r - l) * (x as f32 + 0.5) / w as f32;
             let (t, b) = (sample(&top, fx), sample(&bot, fx));
             let sy = (t + (b - t) * fy) * h as f32 - 0.5;
-            let c = crate::develop::bilinear(img, fx * w as f32 - 0.5, sy);
+            let c = crate::develop::cubic(img, (fx * w as f32 - 0.5).clamp(0.0, (w - 1) as f32), sy.clamp(0.0, (h - 1) as f32));
             row[x * 3..x * 3 + 3].copy_from_slice(&c);
         }
     });
@@ -786,7 +786,7 @@ pub fn stitch(imgs: &[Rgb32FImage], focal_hint: Option<f64>, proj: Projection, m
                 }
                 if let Some((px, py)) = to_img(k, d) {
                     let wgt = feather(k, px, py);
-                    let c = crate::develop::bilinear(&imgs[k], px, py);
+                    let c = crate::develop::cubic(&imgs[k], px, py);
                     (0..3).for_each(|ch| acc[ch] += c[ch] * gains[k] * wgt);
                     wsum += wgt;
                 }
