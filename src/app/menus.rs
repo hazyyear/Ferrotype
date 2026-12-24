@@ -502,7 +502,9 @@ impl App {
             Cmd::Print if self.browsing() => format!("Print {}…", frames(self.print_frames().len())),
             Cmd::Print => "Print…".into(),
             Cmd::PrintAgain => "Print with last settings".into(),
-            Cmd::PrintThese => count("Print", "Print", "…"),
+            // Rejects aren't printed, so they aren't counted.
+            Cmd::PrintThese if many => format!("Print {}…", frames(self.not_rejects(on))),
+            Cmd::PrintThese => "Print…".into(),
             Cmd::EditIn(i) => self.editors.get(i).map_or("Edit in another program…".into(), |e| e.name.clone()),
             Cmd::EditOther => "Choose a program…".into(),
             Cmd::ContactSheet => "Contact sheet…".into(),
@@ -611,6 +613,7 @@ impl App {
             Cmd::Import => no(self.import_busy, "An import is still running"),
             Cmd::Print | Cmd::PrintAgain if browsing => no(self.files.is_empty(), FIRST).or_else(|| no(self.print_frames().is_empty(), "Every frame shown is a reject, and rejects aren't printed")),
             Cmd::Print | Cmd::PrintAgain => no(self.photo.is_none(), "Open a frame first"),
+            Cmd::PrintThese if browsing && !on.is_empty() => no(self.not_rejects(on) == 0, if on.len() > 1 { "Every one of these is a reject, and rejects aren't printed" } else { "This frame is a reject, and rejects aren't printed" }),
             Cmd::ContactSheet | Cmd::Gallery | Cmd::Geotag | Cmd::PickSharpest | Cmd::StackBursts => no(self.files.is_empty(), FIRST),
             Cmd::EditIn(_) | Cmd::EditOther => no(on.is_empty(), FRAME).or_else(|| no(on.len() > 1, "One frame at a time")),
             Cmd::Rename => no(on.is_empty(), FRAME).or_else(|| no(on.iter().all(|f| load::copy_of(f).is_some()), "A virtual copy goes by its photo's name")),
@@ -682,8 +685,13 @@ impl App {
     }
 
     /// The command's shortcut as shown, "" when it has none.
-    fn key_text(&self, c: Cmd) -> String {
-        let c = match c { Cmd::OpenDevelop => Cmd::Go(Module::Develop), Cmd::PrintThese => Cmd::Print, c => c };
+    fn key_text(&self, c: Cmd, on: &[PathBuf]) -> String {
+        let c = match c {
+            Cmd::OpenDevelop => Cmd::Go(Module::Develop),
+            // For one frame while browsing the key does something else: it prints all that are shown.
+            Cmd::PrintThese if !self.browsing() || on.len() > 1 => Cmd::Print,
+            c => c,
+        };
         if let Some((id, _)) = KEYED.iter().find(|(_, k)| *k == c) {
             return match self.keymap.key(id) { "" => String::new(), k => keys::display(k) };
         }
@@ -859,7 +867,7 @@ impl App {
         let left = if marks { 28.0 } else { 10.0 };
         let width = rows.iter().map(|r| match r {
             Row::Do(c) => {
-                let k = self.key_text(*c);
+                let k = self.key_text(*c, on);
                 let dot = if matches!(c, Cmd::Label(_)) { 18.0 } else { 0.0 };
                 left + dot + wide(self.label(*c, on), &font) + if k.is_empty() { 10.0 } else { 34.0 + key_width(ui.painter(), &k) }
             }
@@ -887,7 +895,7 @@ impl App {
                 Row::Do(c) => {
                     let why = self.why(*c, on);
                     let dot = match c { Cmd::Label(l) => Some(LABEL_COLORS[(*l as usize - 1).min(4)]), _ => None };
-                    let mut resp = menu_row(ui, vec2(width, H), why.is_none(), &self.label(*c, on), &self.key_text(*c), left, self.ticked(*c, on), dot);
+                    let mut resp = menu_row(ui, vec2(width, H), why.is_none(), &self.label(*c, on), &self.key_text(*c, on), left, self.ticked(*c, on), dot);
                     if let Some(t) = self.tip(*c) {
                         resp = resp.on_hover_text(t);
                     }
@@ -1026,15 +1034,15 @@ impl App {
             let (label, can) = if browse { let n = self.print_frames().len(); (format!("Print {n}…"), n > 0) } else { ("Print…".into(), self.photo.is_some()) };
             let tip = if browse { "Print the selected frames, or every frame shown, to files (JPEG, TIFF or PNG). Rejects are left out" } else { "Print this frame to a file (JPEG, TIFF or PNG). It doesn't send anything to a printer" };
             let mut run = None;
-            if primary(ui, &label, can).on_hover_text(format!("{tip} ({})", self.key_text(Cmd::Print))).on_disabled_hover_text("Open a frame first").clicked() {
+            if primary(ui, &label, can).on_hover_text(format!("{tip} ({})", self.key_text(Cmd::Print, &[]))).on_disabled_hover_text(self.why(Cmd::Print, &[]).unwrap_or_default()).clicked() {
                 run = Some(Cmd::Print);
             }
             // In every view, so a new roll is always one click away.
-            if ui.add(egui::Button::new("Open roll…").min_size(vec2(0.0, 28.0))).on_hover_text(format!("Open a folder of frames ({})", self.key_text(Cmd::OpenRoll))).clicked() {
+            if ui.add(egui::Button::new("Open roll…").min_size(vec2(0.0, 28.0))).on_hover_text(format!("Open a folder of frames ({})", self.key_text(Cmd::OpenRoll, &[]))).clicked() {
                 run = Some(Cmd::OpenRoll);
             }
             if ui.add_enabled(!self.import_busy, egui::Button::new(if self.import_busy { "Importing…" } else { "Import…" }).min_size(vec2(0.0, 28.0)))
-                .on_hover_text(format!("Copy photos from a memory card or camera into dated folders ({})", self.key_text(Cmd::Import))).clicked()
+                .on_hover_text(format!("Copy photos from a memory card or camera into dated folders ({})", self.key_text(Cmd::Import, &[]))).clicked()
             {
                 run = Some(Cmd::Import);
             }
@@ -1102,6 +1110,11 @@ impl App {
     /// geotagging work on.
     pub(super) fn selected_or_shown(&self) -> Vec<PathBuf> {
         if self.lib_multi.len() >= 2 && self.module == Module::Library { self.selection() } else { self.cull_listed().unwrap_or_else(|| self.lib_visible()) }
+    }
+
+    /// How many of these frames Print would print.
+    fn not_rejects(&self, on: &[PathBuf]) -> usize {
+        on.iter().filter(|f| self.meta.get(*f).is_none_or(|m| m.flag >= 0)).count()
     }
 
     fn reject_count(&self) -> usize {
@@ -1379,7 +1392,7 @@ impl App {
             }
             Cmd::Panels => {
                 self.menu.bare = !self.menu.bare;
-                self.status = if self.menu.bare { format!("Panels hidden. {} or Esc brings them back", self.key_text(Cmd::Panels)) } else { String::new() };
+                self.status = if self.menu.bare { format!("Panels hidden. {} or Esc brings them back", self.key_text(Cmd::Panels, &[])) } else { String::new() };
             }
             Cmd::FullScreen => {
                 let on = ctx.input(|i| i.viewport().fullscreen == Some(true));
@@ -2550,6 +2563,12 @@ mod tests {
         assert_eq!(app.selection_with(&files[4]), files[4..]);
         assert_eq!(app.label(Cmd::PrintThese, &files[..3]), "Print 3 frames…");
         assert_eq!(app.label(Cmd::PrintThese, &files[4..]), "Print…");
+        // The key would print the whole roll, and rejects aren't printed.
+        assert_eq!(app.key_text(Cmd::PrintThese, &files[4..]), "");
+        assert_eq!(app.key_text(Cmd::PrintThese, &files[..3]), "Ctrl+Shift+E".replace("Ctrl+Shift", if cfg!(target_os = "macos") { "Shift+Cmd" } else { "Ctrl+Shift" }));
+        app.meta.insert(files[0].clone(), Meta { flag: -1, ..Default::default() });
+        assert_eq!(app.label(Cmd::PrintThese, &files[..3]), "Print 2 frames…");
+        assert!(app.why(Cmd::PrintThese, &files[..1]).is_some() && app.why(Cmd::PrintThese, &files[..2]).is_none());
         // What a filter hides isn't changed.
         app.lib_query = "a1".into();
         assert_eq!(app.selection(), files[1..2]);
