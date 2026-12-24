@@ -1111,18 +1111,12 @@ impl App {
 
     fn run_now(&mut self, ctx: &egui::Context, c: Cmd, on: Vec<PathBuf>) {
         let sole = on.first().cloned();
-        let edit = |app: &mut App, t: Tool, panel: Option<usize>| {
-            // From another tab the tool opens the frame in Develop, as Lightroom's keys do.
-            let was = app.module == Module::Develop && app.tool == t;
+        // From another tab a tool opens the frame in Develop, as Lightroom's keys do.
+        let edit = |app: &mut App, t: Tool| {
             if app.module != Module::Develop {
                 app.go(ctx, Module::Develop);
             }
-            app.tool = if was { Tool::None } else { t };
-            app.zoom = None;
-            app.view = View::After;
-            if let Some(k) = panel {
-                app.open[k] = true;
-            }
+            app.use_tool(t);
         };
         match c {
             Cmd::OpenRoll => {
@@ -1314,9 +1308,6 @@ impl App {
             Cmd::Go(m) => self.go(ctx, m),
             Cmd::Show(v) => {
                 self.view = if self.view == v { View::After } else { v };
-                if matches!(v, View::Wipe | View::Split) {
-                    self.zoom = None; // these show the whole frame
-                }
             }
             Cmd::Zoom => self.toggle_zoom([0.5, 0.5]),
             Cmd::Clipping => self.clip_view = !self.clip_view,
@@ -1355,29 +1346,25 @@ impl App {
                 let on = ctx.input(|i| i.viewport().fullscreen == Some(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!on));
             }
-            Cmd::Crop => edit(self, Tool::Crop, Some(6)),
-            Cmd::Heal => edit(self, Tool::Heal, Some(10)),
-            Cmd::Target => {
-                let panel = if self.target_mode == 0 { 1 } else { 2 };
-                edit(self, Tool::Target, Some(panel));
-            }
-            Cmd::Sample => edit(self, Tool::Sample, None),
+            Cmd::Crop => edit(self, Tool::Crop),
+            Cmd::Heal => edit(self, Tool::Heal),
+            Cmd::Target => edit(self, Tool::Target),
+            Cmd::Sample => edit(self, Tool::Sample),
             Cmd::Mask(d) => {
                 // Another kind of mask switches to it; the same one again puts the tool away.
                 if self.tool == Tool::Mask && self.mask_ui.draw != d {
                     self.tool = Tool::None;
                 }
                 self.mask_ui.draw = d;
-                edit(self, Tool::Mask, Some(11));
+                edit(self, Tool::Mask);
             }
             Cmd::PickWb => {
                 if self.browsing() {
                     self.go(ctx, Module::Develop);
                 }
-                self.picking_wb = !self.picking_wb;
-                self.tool = Tool::None;
-                self.zoom = None;
-                self.view = View::After;
+                let on = !self.picking_wb;
+                self.set_tool(Tool::None);
+                self.picking_wb = on;
             }
             Cmd::FindDust => {
                 if self.browsing() {
@@ -1421,22 +1408,6 @@ impl App {
         if matches!(self.module, Module::Develop | Module::Negative) {
             self.go(ctx, Module::Library);
         }
-    }
-
-    /// Turn the crop on its side.
-    fn turn_crop(&mut self) {
-        self.crop_portrait = !self.crop_portrait;
-        if let Some(a) = self.crop_ratio() {
-            self.set_crop_aspect(a);
-            return;
-        }
-        // Free: turn the frame itself, keeping its centre.
-        let [l, t, r, b] = self.params.crop;
-        let (cx, cy, w, h) = ((l + 1.0 - r) / 2.0, (t + 1.0 - b) / 2.0, 1.0 - l - r, 1.0 - t - b);
-        let fa = self.photo.as_ref().map_or(1.5, |ph| { let (w, h) = develop::oriented(ph.preview.width(), ph.preview.height(), &self.params); w as f32 / h as f32 });
-        let (nw, nh) = ((h / fa).min(1.0), (w * fa).min(1.0));
-        let (cx, cy) = (cx.clamp(nw / 2.0, 1.0 - nw / 2.0), cy.clamp(nh / 2.0, 1.0 - nh / 2.0));
-        self.params.crop = [cx - nw / 2.0, cy - nh / 2.0, 1.0 - cx - nw / 2.0, 1.0 - cy - nh / 2.0];
     }
 
     fn add_to_collection(&mut self, i: usize, on: Vec<PathBuf>) {
@@ -1615,7 +1586,7 @@ impl App {
                 // Drawn again from the new settings when next in view.
                 self.thumbs.remove(p);
                 self.thumb_pending.remove(p);
-                self.cull.cache.remove(p);
+                self.cull.forget_look(p);
             }
         }
         if let Some(what) = b.undo && !b.done.is_empty() {
@@ -1729,8 +1700,13 @@ impl App {
             let flag = (from.flag != to.flag && m.flag == from.flag).then_some(to.flag);
             self.show_marks(f, one(m.rating, from.rating, to.rating), flag, one(m.label, from.label, to.label));
         }
-        if self.module == Module::Cull {
-            self.cull.flash = Some((if back { "Undone" } else { "Redone" }.into(), std::time::Instant::now()));
+        if self.browsing() {
+            let all: Vec<PathBuf> = map.keys().cloned().collect();
+            // Back to the frame it was on, so you see what changed.
+            if let [f] = all.as_slice() && self.files.contains(f) {
+                self.lib_sel = Some(f.clone());
+            }
+            self.cull.changed(if back { "Undone" } else { "Redone" }, &all);
         }
         let kept = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count = kept.clone();
@@ -1867,7 +1843,7 @@ impl App {
             } else if self.tool != Tool::None {
                 self.tool = Tool::None;
             } else if self.zoom.is_some() {
-                self.zoom = None;
+                self.zoom_fit();
             } else if self.menu.bare {
                 self.menu.bare = false;
                 self.status.clear();
@@ -1880,7 +1856,7 @@ impl App {
     }
 
     /// The pointer is over the photo in Develop or Negative, not over a side panel.
-    fn pointer_over_canvas(&self, ctx: &egui::Context) -> bool {
+    pub(super) fn pointer_over_canvas(&self, ctx: &egui::Context) -> bool {
         let r = ctx.content_rect();
         let (left, right) = if self.menu.bare { (0.0, 0.0) } else { (260.0, RIGHT_W) };
         ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| p.x > r.left() + left && p.x < r.right() - right && p.y > r.top() + TOP_H)

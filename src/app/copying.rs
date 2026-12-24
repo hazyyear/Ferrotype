@@ -31,10 +31,12 @@ fn mirror(p: &mut Params) {
 }
 
 impl App {
-    /// The photos Sync goes to: the ones selected in the Library with this one, or the rest of the folder.
+    /// The photos Sync goes to: the ones chosen with this one in the filmstrip or the Library, or the rest of the
+    /// folder.
     fn sync_targets(&self, all: bool) -> Vec<PathBuf> {
-        let from = if all { self.files.clone() } else { self.selection() };
-        from.into_iter().filter(|f| Some(f) != self.current.as_ref()).collect()
+        let Some(cur) = &self.current else { return vec![] };
+        let from: &[PathBuf] = if all { &self.files } else if self.lib_multi.contains(cur) { &self.lib_multi } else { &[] };
+        from.iter().filter(|f| *f != cur).cloned().collect()
     }
 
     /// The settings of the photo opened before this one, but not its crop, spots or lens.
@@ -103,11 +105,11 @@ impl App {
             if sync {
                 if selected > 0 {
                     let mut k = all as usize;
-                    segmented(ui, &mut k, &[&format!("{selected} selected"), &format!("Whole folder ({folder})")]);
+                    segmented(ui, &mut k, &[&format!("{selected} chosen"), &format!("Whole folder ({folder})")]);
                     *sync_all = k == 1;
                     ui.add_space(6.0);
                 }
-                ui.label(RichText::new(format!("Copies the ticked settings of this photo to {}. Their other settings stay as they are.", if all { format!("the other {} in the folder", photos(folder)) } else { format!("the other {} selected in the Library", photos(selected)) })).size(12.0).color(TEXT2));
+                ui.label(RichText::new(format!("Copies the ticked settings of this photo to {}. Their other settings stay as they are.", if all { format!("the other {} in the folder", photos(folder)) } else { format!("the other {} chosen with it", photos(selected)) })).size(12.0).color(TEXT2));
             } else {
                 ui.label(RichText::new(if open_one { "Pastes the ticked settings onto this photo. Ctrl/Cmd+V pastes the same ones.".into() } else { format!("Pastes the ticked settings onto {}. Ctrl/Cmd+V pastes the same ones.", photos(n)) }).size(12.0).color(TEXT2));
             }
@@ -206,7 +208,7 @@ impl App {
                 self.paste_previous();
             }
             if c[1].add_enabled(others, egui::Button::new("Sync settings…").min_size(vec2(c[1].available_width(), 32.0)))
-                .on_hover_text("Copy this photo's settings to the photos selected in the Library, or to the whole folder")
+                .on_hover_text("Copy this photo's settings to the photos chosen with it, or to the whole folder. Ctrl/Cmd-click frames in the filmstrip to choose them")
                 .on_disabled_hover_text("There is no other photo in this folder").clicked()
             {
                 self.paste_dlg = Some(true);

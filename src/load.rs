@@ -422,6 +422,33 @@ pub fn load_quick_toned(path: &Path, size: u32) -> Result<(Rgb32FImage, bool), S
     Ok((quick_full(path, size)?, false))
 }
 
+/// The size of the whole photo, from the file's header: nothing is decoded. An upright photo may come out lying down.
+pub fn full_size(path: &Path) -> Option<(u32, u32)> {
+    let real = copy_of(path);
+    let path = real.as_deref().unwrap_or(path);
+    if is_raw(path) {
+        let src = raw_source(path).ok()?;
+        let raw = rawler::get_decoder(&src).ok()?.raw_image(&src, &RawDecodeParams::default(), true).ok()?;
+        return Some((raw.width as u32, raw.height as u32));
+    }
+    jxl_hook();
+    ImageReader::open(path).ok()?.with_guessed_format().ok()?.into_dimensions().ok()
+}
+
+/// The whole photo, for looking at closely: the JPEG inside a RAW when it is about as large as the photo, which is
+/// several times quicker than developing the RAW. And whether it is that JPEG (see `load_quick_toned`).
+pub fn load_whole_toned(path: &Path) -> Result<(Rgb32FImage, bool), String> {
+    let real = copy_of(path);
+    let path = real.as_deref().unwrap_or(path);
+    if is_raw(path)
+        && let Some((w, h)) = full_size(path)
+        && let Some(img) = embedded_preview(path).filter(|i| i.width().max(i.height()) as f32 >= w.max(h) as f32 * 0.9)
+    {
+        return Ok((linear_small(&img), true));
+    }
+    Ok((load(path)?, false))
+}
+
 /// The last full-size decode that `quick_full` made small: (file, its modified time, long edge, picture).
 type Quick = Option<(std::path::PathBuf, Option<std::time::SystemTime>, u32, std::sync::Arc<Rgb32FImage>)>;
 static QUICK: std::sync::Mutex<Quick> = std::sync::Mutex::new(None);
