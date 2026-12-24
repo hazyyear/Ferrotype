@@ -4381,7 +4381,8 @@ impl App {
                 }
                 let c = p.crop;
                 let (wide, high) = (1.0 - c[0] - c[2], 1.0 - c[1] - c[3]);
-                ui.label(RichText::new(format!("Ratio {:.2} · {:.0}% of the frame. Use Crop in the toolbar to drag the corners.", wide * frame_aspect / high.max(1e-3), wide * high * 100.0)).size(11.5).color(TEXT2));
+                let how = if self.tool == Tool::Crop { "" } else { ". Use Crop in the toolbar to drag the corners." };
+                ui.label(RichText::new(format!("Ratio {:.2} · {:.0}% of the frame{how}", wide * frame_aspect / high.max(1e-3), wide * high * 100.0)).size(11.5).color(TEXT2));
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Guide").size(12.0).color(LABEL));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
