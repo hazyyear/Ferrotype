@@ -3045,6 +3045,8 @@ pub fn auto_tone(src: &Rgb32FImage, p: &Params) -> Params {
     let at = |f: f32| ys[((ys.len() - 1) as f32 * f) as usize].max(1e-5);
     let med = at(0.5);
     let k = (0.18 / med).clamp(1.0 / 16.0, 16.0);
+    // A night scene is meant to be dark: brighten it only as far as its lights stay within reach of Highlights below.
+    let k = k.min((1.5 / at(0.995)).max(1.0));
     q.exposure = k.log2();
     // Then the rest of Lightroom's Auto, gently: pull in bright highlights, open deep shadows, and set contrast
     // from how many stops the photo spans (about 7 between the 5th and 95th percentile reads as normal).
@@ -3341,6 +3343,18 @@ mod tests {
         p.neg.stock = "generic_c41".into();
         let ev = auto_tone(&img, &p).exposure;
         assert!(ev.abs() < 0.5, "{ev}");
+    }
+
+    #[test]
+    fn auto_tone_keeps_the_lights_of_a_night_scene() {
+        // Dark sky with a lit building: middle grey for the sky would take the building four stops past white.
+        let night = |sky: f32| Rgb32FImage::from_fn(100, 80, |x, y| image::Rgb([if (40..60).contains(&x) && y > 40 { 0.8 } else { sky * (0.5 + y as f32 / 80.0) }; 3]));
+        let ev = auto_tone(&night(0.01), &Params::default()).exposure;
+        assert!((0.5..1.2).contains(&ev), "{ev}");
+        // A dull photo with nothing bright in it is still brightened all the way.
+        let dull = Rgb32FImage::from_fn(100, 80, |x, _| image::Rgb([0.02 + x as f32 * 0.0004; 3]));
+        let ev = auto_tone(&dull, &Params::default()).exposure;
+        assert!((1.8..2.6).contains(&ev), "{ev}");
     }
 
     #[test]
