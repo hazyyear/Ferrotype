@@ -190,6 +190,7 @@ pub fn can_undo(dir: &Path) -> bool {
 
 /// Put back the names from the last rename in `dir`.
 pub fn undo(dir: &Path) -> Result<usize, String> {
+    crate::saver::settle_folder(dir)?;
     let text = std::fs::read_to_string(dir.join(LOG)).map_err(|_| "nothing to undo".to_string())?;
     let log: Vec<(String, String)> = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     let back: Vec<(PathBuf, PathBuf)> = log.into_iter().rev().map(|(a, b)| (PathBuf::from(b), PathBuf::from(a))).filter(|(from, _)| from.exists()).collect();

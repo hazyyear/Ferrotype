@@ -150,6 +150,74 @@ pub fn exif_block(path: &Path) -> Option<Vec<u8>> {
     dec.exif_metadata().ok()?
 }
 
+/// How the file says the camera was held: the EXIF orientation, 1 to 8 (1 when it doesn't say). Remembered for
+/// each file, since the settings of a photo that only Lightroom has edited need it every time they are read.
+pub fn orientation(path: &Path) -> u16 {
+    type Known = std::collections::HashMap<std::path::PathBuf, (Option<crate::app::Stamp>, u16)>;
+    static KNOWN: std::sync::LazyLock<std::sync::Mutex<Known>> = std::sync::LazyLock::new(Default::default);
+    let known = || KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let at = crate::app::stamp(path);
+    if let Some((_, o)) = known().get(path).filter(|k| k.0 == at) {
+        return *o;
+    }
+    let read = || {
+        if is_raw(path) {
+            let src = RawSource::new(path).ok()?;
+            return rawler::get_decoder(&src).ok()?.raw_metadata(&src, &RawDecodeParams::default()).ok()?.exif.orientation;
+        }
+        Orientation::from_exif_chunk(&exif_block(path)?).map(|o| o.to_exif() as u16)
+    };
+    let o = std::panic::catch_unwind(read).ok().flatten().filter(|o| (1..=8).contains(o)).unwrap_or(1);
+    known().insert(path.to_path_buf(), (at, o));
+    o
+}
+
+/// The XMP packet inside a photo, where Lightroom and Bridge keep a JPEG's, TIFF's or DNG's rating, keywords and
+/// caption. Only the file's start and index are read.
+pub fn embedded_xmp(path: &Path) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    /// Far more than any packet there is.
+    const MOST: u64 = 8 << 20;
+    let mut f = std::io::BufReader::with_capacity(4096, std::fs::File::open(path).ok()?);
+    let mut take = |at: SeekFrom, n: u64| {
+        f.seek(at).ok()?;
+        let mut b = vec![];
+        (&mut f).take(n).read_to_end(&mut b).ok().filter(|_| b.len() as u64 == n)?;
+        Some(b)
+    };
+    let head = take(SeekFrom::Start(0), 8)?;
+    let bytes = if head.starts_with(&[0xff, 0xd8]) {
+        const NAME: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
+        let mut at = 2u64;
+        loop {
+            let m = take(SeekFrom::Start(at), 4)?;
+            // The segments before the picture; it starts at SOS.
+            if m[0] != 0xff || m[1] == 0xda || m[1] == 0xd9 {
+                return None;
+            }
+            let len = u16::from_be_bytes([m[2], m[3]]) as u64;
+            if m[1] == 0xe1 && len > 2 + NAME.len() as u64 {
+                let b = take(SeekFrom::Start(at + 4), len - 2)?;
+                if b.starts_with(NAME) {
+                    break b[NAME.len()..].to_vec();
+                }
+            }
+            at += 2 + len.max(2);
+        }
+    } else {
+        let le = match &head[..4] { b"II*\0" => true, b"MM\0*" => false, _ => return None };
+        let u16_ = |b: &[u8]| if le { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) };
+        let u32_ = |b: &[u8]| if le { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) } else { u32::from_be_bytes([b[0], b[1], b[2], b[3]]) };
+        let ifd = u32_(&head[4..]) as u64;
+        let n = u16_(&take(SeekFrom::Start(ifd), 2)?) as u64;
+        let entries = take(SeekFrom::Start(ifd + 2), n * 12)?;
+        let e = entries.chunks_exact(12).find(|e| u16_(e) == 700)?;
+        let len = u32_(&e[4..]) as u64;
+        take(SeekFrom::Start(u32_(&e[8..]) as u64), Some(len).filter(|l| (5..=MOST).contains(l))?)?
+    };
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 /// The JPEG a camera stores inside a RAW file (its own rendering), or a smaller thumbnail.
 fn embedded_preview(path: &Path) -> Option<DynamicImage> {
     let src = RawSource::new(path).ok()?;

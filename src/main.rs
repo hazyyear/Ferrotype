@@ -39,6 +39,7 @@ mod spectral;
 mod jpeg;
 mod bench;
 mod cpu;
+mod saver;
 
 use develop::Params;
 use image::Rgb32FImage;
@@ -51,11 +52,11 @@ pub fn sidecar(path: &Path) -> PathBuf {
     s.into()
 }
 
-/// The photo's saved edits; without a Ferrotype sidecar, a Lightroom `photo.xmp` next to it is imported.
+/// The photo's saved edits; without a Ferrotype sidecar, what a Lightroom `photo.xmp` next to it (or another app's
+/// `photo.NEF.xmp`, or the photo itself) says.
 pub fn read_params(path: &Path) -> Option<Params> {
-    let mut p = read_params_raw(path)?;
-    p.sanitize();
-    Some(p)
+    // Edits still on their way to the disk are newer than what is there.
+    saver::held(path).or_else(|| read_edits(path).0)
 }
 
 /// A text file that may hold stray non-UTF-8 bytes (a Latin-1 keyword in an XMP): read anyway, for reading only.
@@ -63,37 +64,82 @@ fn read_lossy(path: &Path) -> Option<String> {
     std::fs::read(path).ok().map(|b| String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
-fn read_params_raw(path: &Path) -> Option<Params> {
-    let x = read_lossy(&xmp_path(path));
-    match std::fs::read_to_string(sidecar(path)) {
-        Ok(t) => {
-            let mut p: Params = serde_json::from_str(&t).ok()?;
+/// A sidecar as it is saved: the edits, and what the photo's XMP said when Ferrotype last wrote both. Something that
+/// is different in the XMP later was changed there, in Lightroom, darktable or Bridge.
+#[derive(serde::Serialize)]
+struct Saved<'a> {
+    #[serde(flatten)]
+    edits: &'a Params,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    xmp_seen: Option<xmp::Meta>,
+}
+
+/// `xmp_seen` of a saved sidecar.
+fn xmp_seen(json: &[u8]) -> Option<xmp::Meta> {
+    #[derive(serde::Deserialize, Default)]
+    #[serde(default)]
+    struct Of {
+        xmp_seen: Option<xmp::Meta>,
+    }
+    serde_json::from_slice::<Of>(json).ok()?.xmp_seen
+}
+
+/// The edits on disk (None: there are none, or they can't be read) and the sidecar file as it was read.
+fn read_edits(path: &Path) -> (Option<Params>, std::io::Result<Vec<u8>>) {
+    let file = std::fs::read(sidecar(path));
+    let mut p = match &file {
+        Ok(b) => serde_json::from_slice::<Params>(b).ok().map(|mut p| {
             // Saved before the camera curve: its settings were made on the flat look (see `wants_cam_curve`).
-            if !t.contains("\"process\"") {
+            if !b.windows(9).any(|w| w == b"\"process\"") {
                 p.process = 1;
             }
-            // Ratings and labels set in Lightroom, darktable or Bridge since win over ours.
-            if let Some(x) = &x {
-                let (r, l) = xmp::rating_label(x);
-                xmp::apply_rating_label(&mut p, r, l);
-                // So do keywords set there.
-                if let Some(k) = xmp::keywords(x) {
-                    p.keywords = k;
-                }
+            // Ratings, labels, keywords, titles and captions set in Lightroom, darktable or Bridge since win over ours.
+            if let Some(x) = read_lossy(&xmp_path(path)) {
+                xmp::Meta::read(&x).merge(xmp_seen(b).as_ref(), &mut p);
             }
             p.migrate();
-            Some(p)
-        }
+            p
+        }),
         // Only a missing sidecar means "no Ferrotype edits": one that can't be read (bad bytes, a locked or
         // offline file) mustn't open as Lightroom's or default settings, which the next edit would save over it.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(xmp::parse(&x?).1),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => from_other_apps(path),
         Err(_) => None,
+    };
+    if let Some(p) = &mut p {
+        p.sanitize();
     }
+    (p, file)
+}
+
+/// The settings of a photo Ferrotype has no edits for, from the first of these that there is: Lightroom's
+/// `IMG_1.xmp`, darktable's and digiKam's `IMG_1.NEF.xmp`, the XMP inside the photo itself.
+fn from_other_apps(path: &Path) -> Option<Params> {
+    if load::copy_of(path).is_some() {
+        return None;
+    }
+    let mut beside = path.as_os_str().to_owned();
+    beside.push(".xmp");
+    let x = read_lossy(&xmp_path(path)).or_else(|| read_lossy(Path::new(&beside))).or_else(|| load::embedded_xmp(path))?;
+    Some(xmp::parse_for(&x, Params::for_file(path), &|| load::orientation(path)).1)
 }
 
 /// The photo's saved edits, or where an unedited one starts (`Params::for_file`).
 pub fn params_for(path: &Path) -> Params {
     read_params(path).unwrap_or_else(|| Params::for_file(path))
+}
+
+/// `params_for` for the photo the window is opening, and whether its sidecar is damaged. What was read is noted, so
+/// that another window or a sync service writing the same file later is noticed.
+pub fn open_params(path: &Path) -> (Params, bool) {
+    if let Some(p) = saver::held(path) {
+        saver::settle(path);
+        saver::opened(path, saver::Seen::of(&std::fs::read(sidecar(path))));
+        return (p, false);
+    }
+    let (p, file) = read_edits(path);
+    saver::opened(path, saver::Seen::of(&file));
+    let damaged = p.is_none() && file.is_ok();
+    (p.unwrap_or_else(|| Params::for_file(path)), damaged)
 }
 
 /// Whether a photo should get the camera's tone curve now: it has none yet, and its settings weren't made on the
@@ -105,7 +151,7 @@ pub fn wants_cam_curve(p: &Params) -> bool {
 
 /// A sidecar that exists but can't be read (damaged, or written by a much newer version).
 pub fn sidecar_damaged(path: &Path) -> bool {
-    std::fs::read(sidecar(path)).is_ok_and(|b| serde_json::from_slice::<Params>(&b).is_err())
+    saver::held(path).is_none() && std::fs::read(sidecar(path)).is_ok_and(|b| serde_json::from_slice::<Params>(&b).is_err())
 }
 
 /// `IMG_0001.xmp`, as Lightroom names it, for RAW files only. A RAW+JPEG pair would otherwise share one file, so
@@ -184,41 +230,105 @@ fn contact_sheet(files: &[PathBuf], cols: u32, first: usize) -> Rgb32FImage {
     sheet
 }
 
-/// Save a photo's edits (atomically) and mirror rating and label into its XMP.
+/// Save a photo's edits now (atomically) and mirror its rating, label, keywords, title and caption into its XMP.
+/// The window's own edits go through `saver::save`, which doesn't make it wait.
 pub fn write_params(path: &Path, p: &Params) -> std::io::Result<()> {
+    saver::write(path, p)
+}
+
+/// `write_params` itself. Only `saver` calls this: it sees to it that one thread at a time writes a photo.
+fn write_sidecar(path: &Path, p: &Params, durable: bool) -> std::io::Result<()> {
     let dest = sidecar(path);
-    match std::fs::read(&dest) {
-        // Never write over edits we couldn't read: keep them as `….ferrotype.json.damaged` (or `.damaged-2`…, so
-        // an earlier damaged copy isn't replaced) for repair by hand.
-        Ok(b) if serde_json::from_slice::<Params>(&b).is_err() => {
-            let keep = (1..).map(|k| {
-                let mut s = dest.clone().into_os_string();
-                s.push(if k == 1 { ".damaged".to_string() } else { format!(".damaged-{k}") });
-                PathBuf::from(s)
-            }).find(|p| !p.exists()).unwrap();
-            std::fs::rename(&dest, &keep)?;
-        }
+    let file = std::fs::read(&dest);
+    let at = saver::Seen::of(&file);
+    let mut p = std::borrow::Cow::Borrowed(p);
+    let mut before = None;
+    match file {
+        Ok(b) => match serde_json::from_slice::<Params>(&b) {
+            Ok(old) => {
+                // Another window or a sync service wrote these since the photo was opened here: keep them too.
+                if saver::known(path).is_some_and(|k| k != at) {
+                    let kept = keep_version(p.to_mut(), &old);
+                    if !kept.is_empty() {
+                        saver::tell(saver::News::Clash(path.to_path_buf(), kept));
+                    }
+                }
+                before = Some((xmp::Meta::of(&old), xmp_seen(&b)));
+            }
+            // Never write over edits we couldn't read: keep them as `….ferrotype.json.damaged` (or `.damaged-2`…, so
+            // an earlier damaged copy isn't replaced) for repair by hand.
+            Err(_) => {
+                let keep = (1..).map(|k| {
+                    let mut s = dest.clone().into_os_string();
+                    s.push(if k == 1 { ".damaged".to_string() } else { format!(".damaged-{k}") });
+                    PathBuf::from(s)
+                }).find(|p| !p.exists()).unwrap();
+                std::fs::rename(&dest, &keep)?;
+            }
+        },
         // Can't tell what's there (locked by a sync client, a share gone offline): don't write over it.
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-        _ => {}
+        Err(_) => {}
     }
-    write_atomic(&dest, serde_json::to_string_pretty(p)?.as_bytes())?;
-    // Rating, reject and colour label also go to the standard XMP sidecar so other apps see them. Lightroom keeps
-    // all its edits for the photo in that file, so one we can't read as text is left alone rather than replaced.
-    let xp = xmp_path(path);
-    let old = match std::fs::read_to_string(&xp) {
-        Ok(t) => Some(Some(t)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
-        Err(_) => None,
-    };
-    if !xp.as_os_str().is_empty()
-        && let Some(old) = old
-        && let Some(x) = xmp::with_rating_label(old.as_deref(), p)
-    {
-        // Lightroom keeps all its edits for the photo in this file: never leave it half written.
-        write_atomic(&xp, x.as_bytes())?;
-    }
+    // The XMP first: what it says afterwards is noted in the sidecar (`xmp_seen`).
+    let xmp_seen = write_xmp(path, &p, before.as_ref());
+    let json = serde_json::to_vec_pretty(&Saved { edits: &p, xmp_seen })?;
+    write_atomic_as(&dest, &json, durable)?;
+    saver::wrote(path, &json);
     Ok(())
+}
+
+/// Add another version of a photo's edits to `p` as a snapshot, with the snapshots it has that `p` doesn't. Returns
+/// what was added.
+fn keep_version(p: &mut Params, other: &Params) -> Vec<develop::Snapshot> {
+    let bare = |p: &Params| Params { snapshots: vec![], ..p.clone() };
+    let mut add: Vec<develop::Snapshot> = other.snapshots.iter().filter(|s| !p.snapshots.contains(s)).cloned().collect();
+    if bare(other) != bare(p) {
+        add.push(develop::Snapshot { name: "Changed elsewhere".into(), params: bare(other) });
+    }
+    p.snapshots.extend(add.iter().cloned());
+    add
+}
+
+/// Rating, reject, colour label, keywords, title and caption also go to the standard XMP sidecar, so other apps see
+/// them. Lightroom keeps all its edits for the photo in that file: everything else in it stays as it is, and one we
+/// can't read as text is left alone. A failure here doesn't lose anything of the photo's edits, so it is only
+/// reported. `before`: what the edits file says before this save, and its `xmp_seen`. Returns the new `xmp_seen`.
+fn write_xmp(path: &Path, p: &Params, before: Option<&(xmp::Meta, Option<xmp::Meta>)>) -> Option<xmp::Meta> {
+    let xp = xmp_path(path);
+    if xp.as_os_str().is_empty() {
+        return None;
+    }
+    let old = match std::fs::read(&xp) {
+        Ok(b) => Some(String::from_utf8(b).map_err(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            saver::tell(saver::News::Xmp(xp, saver::why(&e)));
+            return before.and_then(|b| b.1.clone());
+        }
+    };
+    let there = match &old {
+        Some(Ok(t) | Err(t)) => xmp::Meta::read(t),
+        None => xmp::Meta::default(),
+    };
+    let before = before.filter(|_| old.is_some()).and_then(|(ours, seen)| Some((ours, seen.as_ref()?)));
+    let text = match &old {
+        Some(Err(_)) => None,
+        Some(Ok(t)) => xmp::update(Some(t), p, before),
+        None => xmp::update(None, p, None),
+    };
+    let now = match text.map(|x| (write_atomic(&xp, x.as_bytes()), x)) {
+        None => there,
+        Some((Ok(()), x)) => xmp::Meta::read(&x),
+        Some((Err(e), _)) => {
+            saver::tell(saver::News::Xmp(xp, saver::why(&e)));
+            there
+        }
+    };
+    Some(match before {
+        Some((ours, seen)) => now.keeping_changes(ours, seen, p),
+        None => now,
+    })
 }
 
 /// Move rejected photos into `dest` (`_rejects`) with their edits, RAW `.xmp` and virtual copies. Never replaces a
@@ -226,6 +336,9 @@ pub fn write_params(path: &Path, p: &Params) -> std::io::Result<()> {
 /// copy is only shown next to its photo, so a rejected copy whose photo isn't moving stays where it is (still
 /// marked rejected). Returns photos moved.
 pub fn move_to_rejects(dest: &Path, files: &[PathBuf]) -> std::io::Result<usize> {
+    for dir in files.iter().filter_map(|f| f.parent()).collect::<std::collections::BTreeSet<_>>() {
+        saver::settle_folder(dir).map_err(std::io::Error::other)?;
+    }
     std::fs::create_dir_all(dest)?;
     let free = |p: &Path| !p.exists() && !sidecar(p).exists();
     let mut listings: std::collections::HashMap<PathBuf, Vec<String>> = Default::default();
@@ -280,15 +393,27 @@ pub fn keep_if_damaged<T: serde::de::DeserializeOwned>(path: &Path) -> std::io::
 
 /// Write to a temp file beside `path`, then rename over `path`, so a crash or full disk never leaves a half-written file.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    // A temp name of its own per write: the sync thread and a rating click can save the same sidecar at once.
+    write_atomic_as(path, bytes, false)
+}
+
+/// `write_atomic`; `durable`: the bytes are on the disk itself before they take the old ones' place, so not even a
+/// power cut in the seconds after leaves an empty file.
+fn write_atomic_as(path: &Path, bytes: &[u8], durable: bool) -> std::io::Result<()> {
+    use std::io::Write;
+    // A file kept elsewhere through a link stays there: the rename would replace the link.
+    let real = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()).then(|| std::fs::canonicalize(path).ok()).flatten();
+    let path = real.as_deref().unwrap_or(path);
+    // A temp name of its own per write: the sync thread and a rating click can save the same sidecar at once. Not
+    // the file's name with an ending: that is too long where the file's own only just fits.
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".{}.{n}.tmp", std::process::id()));
-    std::fs::write(&tmp, bytes).inspect_err(|_| {
+    let tmp = path.with_file_name(format!(".ferrotype-{}-{n}.tmp", std::process::id()));
+    std::fs::File::create(&tmp).and_then(|mut f| {
+        f.write_all(bytes)?;
+        if durable { f.sync_all() } else { Ok(()) }
+    }).and_then(|()| std::fs::rename(&tmp, path)).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
-    })?;
-    std::fs::rename(&tmp, path)
+    })
 }
 
 /// Export settings: file type, size, quality, and the finishing touches. Remembered between sessions.
@@ -524,6 +649,7 @@ pub fn write_export(full: &Rgb32FImage, p: &Params, o: &ExportOpts, out: &Path, 
 }
 
 fn write_export_to(full: &Rgb32FImage, p: &Params, o: &ExportOpts, out: &Path, src: &Path) -> Result<(), String> {
+    let _out = saver::output(out);
     let e = export_embed(p, o, src);
     if o.hdr && o.ext == "jpg" {
         // The gain map is defined on sRGB here: HDR exports stay sRGB.
@@ -553,6 +679,7 @@ pub fn save_output(img: Rgb32FImage, out: &Path, quality: u8) -> Result<(), Stri
 
 /// `save_output`, plus what `e` holds (camera details, colour profile, DPI) in whichever format it is.
 pub fn save_output_with(img: Rgb32FImage, out: &Path, quality: u8, e: &output::Embed) -> Result<(), String> {
+    let _out = saver::output(out);
     let ext = out.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     match ext.as_str() {
         "tif" | "tiff" => output::write_tiff(&output::rgb16(&img), out, e),
@@ -1155,7 +1282,7 @@ mod tests {
         write_params(&jpg, &Params { flag: -1, ..Default::default() }).unwrap();
         let back = read_params(&raw).unwrap();
         assert_eq!((back.rating, back.flag), (4, 0));
-        assert_eq!(xmp::rating_label(&std::fs::read_to_string(dir.join("P.xmp")).unwrap()).0, Some(4));
+        assert_eq!(xmp::Meta::read(&std::fs::read_to_string(dir.join("P.xmp")).unwrap()).rating, 4);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1471,5 +1598,178 @@ fn main() {
         eprintln!("{e}");
         // 2 for a command line that can't be used, as most tools do; 1 when the work itself failed.
         std::process::exit(if e.starts_with("unknown option") || e.contains("see ferrotype --help") || e == USAGE { 2 } else { 1 });
+    }
+}
+
+#[cfg(test)]
+mod save_tests {
+    use super::*;
+
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("ferrotype-save-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn stars_given_in_lightroom_are_taken_and_ours_reach_it() {
+        let d = dir("xmp");
+        let (raw, xmp) = (d.join("A.NEF"), d.join("A.xmp"));
+        let stars = |n: u8| format!(r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="r"><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:crs="c" xmp:Rating="{n}" crs:Exposure2012="+1.00"/></rdf:RDF></x:xmpmeta>"#);
+        std::fs::write(&xmp, stars(2)).unwrap();
+        let mut p = read_params(&raw).unwrap();
+        assert_eq!((p.rating, p.exposure), (2, 1.0));
+        p.contrast = 10.0;
+        write_params(&raw, &p).unwrap();
+        // Lightroom makes it 5 while the photo is open here; the next edit here must not put the 2 back.
+        std::fs::write(&xmp, stars(5)).unwrap();
+        p.contrast = 20.0;
+        write_params(&raw, &p).unwrap();
+        assert_eq!(std::fs::read_to_string(&xmp).unwrap(), stars(5));
+        let mut p = read_params(&raw).unwrap();
+        assert_eq!((p.rating, p.contrast), (5, 20.0));
+        // Ours next.
+        p.rating = 1;
+        write_params(&raw, &p).unwrap();
+        assert_eq!((xmp::Meta::read(&std::fs::read_to_string(&xmp).unwrap()).rating, read_params(&raw).unwrap().rating), (1, 1));
+        // A JPEG has no XMP beside it, and none is noted.
+        write_params(&d.join("B.jpg"), &p).unwrap();
+        assert!(!std::fs::read_to_string(sidecar(&d.join("B.jpg"))).unwrap().contains("xmp_seen"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_star_that_cannot_reach_a_latin1_xmp_still_sticks() {
+        let d = dir("latin");
+        let raw = d.join("C.NEF");
+        std::fs::write(d.join("C.xmp"), b"<x:xmpmeta><rdf:RDF><rdf:Description xmp:Rating=\"2\"><dc:subject><rdf:Bag><rdf:li>caf\xe9</rdf:li></rdf:Bag></dc:subject></rdf:Description></rdf:RDF></x:xmpmeta>").unwrap();
+        let mut p = read_params(&raw).unwrap();
+        p.rating = 4;
+        write_params(&raw, &p).unwrap();
+        assert_eq!(read_params(&raw).unwrap().rating, 4);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn other_apps_ratings_are_read_without_an_xmp_of_lightrooms() {
+        let d = dir("beside");
+        let body = r#"<rdf:RDF><rdf:Description xmp:Rating="4"><dc:subject><rdf:Bag><rdf:li>cat</rdf:li></rdf:Bag></dc:subject></rdf:Description></rdf:RDF>"#;
+        // darktable and digiKam: `photo.jpg.xmp`.
+        image::RgbImage::new(4, 4).save(d.join("a.jpg")).unwrap();
+        std::fs::write(d.join("a.jpg.xmp"), body).unwrap();
+        // Lightroom and cameras: inside the JPEG.
+        let jpg = std::fs::read(d.join("a.jpg")).unwrap();
+        let mut packet = b"http://ns.adobe.com/xap/1.0/\0".to_vec();
+        packet.extend(body.as_bytes());
+        let mut with = jpg[..2].to_vec();
+        with.extend([0xff, 0xe1]);
+        with.extend((packet.len() as u16 + 2).to_be_bytes());
+        with.extend(&packet);
+        with.extend(&jpg[2..]);
+        std::fs::write(d.join("b.jpg"), &with).unwrap();
+        for f in ["a.jpg", "b.jpg"] {
+            let p = params_for(&d.join(f));
+            assert_eq!((p.rating, p.keywords.as_slice()), (4, &["cat".to_string()][..]), "{f}");
+            assert!(!p.is_edited(), "a finished picture's start, with its stars");
+            // Once Ferrotype has saved the photo, its own edits count.
+            write_params(&d.join(f), &Params { rating: 1, ..p }).unwrap();
+            assert_eq!(params_for(&d.join(f)).rating, 1);
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_linked_edits_file_stays_a_link() {
+        let d = dir("link");
+        let photo = d.join("L.jpg");
+        std::fs::write(d.join("elsewhere.json"), "{}").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(d.join("elsewhere.json"), sidecar(&photo)).unwrap();
+            write_params(&photo, &Params { rating: 3, ..Default::default() }).unwrap();
+            assert!(std::fs::symlink_metadata(sidecar(&photo)).unwrap().is_symlink());
+            assert!(std::fs::read_to_string(d.join("elsewhere.json")).unwrap().contains("\"rating\": 3"));
+        }
+        // A name so long that only the edits file's own just fits.
+        let long = d.join(format!("{}.jpg", "n".repeat(255 - ".jpg.ferrotype.json".len())));
+        write_params(&long, &Params { rating: 2, ..Default::default() }).unwrap();
+        assert_eq!(params_for(&long).rating, 2);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn edits_changed_by_another_window_are_kept_as_a_snapshot() {
+        let d = dir("clash");
+        let photo = d.join("W.jpg");
+        write_params(&photo, &Params { exposure: 1.0, ..Default::default() }).unwrap();
+        let (mine, _) = open_params(&photo);
+        // Another window (or a sync service) writes the file.
+        std::fs::write(sidecar(&photo), r#"{"exposure": 3.0, "process": 2}"#).unwrap();
+        write_params(&photo, &Params { contrast: 5.0, ..mine }).unwrap();
+        let p = read_params(&photo).unwrap();
+        assert_eq!((p.exposure, p.contrast), (1.0, 5.0));
+        assert_eq!((p.snapshots.len(), p.snapshots[0].params.exposure), (1, 3.0));
+        // Our own next save is no clash.
+        write_params(&photo, &Params { contrast: 6.0, ..p.clone() }).unwrap();
+        assert_eq!(read_params(&photo).unwrap().snapshots.len(), 1);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// The saver's queue is one for the process, so its tests are one test.
+    #[test]
+    fn the_saver_keeps_the_newest_edits_until_they_are_on_disk() {
+        let d = dir("saver");
+        let photo = d.join("S.jpg");
+        let p = |e: f32| Params { exposure: e, ..Default::default() };
+        // Many quick saves: whatever is on disk by now, reading gives the newest, and that is what ends up there.
+        for i in 0..200 {
+            saver::save(&photo, &p(i as f32 / 100.0));
+            assert_eq!(read_params(&photo).unwrap().exposure, i as f32 / 100.0);
+        }
+        saver::settle(&photo);
+        assert!(saver::held(&photo).is_none());
+        assert_eq!(serde_json::from_slice::<Params>(&std::fs::read(sidecar(&photo)).unwrap()).unwrap().exposure, 1.99);
+
+        // The folder goes away (a card pulled out): the edits are kept, and written when it is back.
+        let away = d.with_extension("away");
+        std::fs::rename(&d, &away).unwrap();
+        saver::save(&photo, &p(3.0));
+        saver::settle(&photo);
+        let (left, why) = saver::unsaved();
+        assert!(left.contains(&photo) && why.is_some_and(|w| w.contains("gone")));
+        assert_eq!(read_params(&photo).unwrap().exposure, 3.0, "still the photo's edits");
+        std::fs::rename(&away, &d).unwrap();
+        saver::retry_now();
+        saver::settle(&photo);
+        assert!(saver::held(&photo).is_none());
+        assert_eq!(read_params(&photo).unwrap().exposure, 3.0);
+
+        // A write in place replaces the waiting one, and failing it doesn't lose what was waiting.
+        std::fs::rename(&d, &away).unwrap();
+        saver::save(&photo, &p(4.0));
+        saver::settle(&photo);
+        assert!(write_params(&photo, &Params { rating: 5, ..read_params(&photo).unwrap() }).is_err());
+        let held = read_params(&photo).unwrap();
+        assert_eq!((held.exposure, held.rating), (4.0, 5));
+        std::fs::rename(&away, &d).unwrap();
+
+        // Photos renamed while edits wait: they go to the new name.
+        saver::pause(&d);
+        saver::save(&photo, &p(2.5));
+        let new = d.join("roll-001.jpg");
+        std::fs::rename(sidecar(&photo), sidecar(&new)).unwrap_or(());
+        saver::renamed(|f| (f == photo).then(|| new.clone()));
+        saver::settle(&new);
+        assert_eq!(read_params(&new).unwrap().exposure, 2.5);
+        assert!(!sidecar(&photo).exists(), "nothing under the old name");
+
+        // Deleting a copy's edits: a save on its way doesn't bring them back.
+        saver::save(&new, &p(1.0));
+        saver::forget(&new);
+        let _ = std::fs::remove_file(sidecar(&new));
+        saver::settle(&new);
+        assert!(!sidecar(&new).exists() && saver::held(&new).is_none());
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }
