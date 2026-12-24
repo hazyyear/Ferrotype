@@ -128,6 +128,29 @@ pub fn launch(editor: &Path, file: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// A copy made by "Edit in" (`IMG_0001-edit.tif`, `-edit-2.tif`): opened again as it is, not copied once more.
+pub fn is_edit_copy(path: &Path) -> bool {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let base = stem.rsplit_once('-').filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).map_or(&*stem, |(b, _)| b);
+    let tif = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("tif") || e.eq_ignore_ascii_case("tiff"));
+    tif && base.ends_with("-edit") && crate::load::copy_of(path).is_none()
+}
+
+/// Forget a program added by the user. (One found on this computer stays in the list.)
+pub fn forget(path: &Path) -> Result<(), String> {
+    let mut list = saved();
+    list.retain(|e| e.path != path);
+    save(&list)
+}
+
+/// Open a file or folder with whatever the system uses for it (a file manager, a browser, an image viewer).
+pub fn open_with_system(path: &Path) -> Result<(), String> {
+    let program = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    let mut child = std::process::Command::new(program).arg(path).spawn().map_err(|e| format!("could not open {}: {e}", path.display()))?;
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
 /// Render `photo` with its edits to a full-size 16-bit TIFF next to it (`<name>-edit.tif`, never overwriting) in
 /// colour space `space`, and return the file.
 pub fn render_for_editing(photo: &Path, space: crate::colour::Space) -> Result<PathBuf, String> {
@@ -145,6 +168,13 @@ mod tests {
         assert_eq!(display_name(Path::new("C:/Program Files/GIMP 3/bin/gimp-3.exe")), "GIMP");
         assert_eq!(display_name(Path::new("/Applications/Adobe Photoshop 2026/Adobe Photoshop 2026.app")), "Photoshop");
         assert_eq!(display_name(Path::new("/opt/paint/mypaint")), "mypaint");
+    }
+
+    #[test]
+    fn an_edit_copy_is_known_by_its_name() {
+        for (f, yes) in [("a/IMG_1-edit.tif", true), ("a/IMG_1-edit-2.TIFF", true), ("a/IMG_1.tif", false), ("a/IMG-edit.jpg", false), ("a/edit-3.tif", false), ("a/IMG-edit.tif.copy2", false)] {
+            assert_eq!(is_edit_copy(Path::new(f)), yes, "{f}");
+        }
     }
 
     #[test]

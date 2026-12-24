@@ -15,6 +15,8 @@ pub(super) struct DiskUi {
     left: Arc<Mutex<Option<(PathBuf, Listing)>>>,
     /// The window was asked to close, and something is still to be done first.
     closing: bool,
+    /// Running work was told to end early.
+    stopping: bool,
     quit: bool,
 }
 
@@ -249,7 +251,7 @@ impl App {
         let (mut quit, mut again) = (jobs.is_empty() && unsaved.is_empty(), false);
         ctx.request_repaint_after(Duration::from_millis(300));
         let text = |ui: &mut Ui, s: String| ui.add(egui::Label::new(RichText::new(s).size(12.5).color(TEXT2)).wrap());
-        let mut stay = false;
+        let (mut stay, mut stop) = (false, false);
         let open = quit || if let Some(first) = unsaved.first() {
             let whose = if unsaved.len() == 1 { name(first) } else { format!("{} and {} more", name(first), unsaved.len() - 1) };
             dialog(ctx, "closing", "Some edits are not saved yet", 420.0, |ui| {
@@ -271,19 +273,35 @@ impl App {
                 });
             })
         } else {
+            let lines = self.job_lines();
+            let stopping = self.disk.stopping;
             dialog(ctx, "closing", "Ferrotype is still working", 420.0, |ui| {
-                text(ui, format!("{}. The window closes by itself when that is done.", jobs.join(", ")));
+                // Prints say how far they are; other work only what it is.
+                for l in if lines.is_empty() { &jobs } else { &lines } {
+                    text(ui, l.clone());
+                }
+                text(ui, if stopping { "The window closes as soon as the one in hand is finished." } else { "The window closes by itself when that is done." }.into());
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
-                    stay = primary(ui, "Keep the window open", true).clicked();
-                    quit = ui.button("Quit now").on_hover_text("Stops here. The file being written is removed, the finished ones stay").clicked();
+                    if stopping {
+                        quit = ui.button("Quit now").on_hover_text("Stops here. The file being written is removed, the finished ones stay").clicked();
+                        return;
+                    }
+                    stay = primary_enter(ui, "Keep the window open", true);
+                    stop = ui.button("Stop and quit").on_hover_text("Finishes the one in hand first. What is done stays").clicked();
                 });
             })
         };
+        if stop {
+            // Loops over many files end after the one they are at.
+            self.stop_print_jobs();
+            saver::stop();
+            self.disk.stopping = true;
+        }
         if again {
             saver::retry_now();
         }
-        if stay || !open {
+        if (stay || !open) && !self.disk.stopping {
             self.disk.closing = false;
         }
         if quit {

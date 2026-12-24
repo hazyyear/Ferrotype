@@ -197,14 +197,38 @@ pub fn import_xmp_preset(path: &Path) -> Option<(String, Params)> {
 /// page keeps memory to one page of frames at a time.
 const CONTACT_PAGE_ROWS: u32 = 10;
 
+/// How a contact sheet looks. Remembered between sessions by the app.
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct SheetOpts {
+    pub cols: u32,
+    /// White paper instead of black.
+    pub white: bool,
+    /// Under each frame: 0 its number and file name, 1 its number, 2 nothing.
+    pub caption: u8,
+}
+
+impl Default for SheetOpts {
+    fn default() -> Self {
+        SheetOpts { cols: 6, white: false, caption: 0 }
+    }
+}
+
 /// Contact sheets of `files` saved to `out`, or to `<out>-p1.jpg`, `-p2`… when they need more than one page.
 /// Frames are numbered across the pages. Returns the files written.
 pub fn save_contact_sheets(files: &[PathBuf], cols: u32, out: &Path) -> Result<Vec<PathBuf>, String> {
-    let cols = cols.clamp(1, files.len().max(1) as u32);
+    save_contact_sheets_with(files, SheetOpts { cols, ..Default::default() }, out, &|| true)
+}
+
+/// `save_contact_sheets` with its look. `frame` is called after each frame, from several threads; once it returns
+/// false the rest is left out and the pages finished so far are returned.
+pub fn save_contact_sheets_with(files: &[PathBuf], o: SheetOpts, out: &Path, frame: &(dyn Fn() -> bool + Sync)) -> Result<Vec<PathBuf>, String> {
+    let cols = o.cols.clamp(1, files.len().max(1) as u32);
     let per_page = (cols * CONTACT_PAGE_ROWS) as usize;
     let pages = files.len().div_ceil(per_page).max(1);
     let mut written = vec![];
     for (n, chunk) in files.chunks(per_page.max(1)).enumerate() {
+        let Some(sheet) = contact_sheet(chunk, SheetOpts { cols, ..o }, n * per_page, frame) else { break };
         let path = if pages == 1 {
             out.to_path_buf()
         } else {
@@ -213,7 +237,7 @@ pub fn save_contact_sheets(files: &[PathBuf], cols: u32, out: &Path) -> Result<V
             let ext = out.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_else(|| "jpg".into());
             claim_output(out.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")), &format!("{stem}-p{}", n + 1), &ext)?
         };
-        save_output(contact_sheet(chunk, cols, n * per_page), &path, 90)?;
+        save_output(sheet, &path, 90)?;
         written.push(path);
     }
     if pages > 1 && std::fs::metadata(out).is_ok_and(|m| m.len() == 0) {
@@ -222,24 +246,36 @@ pub fn save_contact_sheets(files: &[PathBuf], cols: u32, out: &Path) -> Result<V
     Ok(written)
 }
 
-/// One image of some frames: numbered (from `first` + 1) on black, like a darkroom contact print.
-fn contact_sheet(files: &[PathBuf], cols: u32, first: usize) -> Rgb32FImage {
+/// One image of some frames: numbered (from `first` + 1) on black, like a darkroom contact print. None when
+/// `frame` says to stop.
+fn contact_sheet(files: &[PathBuf], SheetOpts { cols, white, caption }: SheetOpts, first: usize, frame: &(dyn Fn() -> bool + Sync)) -> Option<Rgb32FImage> {
     use rayon::prelude::*;
     let cell = 600u32; // each frame fits a 600 × 400 box
     let (fw, fh) = (cell, cell * 2 / 3);
-    let (gap, label) = (cell / 12, cell / 9);
+    let (gap, label) = (cell / 12, if caption == 2 { 0 } else { cell / 9 });
     let cols = cols.clamp(1, files.len().max(1) as u32);
     let rows = (files.len() as u32).div_ceil(cols).max(1);
     let (w, h) = (cols * (fw + gap) + gap, rows * (fh + label + gap) + gap);
+    let stop = std::sync::atomic::AtomicBool::new(false);
     let frames: Vec<Option<Rgb32FImage>> = files.par_iter().map(|f| {
-        let (img, toned) = load::load_quick_toned(f, cell).ok()?;
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        let made = load::load_quick_toned(f, cell);
+        if !frame() {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let (img, toned) = made.ok()?;
         let mut p = Params { border: Default::default(), ..params_for(f) };
         if toned {
             p.cam_curve.clear(); // the camera's JPEG already has it
         }
         Some(load::fit(&develop::render(&img, &p, 0.15), cell))
     }).collect();
-    let mut sheet = Rgb32FImage::from_pixel(w, h, image::Rgb([0.04; 3]));
+    if stop.into_inner() {
+        return None;
+    }
+    let mut sheet = Rgb32FImage::from_pixel(w, h, image::Rgb([if white { 1.0 } else { 0.04 }; 3]));
     for (i, (f, img)) in files.iter().zip(frames).enumerate() {
         let (c, r) = (i as u32 % cols, i as u32 / cols);
         let (x0, y0) = (gap + c * (fw + gap), gap + r * (fh + label + gap));
@@ -251,9 +287,10 @@ fn contact_sheet(files: &[PathBuf], cols: u32, first: usize) -> Rgb32FImage {
             image::imageops::replace(&mut sheet, &img, (x0 + (fw - iw.min(fw)) / 2) as i64, (y0 + (fh - ih.min(fh)) / 2) as i64);
         }
         let name = f.file_name().unwrap_or_default().to_string_lossy();
-        develop::draw_text(&mut sheet, &format!("{}   {name}", first + i + 1), (x0 + fw / 2) as f32, (y0 + fh + label / 2) as f32, label as f32 * 0.32, 0.8);
+        let text = match caption { 0 => format!("{}   {name}", first + i + 1), 1 => format!("{}", first + i + 1), _ => continue };
+        develop::draw_text(&mut sheet, &text, (x0 + fw / 2) as f32, (y0 + fh + label / 2) as f32, label as f32 * 0.32, if white { 0.2 } else { 0.8 });
     }
-    sheet
+    Some(sheet)
 }
 
 /// Save a photo's edits now (atomically) and mirror its rating, label, keywords, title and caption into its XMP.
@@ -818,15 +855,23 @@ const AHEAD_BYTES: usize = 400 << 20;
 /// renders and encodes one photo, the next is already being read: encoding a JPEG keeps one core busy and
 /// leaves the rest idle, and so does part of reading a RAW, so the two overlap. `overrides` is given the
 /// photo's place in `files`. The files written are the same.
-pub fn export_sources<T>(files: &[PathBuf], overrides: impl Fn(usize, &mut Params) + Sync, mut each: impl FnMut(usize, &Path, Result<(Params, Rgb32FImage), String>) -> T) -> Vec<T> {
+pub fn export_sources<T>(files: &[PathBuf], overrides: impl Fn(usize, &mut Params) + Sync, each: impl FnMut(usize, &Path, Result<(Params, Rgb32FImage), String>) -> T) -> Vec<T> {
+    export_sources_until(files, &Default::default(), overrides, each)
+}
+
+/// `export_sources`, ending before the next photo once `stop` is set (Stop on a print that is running).
+pub fn export_sources_until<T>(files: &[PathBuf], stop: &std::sync::atomic::AtomicBool, overrides: impl Fn(usize, &mut Params) + Sync, mut each: impl FnMut(usize, &Path, Result<(Params, Rgb32FImage), String>) -> T) -> Vec<T> {
     let overrides = &overrides;
     std::thread::scope(|s| {
         let mut ahead: Option<std::thread::ScopedJoinHandle<Result<(Params, Rgb32FImage), String>>> = None;
         let mut out = Vec::with_capacity(files.len());
         for (i, f) in files.iter().enumerate() {
+            if stop.load(std::sync::atomic::Ordering::Relaxed) || saver::stopping() {
+                break;
+            }
             let src = match ahead.take() {
                 Some(h) => h.join().unwrap_or_else(|_| Err("could not be read".into())),
-                None => export_source(f, |p| overrides(i, p)),
+                None => app::caught(|| export_source(f, |p| overrides(i, p))),
             };
             if let (Ok((_, img)), Some(next)) = (&src, files.get(i + 1))
                 && img.as_raw().len() * 4 <= AHEAD_BYTES
@@ -864,14 +909,19 @@ pub fn export_prepared(path: &Path, (p, img): &(Params, Rgb32FImage), out_dir: &
         Some(m) => upright::apply(img, p, m),
         None => p.clone(),
     };
-    let shot = if !o.name.trim().is_empty() && o.name != "{name}" { export_shot(path) } else { Default::default() };
-    // {roll}: the one given for this export, else the folder's roll notes.
-    let roll = if o.roll.trim().is_empty() { roll::for_photo(path).map(|r| r.0.roll).unwrap_or_default() } else { o.roll.clone() };
-    let out = claim_output(out_dir, &output::file_name(&o.name, path, n, &roll, &p, &shot), o.ext)?;
+    let out = claim_output(out_dir, &export_name(path, &p, o, n), o.ext)?;
     write_export(img, &p, o, &out, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&out);
     })?;
     Ok(out)
+}
+
+/// The file name (without its extension) that export settings `o` give a photo, as number `n` of the batch.
+pub fn export_name(path: &Path, p: &Params, o: &ExportOpts, n: usize) -> String {
+    let shot = if !o.name.trim().is_empty() && o.name != "{name}" { export_shot(path) } else { Default::default() };
+    // {roll}: the one given for this export, else the folder's roll notes.
+    let roll = if o.roll.trim().is_empty() { roll::for_photo(path).map(|r| r.0.roll).unwrap_or_default() } else { o.roll.clone() };
+    output::file_name(&o.name, path, n, &roll, p, &shot)
 }
 
 /// The photos among one folder's `entries`, with their virtual copies (`IMG.NEF.copy2`, kept only as

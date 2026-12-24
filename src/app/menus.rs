@@ -26,6 +26,8 @@ pub(super) enum Cmd {
     Import,
     /// What the Print button prints: the open frame, or in Library and Cull the selection or all that's shown.
     Print,
+    /// Again with the last print's settings and folder, without the dialog.
+    PrintAgain,
     /// Exactly the frames a right-click menu is for.
     PrintThese,
     EditIn(usize),
@@ -161,6 +163,7 @@ enum Held {
     Cmd,
     CmdShift,
     CmdAlt,
+    CmdAltShift,
     /// Ctrl and Cmd together: only a Mac has both.
     CtrlCmd,
 }
@@ -172,6 +175,7 @@ const CHORDS: &[(Cmd, Held, Key)] = &[
     (Cmd::Import, Held::CmdShift, Key::I),
     (Cmd::Print, Held::CmdShift, Key::E),
     (Cmd::Print, Held::Cmd, Key::P),
+    (Cmd::PrintAgain, Held::CmdAltShift, Key::E),
     (Cmd::Rename, Held::None, Key::F2),
     (Cmd::Folder, Held::Cmd, Key::R),
     (Cmd::Quit, Held::Cmd, Key::Q),
@@ -204,6 +208,7 @@ impl Held {
             Held::Cmd => (true, false, false, false),
             Held::CmdShift => (true, true, false, false),
             Held::CmdAlt => (true, false, true, false),
+            Held::CmdAltShift => (true, true, true, false),
             Held::CtrlCmd => (true, false, false, true),
         }
     }
@@ -216,10 +221,12 @@ impl Held {
             (Held::Cmd, true) => "Cmd+",
             (Held::CmdShift, true) => "Shift+Cmd+",
             (Held::CmdAlt, true) => "Option+Cmd+",
+            (Held::CmdAltShift, true) => "Option+Shift+Cmd+",
             (Held::CtrlCmd, _) => "Ctrl+Cmd+",
             (Held::Cmd, false) => "Ctrl+",
             (Held::CmdShift, false) => "Ctrl+Shift+",
             (Held::CmdAlt, false) => "Ctrl+Alt+",
+            (Held::CmdAltShift, false) => "Ctrl+Alt+Shift+",
         };
         format!("{held}{key}")
     }
@@ -445,8 +452,9 @@ impl App {
             Cmd::Recent(i) => self.menu.recent.get(i).map_or(String::new(), |d| d.file_name().map_or_else(|| d.display().to_string(), |n| n.to_string_lossy().to_string())),
             Cmd::ForgetRecent => "Clear this list".into(),
             Cmd::Import => "Import from a card…".into(),
-            Cmd::Print if self.browsing() => format!("Print {}…", frames(self.print_set().len())),
+            Cmd::Print if self.browsing() => format!("Print {}…", frames(self.print_frames().len())),
             Cmd::Print => "Print…".into(),
+            Cmd::PrintAgain => "Print with last settings".into(),
             Cmd::PrintThese => count("Print", "Print", "…"),
             Cmd::EditIn(i) => self.editors.get(i).map_or("Edit in another program…".into(), |e| e.name.clone()),
             Cmd::EditOther => "Choose a program…".into(),
@@ -542,8 +550,8 @@ impl App {
         match c {
             Cmd::ForgetRecent => no(self.menu.recent.is_empty(), "No rolls opened yet"),
             Cmd::Import => no(self.import_busy, "An import is still running"),
-            Cmd::Print if browsing => no(self.files.is_empty(), FIRST).or_else(|| no(self.print_set().is_empty(), "Every frame shown is a reject, and rejects aren't printed")),
-            Cmd::Print => no(self.photo.is_none(), "Open a frame first"),
+            Cmd::Print | Cmd::PrintAgain if browsing => no(self.files.is_empty(), FIRST).or_else(|| no(self.print_frames().is_empty(), "Every frame shown is a reject, and rejects aren't printed")),
+            Cmd::Print | Cmd::PrintAgain => no(self.photo.is_none(), "Open a frame first"),
             Cmd::ContactSheet | Cmd::Gallery | Cmd::Geotag | Cmd::PickSharpest | Cmd::StackBursts => no(self.files.is_empty(), FIRST),
             Cmd::EditIn(_) | Cmd::EditOther => no(on.is_empty(), FRAME).or_else(|| no(on.len() > 1, "One frame at a time")),
             Cmd::Rename => no(on.is_empty(), FRAME).or_else(|| no(on.iter().all(|f| load::copy_of(f).is_some()), "A virtual copy goes by its photo's name")),
@@ -621,6 +629,7 @@ impl App {
             Cmd::Recent(i) => return self.menu.recent.get(i).map(|d| d.display().to_string()),
             Cmd::EditIn(i) => format!("Opens a 16-bit TIFF copy with your edits in {}. Save it there and it appears next to the original", self.editors.get(i)?.path.display()),
             Cmd::EditOther => "Opens a 16-bit TIFF copy with your edits in another program. Save it there and it appears next to the original".into(),
+            Cmd::PrintAgain => "The same frames as Print…, straight to the last folder with the last settings".into(),
             Cmd::Hdr => "Lines up an exposure bracket of one scene and merges it into a 32-bit photo that keeps the highlight and shadow detail".into(),
             Cmd::HdrFind => "Finds photos taken within a few seconds at different exposures, and merges each set".into(),
             Cmd::FocusStack => "Lines up photos of one scene focused at different distances and keeps the sharpest part of each, so everything is in focus".into(),
@@ -683,7 +692,7 @@ impl App {
             // File
             vec![
                 Do(Cmd::OpenRoll), Sub("Open recent".into(), self.recent_rows()), Do(Cmd::Import), Line,
-                Do(Cmd::Print), self.edit_in_rows(), Do(Cmd::ContactSheet), Do(Cmd::Gallery), Line,
+                Do(Cmd::Print), Do(Cmd::PrintAgain), self.edit_in_rows(), Do(Cmd::ContactSheet), Do(Cmd::Gallery), Line,
                 Do(Cmd::Rename), Do(Cmd::UndoRename), Do(Cmd::Folder), Line,
                 Do(Cmd::Quit),
             ],
@@ -951,7 +960,7 @@ impl App {
             ui.spacing_mut().item_spacing.x = 10.0;
             // Every tab keeps the same slots (Print, Open roll, Import, search), so nothing moves when you switch.
             let browse = self.browsing();
-            let (label, can) = if browse { let n = self.print_set().len(); (format!("Print {n}…"), n > 0) } else { ("Print…".into(), self.photo.is_some()) };
+            let (label, can) = if browse { let n = self.print_frames().len(); (format!("Print {n}…"), n > 0) } else { ("Print…".into(), self.photo.is_some()) };
             let tip = if browse { "Print the selected frames, or every frame shown, to files (JPEG, TIFF or PNG). Rejects are left out" } else { "Print this frame to a file (JPEG, TIFF or PNG). It doesn't send anything to a printer" };
             let mut run = None;
             if primary(ui, &label, can).on_hover_text(format!("{tip} ({})", self.key_text(Cmd::Print))).on_disabled_hover_text("Open a frame first").clicked() {
@@ -1028,14 +1037,6 @@ impl App {
     /// geotagging work on.
     pub(super) fn selected_or_shown(&self) -> Vec<PathBuf> {
         if self.lib_multi.len() >= 2 && self.module == Module::Library { self.selection() } else { self.lib_visible() }
-    }
-
-    /// What the Print button prints in Library and Cull. Rejects stay out, unless they were selected by hand.
-    fn print_set(&self) -> Vec<PathBuf> {
-        if self.module == Module::Library && self.lib_multi.len() >= 2 {
-            return self.selection();
-        }
-        self.lib_visible().into_iter().filter(|f| self.meta.get(f).is_none_or(|m| m.flag >= 0)).collect()
     }
 
     fn reject_count(&self) -> usize {
@@ -1126,10 +1127,8 @@ impl App {
                 self.save_recent();
             }
             Cmd::Import => self.open_import(),
-            Cmd::Print => {
-                self.export_sel = if self.browsing() && self.lib_multi.len() >= 2 && self.module == Module::Library { self.selection() } else { vec![] };
-                self.export_dialog = Some(self.browsing());
-            }
+            Cmd::Print => self.open_print(),
+            Cmd::PrintAgain => self.print_again(ctx),
             Cmd::PrintThese => {
                 let open = !self.browsing() && on.first() == self.current.as_ref() && self.photo.is_some();
                 self.export_sel = if open { vec![] } else { on };
@@ -1731,7 +1730,7 @@ impl App {
         }
         // The fixed shortcuts. While you type in a field, only the ones a text field has no use for.
         let typing = ctx.egui_wants_keyboard_input();
-        let own = |c: &Cmd| matches!(c, Cmd::OpenRoll | Cmd::Import | Cmd::Print | Cmd::Find | Cmd::Settings | Cmd::Quit | Cmd::FullScreen);
+        let own = |c: &Cmd| matches!(c, Cmd::OpenRoll | Cmd::Import | Cmd::Print | Cmd::PrintAgain | Cmd::Find | Cmd::Settings | Cmd::Quit | Cmd::FullScreen);
         let mut hit: Vec<Cmd> = ctx.input(|i| i.events.iter().filter_map(|e| match e {
             egui::Event::Key { key, pressed: true, repeat, modifiers, .. } => CHORDS.iter().find(|(c, held, k)| {
                 k == key && held.matches(modifiers) && !matches!(c, Cmd::Copy | Cmd::Paste)
