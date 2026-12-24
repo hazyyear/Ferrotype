@@ -1,6 +1,6 @@
 //! Customisable single-key shortcuts, saved to the config folder. Ctrl/Cmd shortcuts (undo, copy…) stay fixed: see
 //! `CHORDS` in `app/menus.rs`, which also names what each id does, so menus and shortcuts say the same.
-use eframe::egui::{InputState, Key};
+use eframe::egui::Key;
 use std::collections::HashMap;
 
 /// (id, default key), in the order the shortcuts dialog lists them. A key is an egui key name, optionally prefixed
@@ -55,8 +55,17 @@ pub const GROUPS: &[(&str, &str)] = &[("rate0", "Rate and flag"), ("next", "Move
 /// What the mouse and a few keys do inside a view, for the shortcuts dialog: (what you do, what happens).
 pub const GESTURES: &[(&str, &str)] = &[
     ("Esc", "Step out of a tool, the zoom or hidden panels"),
-    ("Enter", "Finish a crop"),
+    ("Enter", "Open the frame, or finish a crop"),
     ("Right-click", "What you can do with a frame"),
+    ("Arrows, Home, End, Page Up", "Move in the grid"),
+    ("Shift with those", "Select on the way"),
+    ("Up", "Comparing: keep the one on the right"),
+    ("Space", "100% in Cull"),
+    (if cfg!(target_os = "macos") { "Cmd+1" } else { "Ctrl+1" }, "100%"),
+    ("Mouse wheel", "Zoom at the pointer"),
+    ("Space and drag", "Move the photo with a tool on"),
+    ("[ and ]", "Size a brush in hand"),
+    ("Delete", "Remove a heal spot or mask shape"),
     ("Hold on the photo", "Show before"),
     ("Double-click a slider", "Back to its default"),
     ("Shift-drag a slider", "Fine steps"),
@@ -172,13 +181,6 @@ impl Keymap {
 
     pub fn is_default(&self) -> bool {
         self.map == Keymap::defaults().map
-    }
-
-    pub fn pressed(&self, i: &InputState, id: &str) -> bool {
-        let Some((shift, key)) = parse(self.key(id)) else { return false };
-        // The modifiers of the key event itself: by the end of the frame Shift may already be released.
-        i.events.iter().any(|e| matches!(e, eframe::egui::Event::Key { key: k, pressed: true, modifiers: m, .. }
-            if *k == key && m.shift == shift && !m.command && !m.alt))
     }
 }
 

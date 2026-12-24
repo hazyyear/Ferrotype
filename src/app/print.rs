@@ -559,7 +559,7 @@ impl App {
 
     /// Subfolders can be printed along when the whole folder is: not for a selection, a filter or a collection.
     fn can_print_tree(&self) -> bool {
-        self.folder.is_some() && self.collection.is_none() && self.export_sel.is_empty() && self.lib_multi.len() < 2 && !self.subdirs.is_empty()
+        self.folder.is_some() && self.collection.is_none() && self.export_sel.is_empty() && self.lib_multi.len() < 2 && self.has_folders()
             && self.lib_query.trim().is_empty() && !self.filters_on()
     }
 
@@ -575,7 +575,7 @@ impl App {
         let n = frames.len();
         // Print here means a file (JPEG, TIFF, PNG), not paper: the words say so, since the Proof menu talks about printers.
         let title = match (n, frames.first()) {
-            (1, Some(f)) => format!("Print {} to a file", f.file_name().unwrap_or_default().to_string_lossy()),
+            (1, Some(f)) => format!("Print {} to a file", menus::file_name(f)),
             _ if all && self.export.tree && self.can_print_tree() => "Print this folder and its subfolders to files".into(),
             _ => format!("Print {n} frames to files"),
         };
@@ -1274,7 +1274,7 @@ impl App {
         let Some(st) = self.print.why.clone() else { return };
         let plan = self.print.jobs.iter().find(|j| Arc::ptr_eq(&j.st, &st)).and_then(|j| j.plan.clone());
         let failed = st.failed.lock().unwrap().clone();
-        let name = |f: &Path| f.file_name().unwrap_or_default().to_string_lossy().to_string();
+        let name = |f: &Path| menus::file_name(f);
         let mut again = false;
         let open = dialog_footer(ctx, "print_failed", &format!("{} failed", st.count(failed.len())), 440.0, |ui| {
             // Hundreds of frames usually fail for one reason (a full disk): said once, with the frames under it.

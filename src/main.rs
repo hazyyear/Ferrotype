@@ -1742,7 +1742,7 @@ fn cli_rename(args: &[String]) -> Result<(), Stop> {
             "--dry-run" => dry = true,
             "--undo" => {
                 let dir = value(&mut it, "--undo needs the folder")?;
-                let n = rename::undo(Path::new(dir))?;
+                let n = rename::undo(Path::new(dir))?.len();
                 say!("Put back {n} names");
                 return Ok(());
             }

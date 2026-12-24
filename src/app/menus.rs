@@ -299,8 +299,8 @@ pub(super) struct Batch {
 struct Step {
     what: &'static str,
     photos: Vec<(PathBuf, Params, Params)>,
-    /// Where the open photo's own history was then: while it is still there, this change is the latest one.
-    at: (Option<PathBuf>, usize, usize),
+    /// The open photo and where its own history was then: when it is there (again), this change is the latest one.
+    at: (Option<PathBuf>, usize),
     /// What was said when it was done.
     said: String,
 }
@@ -329,6 +329,10 @@ pub(super) struct MenuUi {
     /// Batches still running, and how many of them change the roll.
     running: usize,
     roll_running: usize,
+    /// How many of those running will be a step for Undo when they are done.
+    unlisted: usize,
+    /// The marks each frame was given while more batches ran, for frames whose own weren't known yet.
+    late: std::collections::HashMap<PathBuf, Meta>,
     /// Only the photo: side panels, toolbar and filmstrip are hidden.
     pub bare: bool,
     /// Put the cursor in the search field.
@@ -354,7 +358,7 @@ impl Default for MenuUi {
         });
         MenuUi {
             ctx: None, chosen: Default::default(),
-            steps: vec![], step_at: 0, jobs, running: 0, roll_running: 0, bare: false, find: false, paste_on: vec![], about: false, ask: None, rename: None, keys_note: String::new(), keys_before: None,
+            steps: vec![], step_at: 0, jobs, running: 0, roll_running: 0, unlisted: 0, late: Default::default(), bare: false, find: false, paste_on: vec![], about: false, ask: None, rename: None, keys_note: String::new(), keys_before: None,
         }
     }
 }
@@ -367,8 +371,8 @@ fn frames(n: usize) -> String {
     plural(n, "frame", "frames")
 }
 
-fn file_name(f: &Path) -> String {
-    // A virtual copy is named after its photo: "DSC_1.NEF copy 2".
+/// A photo's name as shown everywhere. A virtual copy is named after its photo: "DSC_1.NEF copy 2".
+pub(super) fn file_name(f: &Path) -> String {
     match load::copy_of(f) {
         Some(o) => format!("{} {}", o.file_name().unwrap_or_default().to_string_lossy(), f.extension().unwrap_or_default().to_string_lossy().replace("copy", "copy ")),
         None => f.file_name().unwrap_or_default().to_string_lossy().to_string(),
@@ -454,6 +458,15 @@ fn show_in_folder(f: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// "undo" or "redo", when that is what this key press asks for.
+pub(super) fn undo_key(key: Key, held: &egui::Modifiers) -> Option<&'static str> {
+    match CHORDS.iter().find(|(_, h, k)| *k == key && h.matches(held))?.0 {
+        Cmd::Undo => Some("undo"),
+        Cmd::Redo => Some("redo"),
+        _ => None,
+    }
+}
+
 impl App {
     // ---------- what a command is called, and whether it can run ----------
 
@@ -473,6 +486,7 @@ impl App {
             Cmd::Show(View::Before) => "Before and after".into(),
             Cmd::Show(View::Split) => "Before and after, side by side".into(),
             Cmd::Mask(_) => format!("{} mask", self.label(c, &[])),
+            Cmd::ZoomFit => "Zoom to fit".into(),
             Cmd::Compare => "Compare two frames (Cull)".into(),
             Cmd::FocusCheck => "Focus check (Cull)".into(),
             _ => self.label(c, &[]).trim_end_matches('…').to_string(),
@@ -493,7 +507,9 @@ impl App {
             Cmd::Print if self.browsing() => format!("Print {}…", frames(self.print_frames().len())),
             Cmd::Print => "Print…".into(),
             Cmd::PrintAgain => "Print with last settings".into(),
-            Cmd::PrintThese => count("Print", "Print", "…"),
+            // Rejects aren't printed, so they aren't counted.
+            Cmd::PrintThese if many => format!("Print {}…", frames(self.not_rejects(on))),
+            Cmd::PrintThese => "Print…".into(),
             Cmd::EditIn(i) => self.editors.get(i).map_or("Edit in another program…".into(), |e| e.name.clone()),
             Cmd::EditOther => "Choose a program…".into(),
             Cmd::ContactSheet => "Contact sheet…".into(),
@@ -592,9 +608,14 @@ impl App {
         let no = |cond: bool, why: &'static str| cond.then_some(why);
         let browsing = self.browsing();
         let one_open = !browsing && self.current.is_some();
+        // Scan's Roll sheet and Scanner pages don't show the open photo, and only Capture shows it as Develop does.
+        let page = (self.module == Module::Scan).then_some(self.scan.page);
+        let shown = one_open && page.is_none_or(|p| p < 2);
+        let elsewhere = page.is_some_and(|p| p != 1);
         const FIRST: &str = "Open a roll first";
         const FRAME: &str = "Select a frame first";
         const EDITING: &str = "Open a frame in Develop first";
+        const CANVAS: &str = "Only in Develop and Negative";
         const SEVERAL: &str = "Select two or more frames in the Library first (Ctrl/Cmd-click or Shift-click)";
         const MERGING: &str = "Another merge is still running";
         match c {
@@ -602,6 +623,7 @@ impl App {
             Cmd::Import => no(self.import_busy, "An import is still running"),
             Cmd::Print | Cmd::PrintAgain if browsing => no(self.files.is_empty(), FIRST).or_else(|| no(self.print_frames().is_empty(), "Every frame shown is a reject, and rejects aren't printed")),
             Cmd::Print | Cmd::PrintAgain => no(self.photo.is_none(), "Open a frame first"),
+            Cmd::PrintThese if browsing && !on.is_empty() => no(self.not_rejects(on) == 0, if on.len() > 1 { "Every one of these is a reject, and rejects aren't printed" } else { "This frame is a reject, and rejects aren't printed" }),
             Cmd::ContactSheet | Cmd::Gallery | Cmd::Geotag | Cmd::PickSharpest | Cmd::StackBursts => no(self.files.is_empty(), FIRST),
             Cmd::EditIn(_) | Cmd::EditOther => no(on.is_empty(), FRAME).or_else(|| no(on.len() > 1, "One frame at a time")),
             Cmd::Rename => no(on.is_empty(), FRAME).or_else(|| no(on.iter().all(|f| load::copy_of(f).is_some()), "A virtual copy goes by its photo's name")),
@@ -610,18 +632,21 @@ impl App {
             Cmd::Undo => no(self.undo_name(true).is_none(), if browsing { "Nothing to undo here. Edits to one frame are undone in Develop" } else { "Nothing to undo" }),
             Cmd::Redo => no(self.undo_name(false).is_none(), "Nothing to redo"),
             Cmd::Paste | Cmd::PasteSome => no(self.copied.is_none(), "Copy a frame's settings first").or_else(|| no(on.is_empty(), FRAME)),
-            Cmd::PastePrevious => no(!one_open, EDITING).or_else(|| no(self.prev_params.is_none(), "No frame was open before this one")),
-            Cmd::Sync => no(!one_open, "Open the frame to copy from in Develop first"),
-            Cmd::Snapshot | Cmd::Clipping | Cmd::Flip(_) | Cmd::SavePreset | Cmd::CropPicture => no(!one_open || self.photo.is_none(), EDITING),
+            Cmd::PastePrevious => no(!shown, EDITING).or_else(|| no(self.prev_params.is_none(), "No frame was open before this one")),
+            Cmd::Sync => no(!shown, "Open the frame to copy from in Develop first"),
+            Cmd::Snapshot | Cmd::Flip(_) | Cmd::SavePreset | Cmd::CropPicture => no(!shown || self.photo.is_none(), EDITING),
             Cmd::ShowMask => no(self.module != Module::Develop || self.tool != Tool::Mask, "Choose a mask tool first"),
             Cmd::Scope(_) => no(!matches!(self.module, Module::Develop | Module::Negative), EDITING),
             Cmd::Show(View::Wipe) => no(self.module != Module::Develop, "Only in Develop").or_else(|| no(self.current.is_none(), EDITING)),
+            Cmd::Clipping | Cmd::Show(_) | Cmd::Zoom | Cmd::ZoomIn | Cmd::ZoomOut | Cmd::ZoomFit | Cmd::ZoomFill if elsewhere => Some(CANVAS),
+            Cmd::Clipping => no(!one_open || self.photo.is_none(), EDITING),
             Cmd::Show(_) => no(!one_open, EDITING),
             Cmd::Zoom | Cmd::ZoomIn | Cmd::ZoomOut | Cmd::ZoomFit | Cmd::ZoomFill if self.module == Module::Cull => no(self.lib_sel.is_none(), FIRST),
             Cmd::Zoom | Cmd::ZoomIn | Cmd::ZoomOut | Cmd::ZoomFit | Cmd::ZoomFill => no(!one_open || self.photo.is_none(), EDITING).or_else(|| no(self.darkroom_view() != 0, "Close the darkroom view first")),
             Cmd::Sort(_) | Cmd::SortTurn => no(self.files.is_empty(), FIRST),
             Cmd::ClearFilters => no(!self.filters_on(), "No filter is on"),
-            Cmd::Tree => no(self.folder.is_none(), FIRST).or_else(|| no(self.subdirs.is_empty(), "This folder has no folders in it")),
+            Cmd::Tree if self.tree_of().is_some() => None,
+            Cmd::Tree => no(self.folder.is_none(), FIRST).or_else(|| no(!self.has_folders(), "This folder has no other folders in it")),
             Cmd::CropGuide | Cmd::CropTurn => no(self.tool != Tool::Crop || self.module != Module::Develop, "Choose the Crop tool first"),
             Cmd::All => no(self.module != Module::Library && !self.on_sheet(), "Only in the Library").or_else(|| no(self.files.is_empty(), FIRST)),
             Cmd::Nothing => no(self.module != Module::Library && !self.on_sheet(), "Only in the Library").or_else(|| no(on.len() < 2, "Only one frame is selected")),
@@ -653,6 +678,7 @@ impl App {
             Cmd::ZoomFit => Some((!self.browsing() || self.module == Module::Cull) && self.eye().is_none()),
             Cmd::ZoomFill => Some(self.eye().is_some_and(|e| e.fill)),
             Cmd::Sort(s) => Some(self.lib.prefs.sort == s),
+            Cmd::Tree => Some(self.tree_of().is_some()),
             Cmd::ShowMask => Some(self.mask_ui.overlay_on()),
             Cmd::Clipping => Some(self.clip_view),
             Cmd::Scope(k) => Some(self.scope == k),
@@ -673,8 +699,13 @@ impl App {
     }
 
     /// The command's shortcut as shown, "" when it has none.
-    fn key_text(&self, c: Cmd) -> String {
-        let c = match c { Cmd::OpenDevelop => Cmd::Go(Module::Develop), Cmd::PrintThese => Cmd::Print, c => c };
+    fn key_text(&self, c: Cmd, on: &[PathBuf]) -> String {
+        let c = match c {
+            Cmd::OpenDevelop => Cmd::Go(Module::Develop),
+            // For one frame while browsing the key does something else: it prints all that are shown.
+            Cmd::PrintThese if !self.browsing() || on.len() > 1 => Cmd::Print,
+            c => c,
+        };
         if let Some((id, _)) = KEYED.iter().find(|(_, k)| *k == c) {
             return match self.keymap.key(id) { "" => String::new(), k => keys::display(k) };
         }
@@ -850,7 +881,7 @@ impl App {
         let left = if marks { 28.0 } else { 10.0 };
         let width = rows.iter().map(|r| match r {
             Row::Do(c) => {
-                let k = self.key_text(*c);
+                let k = self.key_text(*c, on);
                 let dot = if matches!(c, Cmd::Label(_)) { 18.0 } else { 0.0 };
                 left + dot + wide(self.label(*c, on), &font) + if k.is_empty() { 10.0 } else { 34.0 + key_width(ui.painter(), &k) }
             }
@@ -878,7 +909,7 @@ impl App {
                 Row::Do(c) => {
                     let why = self.why(*c, on);
                     let dot = match c { Cmd::Label(l) => Some(LABEL_COLORS[(*l as usize - 1).min(4)]), _ => None };
-                    let mut resp = menu_row(ui, vec2(width, H), why.is_none(), &self.label(*c, on), &self.key_text(*c), left, self.ticked(*c, on), dot);
+                    let mut resp = menu_row(ui, vec2(width, H), why.is_none(), &self.label(*c, on), &self.key_text(*c, on), left, self.ticked(*c, on), dot);
                     if let Some(t) = self.tip(*c) {
                         resp = resp.on_hover_text(t);
                     }
@@ -1017,15 +1048,15 @@ impl App {
             let (label, can) = if browse { let n = self.print_frames().len(); (format!("Print {n}…"), n > 0) } else { ("Print…".into(), self.photo.is_some()) };
             let tip = if browse { "Print the selected frames, or every frame shown, to files (JPEG, TIFF or PNG). Rejects are left out" } else { "Print this frame to a file (JPEG, TIFF or PNG). It doesn't send anything to a printer" };
             let mut run = None;
-            if primary(ui, &label, can).on_hover_text(format!("{tip} ({})", self.key_text(Cmd::Print))).on_disabled_hover_text("Open a frame first").clicked() {
+            if primary(ui, &label, can).on_hover_text(format!("{tip} ({})", self.key_text(Cmd::Print, &[]))).on_disabled_hover_text(self.why(Cmd::Print, &[]).unwrap_or_default()).clicked() {
                 run = Some(Cmd::Print);
             }
             // In every view, so a new roll is always one click away.
-            if ui.add(egui::Button::new("Open roll…").min_size(vec2(0.0, 28.0))).on_hover_text(format!("Open a folder of frames ({})", self.key_text(Cmd::OpenRoll))).clicked() {
+            if ui.add(egui::Button::new("Open roll…").min_size(vec2(0.0, 28.0))).on_hover_text(format!("Open a folder of frames ({})", self.key_text(Cmd::OpenRoll, &[]))).clicked() {
                 run = Some(Cmd::OpenRoll);
             }
             if ui.add_enabled(!self.import_busy, egui::Button::new(if self.import_busy { "Importing…" } else { "Import…" }).min_size(vec2(0.0, 28.0)))
-                .on_hover_text(format!("Copy photos from a memory card or camera into dated folders ({})", self.key_text(Cmd::Import))).clicked()
+                .on_hover_text(format!("Copy photos from a memory card or camera into dated folders ({})", self.key_text(Cmd::Import, &[]))).clicked()
             {
                 run = Some(Cmd::Import);
             }
@@ -1034,6 +1065,11 @@ impl App {
                 .on_hover_text("Words match the name, keywords, camera, lens, date, roll and film notes. Put a minus in front to leave a word out (-word). You can also use iso>1600, focal<35, f<2.8, stars>=3, date:2026-05 and \"two words\".");
             if std::mem::take(&mut self.menu.find) {
                 q.request_focus();
+                // What was searched for before is selected, so a new search replaces it.
+                if let Some(mut st) = egui::text_edit::TextEditState::load(ui.ctx(), q.id) {
+                    st.cursor.set_char_range(Some(egui::text_selection::CCursorRange::select_all_str(&self.lib_query)));
+                    st.store(ui.ctx(), q.id);
+                }
             }
             if q.changed() && !browse {
                 self.go(ui.ctx(), Module::Library);
@@ -1078,11 +1114,15 @@ impl App {
     fn targets(&self) -> Vec<PathBuf> {
         match self.module {
             Module::Library => self.selection(),
+            // Past the last frame none is on screen.
+            Module::Cull if self.cull.end => vec![],
             Module::Cull => self.lib_sel.iter().cloned().collect(),
             Module::Scan if self.scan.page == 2 => {
                 let on: std::collections::HashSet<&PathBuf> = self.scan.sel.iter().collect();
                 self.files.iter().filter(|f| on.contains(f)).cloned().collect()
             }
+            // The Scanner page shows the scanner, not the open photo.
+            Module::Scan if self.scan.page == 3 => vec![],
             _ => self.current.iter().cloned().collect(),
         }
     }
@@ -1090,7 +1130,12 @@ impl App {
     /// The frames selected, when there are several, else every frame shown: what contact sheets, galleries and
     /// geotagging work on.
     pub(super) fn selected_or_shown(&self) -> Vec<PathBuf> {
-        if self.lib_multi.len() >= 2 && self.module == Module::Library { self.selection() } else { self.lib_visible() }
+        if self.lib_multi.len() >= 2 && self.module == Module::Library { self.selection() } else { self.cull_listed().unwrap_or_else(|| self.lib_visible()) }
+    }
+
+    /// How many of these frames Print would print.
+    fn not_rejects(&self, on: &[PathBuf]) -> usize {
+        on.iter().filter(|f| self.meta.get(*f).is_none_or(|m| m.flag >= 0)).count()
     }
 
     fn reject_count(&self) -> usize {
@@ -1125,6 +1170,9 @@ impl App {
 
     /// Run a command on these frames, or say why it can't.
     fn run(&mut self, ctx: &egui::Context, c: Cmd, on: Vec<PathBuf>) {
+        if matches!(c, Cmd::Undo | Cmd::Redo) {
+            return self.undo_or_redo(c == Cmd::Undo);
+        }
         if let Some(why) = self.why(c, &on) {
             self.status = why.into();
             return;
@@ -1198,16 +1246,17 @@ impl App {
                 self.flush_info();
                 self.commit();
                 self.finish_jobs();
-                let r = crate::rename::undo(&d);
-                if r.is_ok() {
-                    // The undo steps know the frames by the names just taken back.
-                    (self.menu.steps, self.menu.step_at) = (vec![], 0);
-                    self.collections = crate::library::load();
-                    self.current = None;
-                    self.photo = None;
-                    self.open_path(ctx, &d);
-                }
-                self.status = match r { Ok(_) => "The old names are back".into(), Err(e) => format!("Could not undo: {e}") };
+                self.status = match crate::rename::undo(&d) {
+                    Ok(moved) => {
+                        // The names are kept as full paths; a folder opened as `.` knows its photos by shorter ones.
+                        let full = std::path::absolute(&d).unwrap_or(d.clone());
+                        let here = |p: PathBuf| if p.parent() == Some(full.as_path()) { d.join(p.file_name().unwrap_or_default()) } else { p };
+                        let moved: Vec<_> = moved.into_iter().map(|(a, b)| (here(a), here(b))).collect();
+                        self.photos_renamed(ctx, &moved);
+                        "The old names are back".into()
+                    }
+                    Err(e) => format!("Could not undo: {e}"),
+                };
             }
             Cmd::Folder => {
                 let f = sole.or_else(|| self.folder.clone());
@@ -1216,13 +1265,7 @@ impl App {
                 }
             }
             Cmd::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-            Cmd::Undo | Cmd::Redo => {
-                let back = c == Cmd::Undo;
-                match self.step_for(back) {
-                    Some(i) => self.undo_step(i, back),
-                    None => self.undo(if back { -1 } else { 1 }),
-                }
-            }
+            Cmd::Undo | Cmd::Redo => self.undo_or_redo(c == Cmd::Undo),
             Cmd::Copy => {
                 // The frame last clicked, when several are selected.
                 let Some(f) = self.lib_sel.clone().filter(|f| on.contains(f)).or(sole) else { return };
@@ -1346,7 +1389,13 @@ impl App {
             Cmd::Sort(s) => self.sort_by(s, false),
             Cmd::SortTurn => self.sort_by(self.lib.prefs.sort, !self.lib.prefs.reversed),
             Cmd::ClearFilters => self.clear_filters(),
-            Cmd::Tree => self.open_tree(ctx),
+            Cmd::Tree => match self.tree_of().cloned() {
+                Some(d) => {
+                    self.status.clear();
+                    self.open_path(ctx, &d);
+                }
+                None => self.open_tree(ctx),
+            },
             Cmd::Clipping => self.clip_view = !self.clip_view,
             Cmd::Scope(k) => self.scope = k,
             Cmd::Compare | Cmd::FocusCheck => {
@@ -1373,7 +1422,7 @@ impl App {
             }
             Cmd::Panels => {
                 self.menu.bare = !self.menu.bare;
-                self.status = if self.menu.bare { format!("Panels hidden. {} or Esc brings them back", self.key_text(Cmd::Panels)) } else { String::new() };
+                self.status = if self.menu.bare { format!("Panels hidden. {} or Esc brings them back", self.key_text(Cmd::Panels, &[])) } else { String::new() };
             }
             Cmd::FullScreen => {
                 let on = ctx.input(|i| i.viewport().fullscreen == Some(true));
@@ -1426,7 +1475,7 @@ impl App {
             Cmd::DeleteCollection(i) => {
                 let c = self.collections.remove(i);
                 if self.collection.as_ref() == Some(&c.name) {
-                    self.collection = None;
+                    self.leave_collection(ctx);
                 }
                 self.status = format!("Deleted the collection {}", c.name);
                 self.save_collections();
@@ -1437,8 +1486,10 @@ impl App {
         }
     }
 
-    fn open_roll(&mut self, ctx: &egui::Context, d: &Path) {
+    /// Open a folder, wherever it was chosen.
+    pub(super) fn open_roll(&mut self, ctx: &egui::Context, d: &Path) {
         self.commit();
+        self.status.clear();
         self.open_path(ctx, d);
         // Develop would go on showing a frame of the roll before.
         if matches!(self.module, Module::Develop | Module::Negative) {
@@ -1533,6 +1584,7 @@ impl App {
     pub(super) fn batch_saying(&mut self, undo: Option<&'static str>, say: Say, files: Vec<PathBuf>, change: Change) {
         self.commit();
         self.menu.running += 1;
+        self.menu.unlisted += undo.is_some() as usize;
         self.menu.roll_running += (undo == Some(roll_apply::ROLL)) as usize;
         if files.len() > 50 {
             self.status = format!("Changing {} frames…", files.len());
@@ -1577,9 +1629,21 @@ impl App {
         }
     }
 
+    /// Wait for the batches, and take in what they did.
+    pub(super) fn finish_batches(&mut self) {
+        self.finish_jobs();
+        for m in self.rx.try_iter().collect::<Vec<_>>() {
+            match m {
+                Msg::Synced(b) => self.batch_done(*b),
+                m => { let _ = self.tx.send(m); }
+            }
+        }
+    }
+
     /// A batch finished.
     pub(super) fn batch_done(&mut self, b: Batch) {
         self.menu.running = self.menu.running.saturating_sub(1);
+        self.menu.unlisted = self.menu.unlisted.saturating_sub(b.undo.is_some() as usize);
         self.menu.roll_running = self.menu.roll_running.saturating_sub((b.undo == Some(roll_apply::ROLL)) as usize);
         let said = (b.say)(b.done.len());
         self.status = match b.failed.first() {
@@ -1593,12 +1657,25 @@ impl App {
             // Opened since, with the change already in its file: turning it again would turn it twice.
             && (b.open.as_ref() == Some(&cur) || !has_change(&self.params, was, now) && self.history.first().is_none_or(|h| !has_change(h, was, now)))
         {
-            self.params = (b.change)(&cur, &self.params);
-            if matches!(b.undo, Some(SYNC | PASTE)) {
-                self.applied = None;
-                self.name_step(if b.undo == Some(SYNC) { "Sync settings" } else { "Paste settings" });
+            let after = (b.change)(&cur, &self.params);
+            self.take_marks(&self.params.clone(), &after);
+            // Undone or done again: a step along its history when that is where it leads, or Undo in Develop would
+            // bring back what was just taken back.
+            let step = [self.hist_pos.checked_sub(1), Some(self.hist_pos + 1)].into_iter().flatten().find(|i| b.undo.is_none() && self.history.get(*i) == Some(&after));
+            if self.params == after {
+                self.save();
+            } else if let Some(i) = step {
+                let said = self.status.clone();
+                self.goto_history(i);
+                self.status = said;
+            } else {
+                self.params = after;
+                if matches!(b.undo, Some(SYNC | PASTE)) {
+                    self.applied = None;
+                    self.name_step(if b.undo == Some(SYNC) { "Sync settings" } else { "Paste settings" });
+                }
+                self.commit();
             }
-            self.commit();
         }
         self.marks_saved(&b.done);
         for (p, was, _) in &b.failed {
@@ -1609,6 +1686,9 @@ impl App {
         // While another batch is waiting its marks are already on screen, and newer than this one's copy of the file.
         // (Move rejects reads this list.)
         let last = self.menu.running == 0;
+        if last {
+            self.meta.extend(self.menu.late.drain());
+        }
         for (p, was, now) in &b.done {
             if self.current.as_ref() == Some(p) {
                 self.scan.note_frame(p, &self.params);
@@ -1617,6 +1697,9 @@ impl App {
             self.scan.note_frame(p, now);
             self.scan.frame_changed(p, now);
             let m = Meta::of(now);
+            if !last && (self.menu.late.contains_key(p) || !self.meta.contains_key(p)) {
+                self.menu.late.insert(p.clone(), m);
+            }
             let e = self.meta.entry(p.clone()).or_insert(m);
             if last { *e = m } else { (e.edited, e.neg) = (m.edited, m.neg) }
             if looks_differ(was, now) {
@@ -1636,8 +1719,15 @@ impl App {
 
     // ---------- undo while browsing ----------
 
-    fn history_at(&self) -> (Option<PathBuf>, usize, usize) {
-        (self.current.clone(), self.hist_pos, self.history.len())
+    fn history_at(&self) -> (Option<PathBuf>, usize) {
+        (self.current.clone(), self.hist_pos)
+    }
+
+    /// The open photo is edited: a change to other frames undone just before isn't what Redo is about any more.
+    pub(super) fn drop_redo(&mut self) {
+        if !self.browsing() && self.step_for(false).is_some() {
+            self.menu.steps.truncate(self.menu.step_at);
+        }
     }
 
     /// The change to frames that Undo (or Redo) is about, or None when it is about the open photo's edits. While
@@ -1645,12 +1735,16 @@ impl App {
     /// With a photo open, only a change to other frames made since its last edit (Sync, or a frame marked in the
     /// filmstrip): a change to the photo itself is in its own history.
     fn step_for(&self, back: bool) -> Option<usize> {
-        let i = if back { self.menu.step_at.checked_sub(1)? } else { self.menu.step_at };
-        let s = self.menu.steps.get(i)?;
-        let others = s.at == self.history_at() && !s.photos.iter().any(|p| Some(&p.0) == self.current.as_ref());
         // Not for a roll that isn't open now: photos out of sight would change.
-        let here = s.photos.first().is_some_and(|p| self.files.contains(&p.0));
-        (here && self.browsing() || self.on_sheet() || others).then_some(i)
+        let here = |s: &Step| s.photos.iter().any(|p| self.files.contains(&p.0));
+        let at = self.menu.step_at;
+        if self.browsing() || self.on_sheet() {
+            // Changes to another roll, or to frames moved to _rejects since, are passed over.
+            return if back { (0..at).rev().find(|i| here(&self.menu.steps[*i])) } else { (at..self.menu.steps.len()).find(|i| here(&self.menu.steps[*i])) };
+        }
+        let i = if back { at.checked_sub(1)? } else { at };
+        let s = self.menu.steps.get(i)?;
+        (s.at == self.history_at() && !s.photos.iter().any(|p| Some(&p.0) == self.current.as_ref()) && here(s)).then_some(i)
     }
 
     pub(super) fn add_step(&mut self, what: &'static str, photos: Vec<(PathBuf, Params, Params)>) {
@@ -1725,12 +1819,34 @@ impl App {
         Some(match (it.next(), it.next()) { (Some(x), Some(y)) if y.is_lowercase() => x.to_lowercase().to_string() + &what[x.len_utf8()..], _ => what })
     }
 
+    pub(super) fn undo_or_redo(&mut self, back: bool) {
+        // Typed right after a change still being saved: that is the one meant, not the one before it.
+        if self.menu.unlisted > 0 {
+            self.finish_batches();
+        }
+        if let Some(why) = self.why(if back { Cmd::Undo } else { Cmd::Redo }, &[]) {
+            self.status = why.into();
+        } else if let Some(i) = self.step_for(back) {
+            self.undo_step(i, back);
+        } else {
+            self.undo(if back { -1 } else { 1 });
+        }
+    }
+
     pub(super) fn undo_step(&mut self, i: usize, back: bool) {
-        let Some(s) = self.menu.steps.get(i) else { return };
+        let at = self.menu.step_at;
+        // Those passed over (`step_for`) are of other frames: they can wait on the side they are on.
+        let i = match back {
+            true if i < at => { self.menu.steps[i..at].rotate_left(1); at - 1 }
+            false if i < self.menu.steps.len() => { self.menu.steps[at..=i].rotate_right(1); at }
+            _ => return,
+        };
+        let s = &self.menu.steps[i];
         self.menu.step_at = if back { i } else { i + 1 };
         self.cull.burst_undo = None;
         let n = s.photos.len();
-        let say = format!("{} {} on {}", if back { "Undid" } else { "Redid" }, s.what, frames(n));
+        let what = format!("{} on {}", s.what, frames(n));
+        let say = format!("{} {what}", if back { "Undid" } else { "Redid" });
         // From the settings after the change to those before it (or the reverse for Redo).
         let map: std::collections::HashMap<PathBuf, (Params, Params)> = s.photos.iter().map(|(f, was, now)| (f.clone(), if back { (was.clone(), now.clone()) } else { (now.clone(), was.clone()) })).collect();
         for (f, (to, from)) in &map {
@@ -1749,7 +1865,9 @@ impl App {
         }
         let kept = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count = kept.clone();
-        let say = move |_| match kept.load(std::sync::atomic::Ordering::Relaxed) {
+        let say = move |n| match kept.load(std::sync::atomic::Ordering::Relaxed) {
+            // The open photo's own Undo got there first.
+            0 if n == 0 => format!("Already {} in Develop: {what}", if back { "undone" } else { "redone" }),
             0 => say.clone(),
             k => format!("{say}. {} changed since, so what you set there stays", frames(k)),
         };
@@ -1793,16 +1911,19 @@ impl App {
         // The fixed shortcuts. While you type in a field, only the ones a text field has no use for.
         let typing = ctx.egui_wants_keyboard_input();
         let own = |c: &Cmd| matches!(c, Cmd::OpenRoll | Cmd::Import | Cmd::Print | Cmd::PrintAgain | Cmd::Find | Cmd::Settings | Cmd::Quit | Cmd::FullScreen);
+        // And the keys you can choose. All in the order they were typed: several can land in one slow frame, and Undo
+        // before the mark it was for took back another one.
+        let keyed: Vec<((Key, bool), Cmd)> = if typing { vec![] } else { KEYED.iter().filter_map(|(id, c)| Some((self.key_of(id)?, *c))).collect() };
         let mut hit: Vec<Cmd> = ctx.input(|i| i.events.iter().filter_map(|e| match e {
-            egui::Event::Key { key, pressed: true, repeat, modifiers, .. } => CHORDS.iter().find(|(c, held, k)| {
-                k == key && held.matches(modifiers) && !matches!(c, Cmd::Copy | Cmd::Paste)
+            egui::Event::Key { key, pressed: true, repeat, modifiers: m, .. } => Some(CHORDS.iter().find(|(c, held, k)| {
+                k == key && held.matches(m) && !matches!(c, Cmd::Copy | Cmd::Paste)
                     // Held down, a key repeats: only stepping should.
                     && (!repeat || matches!(c, Cmd::Undo | Cmd::Redo | Cmd::Next | Cmd::Prev))
                     // A key of your own (F2, set before it renamed) comes first.
                     && (*held != Held::None || keys::ACTIONS.iter().all(|(id, _)| self.keymap.key(id) != k.name()))
-            }).map(|c| c.0),
+            }).map(|c| c.0).into_iter().chain(keyed.iter().filter(|k| k.0 == (*key, m.shift) && !m.command && !m.alt).map(|k| k.1))),
             _ => None,
-        }).filter(|c| !typing || own(c)).collect());
+        }).flatten().filter(|c| !typing || own(c)).collect());
         if typing {
             for c in hit {
                 // A caption half typed is saved before its frame is printed or left.
@@ -1812,7 +1933,6 @@ impl App {
             }
             return;
         }
-        hit.extend(ctx.input(|i| KEYED.iter().filter(|(id, _)| self.keymap.pressed(i, id)).map(|(_, c)| *c).collect::<Vec<_>>()));
         let (esc, enter, help) = ctx.input(|i| (i.key_pressed(Key::Escape), i.key_pressed(Key::Enter), i.events.iter().any(|e| matches!(e, egui::Event::Text(t) if t == "?"))));
         if help && !hit.contains(&Cmd::Keys) {
             hit.push(Cmd::Keys);
@@ -1892,6 +2012,10 @@ impl App {
         })) else { return };
         if key == Key::Escape {
             self.binding = None;
+            return;
+        }
+        // Shift, Ctrl, Alt and Cmd arrive as keys of their own, before the one they are held for.
+        if matches!(key, Key::ShiftLeft | Key::ShiftRight | Key::ControlLeft | Key::ControlRight | Key::AltLeft | Key::AltRight | Key::SuperLeft | Key::SuperRight) {
             return;
         }
         if held.command || held.ctrl || held.alt {
@@ -1985,7 +2109,7 @@ impl App {
             }
             fixed.retain(|(n, k, _)| fits(n, k));
             groups.push(("Always the same", 2, fixed));
-            groups.push(("Mouse and other keys", 2, keys::GESTURES.iter().filter(|(k, n)| fits(n, k)).map(|(k, n)| (n.to_string(), k.to_string(), None)).collect()));
+            groups.push(("Mouse and other keys", 1, keys::GESTURES.iter().filter(|(k, n)| fits(n, k)).map(|(k, n)| (n.to_string(), k.to_string(), None)).collect()));
             if groups.iter().all(|g| g.2.is_empty()) {
                 ui.label(RichText::new("No shortcut matches that.").color(TEXT3));
             }
@@ -2220,6 +2344,8 @@ impl App {
             }
         }
         assert_eq!(self.menu.running, 0);
+        // The open photo's edits too, before the test takes its folder away: the saver would go on trying to write them.
+        self.current.iter().for_each(|f| crate::saver::settle(f));
     }
 
     pub(super) fn undo_frames(&mut self, back: bool) {
@@ -2396,20 +2522,176 @@ mod tests {
     fn undo_in_develop_is_about_the_open_photo() {
         let (mut app, files, d) = roll("open", 3);
         app.current = Some(files[0].clone());
+        (app.history, app.steps) = (vec![Params::default()], vec![history::Step::opened()]);
+        app.params.exposure = 0.5;
+        app.commit();
         app.mark(files.clone(), Some(4), None, None);
         app.settle();
-        // The open photo has it on screen and in its history too.
+        // The open photo has it on screen, but not as one of its edits: Undo there is about those.
         assert_eq!((app.params.rating, app.history.len()), (4, 2));
         app.module = Module::Develop;
         assert!(app.step_for(true).is_none());
         app.undo(-1);
-        assert_eq!((app.params.rating, params_for(&files[1]).rating), (0, 4));
+        assert_eq!((app.params.exposure, app.params.rating, params_for(&files[1]).rating), (0.0, 4, 4));
         // A sync to the other frames is the last thing done: undo takes that back.
         app.sync_files(files[1..].to_vec(), |p| Params { exposure: 1.0, ..p.clone() });
         app.settle();
         assert_eq!(params_for(&files[2]).exposure, 1.0);
         app.undo_frames(true);
         assert_eq!((params_for(&files[2]).exposure, params_for(&files[2]).rating), (0.0, 4));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn what_was_undone_while_browsing_stays_undone_in_develop() {
+        let (mut app, files, d) = roll("undone", 2);
+        app.current = Some(files[0].clone());
+        (app.history, app.steps) = (vec![Params::default()], vec![history::Step::opened()]);
+        app.params.exposure = 0.5;
+        app.commit();
+        // Stars, and then a turn, given in the Library and taken back there.
+        app.mark(files[..1].to_vec(), Some(4), None, None);
+        app.settle();
+        assert_eq!((app.params.rating, params_for(&files[0]).rating), (4, 4));
+        app.undo_frames(true);
+        let turn = |app: &mut App| {
+            app.change("rotation", "Rotated", files[..1].to_vec(), |_, p| Params { rot90: 1, ..p.clone() });
+            app.settle();
+        };
+        turn(&mut app);
+        app.undo_frames(true);
+        assert_eq!((app.params.rating, app.params.rot90, app.params.exposure), (0, 0, 0.5));
+        app.undo(-1);
+        assert_eq!((app.params.rating, app.params.rot90, app.params.exposure), (0, 0, 0.0));
+        // Taken back in Develop already: the Library says so rather than claim to have done it.
+        app.undo(1);
+        turn(&mut app);
+        app.undo(-1);
+        app.undo_frames(true);
+        assert_eq!((app.status.as_str(), params_for(&files[0]).rot90), ("Already undone in Develop: rotation on 1 frame", 0));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn scan_acts_on_what_its_page_shows() {
+        let (mut app, files, d) = roll("scan-pages", 3);
+        (app.module, app.current) = (Module::Scan, Some(files[0].clone()));
+        app.scan.sel = vec![files[2].clone()];
+        app.scan.page = 0;
+        assert_eq!(app.targets(), files[..1]);
+        assert!(app.why(Cmd::Sync, &[]).is_none() && app.why(Cmd::Show(View::Before), &[]).is_some());
+        app.scan.page = 1;
+        assert!(app.why(Cmd::Show(View::Before), &[]).is_none());
+        // The roll sheet: the frames selected, never the open one behind it.
+        app.scan.page = 2;
+        assert_eq!(app.targets(), files[2..]);
+        assert!([Cmd::Flip(false), Cmd::Sync, Cmd::PastePrevious, Cmd::Snapshot, Cmd::Clipping].into_iter().all(|c| app.why(c, &files[2..]).is_some()));
+        // The scanner: no photo on screen.
+        app.scan.page = 3;
+        assert!(app.targets().is_empty());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn undo_in_develop_goes_on_past_an_edit_to_the_change_before_it() {
+        let (mut app, files, d) = roll("past-edit", 2);
+        (app.current, app.module) = (Some(files[0].clone()), Module::Develop);
+        (app.history, app.steps) = (vec![Params::default()], vec![history::Step::opened()]);
+        // Stars for a frame of the filmstrip, then an edit.
+        app.mark(vec![files[1].clone()], Some(4), None, None);
+        app.settle();
+        app.params.exposure = 0.5;
+        app.commit();
+        let mut go = |back: bool| {
+            app.undo_or_redo(back);
+            app.settle();
+            (app.params.exposure, params_for(&files[1]).rating)
+        };
+        assert_eq!([go(true), go(true), go(false), go(false)], [(0.0, 4), (0.0, 0), (0.0, 4), (0.5, 4)]);
+        // Undone before the edit: Redo is about the edit.
+        assert_eq!([go(true), go(true)], [(0.0, 4), (0.0, 0)]);
+        app.params.exposure = 1.0;
+        app.commit();
+        app.undo_or_redo(true);
+        app.undo_or_redo(false);
+        app.settle();
+        assert_eq!((app.params.exposure, params_for(&files[1]).rating), (1.0, 0));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_folder_opened_from_develop_shows_its_photos() {
+        // (Empty, so it isn't added to the folders opened lately.)
+        let (mut app, files, d) = roll("dropped", 1);
+        let empty = d.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        (app.current, app.module) = (Some(files[0].clone()), Module::Develop);
+        app.open_roll(&egui::Context::default(), &empty);
+        assert!(app.module == Module::Library && app.folder.as_ref() == Some(&empty));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn keys_typed_in_one_slow_frame_act_in_order() {
+        let (mut app, files, d) = roll("in-order", 2);
+        app.lib_sel = Some(files[0].clone());
+        app.mark(files[..1].to_vec(), Some(1), None, None);
+        let press = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+        let undo = || press(Key::Z, egui::Modifiers::CTRL | egui::Modifiers::COMMAND);
+        let events = vec![press(Key::A, egui::Modifiers::CTRL | egui::Modifiers::COMMAND), press(Key::Num3, egui::Modifiers::NONE), undo(), press(Key::Num4, egui::Modifiers::NONE), press(Key::P, egui::Modifiers::NONE), undo()];
+        let _ = egui::Context::default().run_ui(egui::RawInput { events, ..Default::default() }, |ui| app.shortcuts(ui.ctx()));
+        app.settle();
+        let got: Vec<_> = files.iter().map(|f| params_for(f)).map(|p| (p.rating, p.flag)).collect();
+        assert_eq!(got, [(4, 0), (4, 0)]);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn undo_passes_over_changes_to_another_roll() {
+        let (mut app, files, d) = roll("two-rolls", 4);
+        let (one, two) = (files[..2].to_vec(), files[2..].to_vec());
+        app.files = one.clone();
+        app.mark(vec![one[0].clone()], Some(1), None, None);
+        app.mark(vec![one[1].clone()], Some(2), None, None);
+        app.files = two.clone();
+        app.mark(vec![two[0].clone()], Some(3), None, None);
+        app.settle();
+        let stars = || files[..3].iter().map(|f| params_for(f).rating).collect::<Vec<_>>();
+        // Back at the first roll, with the change to the second not undone.
+        app.files = one;
+        app.undo_frames(true);
+        assert_eq!(stars(), [1, 0, 3]);
+        app.undo_frames(true);
+        assert_eq!(stars(), [0, 0, 3]);
+        assert!(app.step_for(true).is_none(), "the other roll's change is out of sight");
+        app.files = two;
+        app.undo_frames(true);
+        assert!(app.step_for(false).is_some());
+        app.undo_frames(false);
+        assert_eq!(stars(), [0, 0, 3]);
+        app.files = files[..2].to_vec();
+        app.undo_frames(false);
+        app.undo_frames(false);
+        assert_eq!(stars(), [1, 2, 3]);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn undo_of_a_rename_keeps_the_open_photo_and_the_undo_list() {
+        let (mut app, files, d) = roll("rename-undo", 2);
+        app.folder = Some(d.clone());
+        let new = d.join("b.jpg");
+        let moved = vec![(files[0].clone(), new.clone())];
+        crate::rename::apply(&moved).unwrap();
+        app.photos_renamed(&egui::Context::default(), &moved);
+        app.current = Some(new.clone());
+        app.mark(vec![new.clone()], Some(3), None, None);
+        app.settle();
+        app.run(&egui::Context::default(), Cmd::UndoRename, vec![]);
+        assert_eq!((app.current.as_ref(), app.status.as_str()), (Some(&files[0]), "The old names are back"));
+        assert_eq!((params_for(&files[0]).rating, crate::sidecar(&new).exists()), (3, false));
+        app.undo_frames(true);
+        assert_eq!((params_for(&files[0]).rating, crate::sidecar(&new).exists()), (0, false));
         let _ = std::fs::remove_dir_all(d);
     }
 
@@ -2421,6 +2703,12 @@ mod tests {
         assert_eq!(app.selection_with(&files[4]), files[4..]);
         assert_eq!(app.label(Cmd::PrintThese, &files[..3]), "Print 3 frames…");
         assert_eq!(app.label(Cmd::PrintThese, &files[4..]), "Print…");
+        // The key would print the whole roll, and rejects aren't printed.
+        assert_eq!(app.key_text(Cmd::PrintThese, &files[4..]), "");
+        assert_eq!(app.key_text(Cmd::PrintThese, &files[..3]), "Ctrl+Shift+E".replace("Ctrl+Shift", if cfg!(target_os = "macos") { "Shift+Cmd" } else { "Ctrl+Shift" }));
+        app.meta.insert(files[0].clone(), Meta { flag: -1, ..Default::default() });
+        assert_eq!(app.label(Cmd::PrintThese, &files[..3]), "Print 2 frames…");
+        assert!(app.why(Cmd::PrintThese, &files[..1]).is_some() && app.why(Cmd::PrintThese, &files[..2]).is_none());
         // What a filter hides isn't changed.
         app.lib_query = "a1".into();
         assert_eq!(app.selection(), files[1..2]);

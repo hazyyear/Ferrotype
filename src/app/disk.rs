@@ -116,8 +116,8 @@ fn photos_n(n: usize) -> String {
 }
 
 impl App {
-    /// Every frame: say what the saver has to say, and notice the window being left and returned to.
-    pub(super) fn disk_poll(&mut self, ctx: &egui::Context) {
+    /// Every frame: say what the saver has to say.
+    pub(super) fn disk_poll(&mut self) {
         for n in saver::news() {
             self.status = match n {
                 News::Refused(p, why) => format!("Edits not saved: {why} ({}). Ferrotype keeps them and tries again", name(&p)),
@@ -134,7 +134,11 @@ impl App {
                 }
             };
         }
-        let active = ctx.input(|i| i.focused);
+    }
+
+    /// Notice the window being left and returned to. Called from `App::logic`: minimised, the window draws no frames.
+    pub(super) fn window_left(&mut self, ctx: &egui::Context) {
+        let active = ctx.input(|i| i.raw.focused);
         let was = self.disk.active.replace(active);
         if was == Some(active) || was.is_none() {
             return;

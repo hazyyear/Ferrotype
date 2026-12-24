@@ -363,6 +363,7 @@ impl App {
         if self.history.get(self.hist_pos) == Some(&self.params) {
             return;
         }
+        self.drop_redo();
         // Straightening or a lens profile moves the photo: heal spots, filters and brush strokes go with it.
         if let (Some(prev), Some(ph)) = (self.history.get(self.hist_pos), &self.photo) {
             move_marks(prev, &mut self.params, ph.preview.width(), ph.preview.height());

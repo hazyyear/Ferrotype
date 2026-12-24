@@ -200,6 +200,11 @@ fn name_of(p: &Path) -> String {
     p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().to_string())
 }
 
+/// What a folder shown together with its folders is called.
+fn tree_name(dir: &Path) -> String {
+    format!("{} and its folders", name_of(dir))
+}
+
 /// The folders in `dir`, by name, without hidden ones.
 pub(super) fn folders_in(dir: &Path) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().filter(is_folder).map(|e| e.path()).collect();
@@ -343,21 +348,39 @@ impl App {
         }
     }
 
-    /// Show every photo in the folder's subfolders together, as a collection is shown.
+    /// The collection on screen is gone: back to the folder it was opened from.
+    pub(super) fn leave_collection(&mut self, ctx: &egui::Context) {
+        self.collection = None;
+        match self.lib.back.clone() {
+            Some(d) => self.open_path(ctx, &d),
+            None => self.show_files(ctx, vec![], None),
+        }
+    }
+
+    /// The folder has folders of photos in it. (Its rejects aren't part of the roll.)
+    pub(super) fn has_folders(&self) -> bool {
+        self.subdirs.iter().any(|d| !d.ends_with("_rejects"))
+    }
+
+    /// The folder whose photos are shown together with those in its folders, if that is what is on screen.
+    pub(super) fn tree_of(&self) -> Option<&PathBuf> {
+        self.lib.back.as_ref().filter(|d| self.collection.as_ref().is_some_and(|c| *c == tree_name(d)))
+    }
+
+    /// Show the folder's photos and every photo in its subfolders together, as a collection is shown.
     pub(super) fn open_tree(&mut self, ctx: &egui::Context) {
         let Some(dir) = self.folder.clone() else { return };
         self.status = format!("Looking through {}…", name_of(&dir));
         let (tx, ctx, gen_, mine) = (self.tx.clone(), ctx.clone(), self.thumb_gen.clone(), self.thumb_gen.load(Relaxed));
-        let subdirs = self.subdirs.clone();
+        let (subdirs, mut files) = (self.subdirs.clone(), self.files.clone());
         std::thread::spawn(move || {
-            let mut files = vec![];
             for d in subdirs.iter().filter(|d| !d.ends_with("_rejects")) {
                 if gen_.load(Relaxed) != mine {
                     return; // something else was opened meanwhile
                 }
                 files.extend(crate::photos_under(d).into_iter().map(|(_, p)| p));
             }
-            let _ = tx.send(Msg::Collection(format!("{} and its folders", name_of(&dir)), files));
+            let _ = tx.send(Msg::Collection(tree_name(&dir), files));
             ctx.request_repaint();
         });
     }
@@ -600,7 +623,7 @@ impl App {
     fn write_marks(&mut self, files: &[PathBuf], change: impl Fn(&Path, &mut Params) + Sync) -> Vec<(PathBuf, Params, Params)> {
         self.commit(); // an edit still being made comes first
         if self.batch_running() {
-            self.finish_jobs(); // or its older copy of these photos' settings would win
+            self.finish_batches(); // or its older copy of these photos' settings would win, and its undo step come after this one's
         }
         let open = self.current.clone().map(|c| (c, self.params.clone()));
         let results = side_by_side(files, |f| {
@@ -621,9 +644,7 @@ impl App {
                     self.meta.insert(f.clone(), Meta::of(&now));
                     // The open photo's settings in memory (and its whole history) must not write the old ones back.
                     if self.current.as_ref() == Some(f) {
-                        let (was, now) = (Marks::of(&was), Marks::of(&now));
-                        was.step(&now, &mut self.params);
-                        self.history.iter_mut().for_each(|h| was.step(&now, h));
+                        self.take_marks(&was, &now);
                     }
                     done.push((f.clone(), was, now));
                 }
@@ -634,6 +655,14 @@ impl App {
         }
         self.marks_saved(&done);
         done
+    }
+
+    /// The open photo's marks changed while browsing. They are the photo's, not one of its edits: its whole history
+    /// takes them, as it does when it is opened again (`start_history`), so Undo in Develop never brings old ones back.
+    pub(super) fn take_marks(&mut self, was: &Params, now: &Params) {
+        let (was, now) = (Marks::of(was), Marks::of(now));
+        was.step(&now, &mut self.params);
+        self.history.iter_mut().for_each(|h| was.step(&now, h));
     }
 
     /// These photos' saved settings changed (before, after): the info panel, the search and the keyword list follow.
@@ -805,7 +834,7 @@ impl App {
             egui::Image::new(t).corner_radius(4).paint_at(ui, fit_rect(t, r));
         }
         ui.add_space(6.0);
-        let heading = if several { format!("{} photos selected", files.len()) } else { name_of(&f) };
+        let heading = if several { format!("{} photos selected", files.len()) } else { menus::file_name(&f) };
         ui.add(egui::Label::new(RichText::new(heading).family(semi()).size(14.0)).truncate());
         if several {
             ui.label(RichText::new("Ratings, labels, keywords and captions go to all of them.").size(12.0).color(TEXT2));
@@ -982,7 +1011,7 @@ impl App {
         ui.add_space(20.0);
         ui.label(caps("Details"));
         if several {
-            ui.add(egui::Label::new(RichText::new(name_of(f)).size(12.0).color(TEXT2)).truncate());
+            ui.add(egui::Label::new(RichText::new(menus::file_name(f)).size(12.0).color(TEXT2)).truncate());
         }
         let none = Details::default();
         let d = self.info_shot.as_ref().filter(|(p, _)| *p == real).map_or(&none, |d| &d.1);
@@ -1095,13 +1124,14 @@ impl App {
                 if (hidden > 0 || all) && ui.add(egui::Button::new(RichText::new(if all { "Show fewer folders".to_string() } else { format!("Show {hidden} more folder{}", if hidden == 1 { "" } else { "s" }) }).size(12.0).color(TEXT2)).fill(Color32::TRANSPARENT).stroke(Stroke::NONE)).clicked() {
                     self.lib.all_folders = !all;
                 }
-                if !self.files.is_empty() && !self.subdirs.is_empty() && ui.add(egui::Button::new(RichText::new("Show photos in its folders too").size(12.0).color(TEXT2)).fill(Color32::TRANSPARENT).stroke(Stroke::NONE)).clicked() {
+                if !self.files.is_empty() && self.has_folders() && ui.add(egui::Button::new(RichText::new("Show photos in its folders too").size(12.0).color(TEXT2)).fill(Color32::TRANSPARENT).stroke(Stroke::NONE)).clicked() {
                     tree = true;
                 }
             }
         }
         ui.spacing_mut().item_spacing.y = 6.0;
         if let Some(d) = open {
+            self.status.clear(); // it was about the photos shown before
             self.open_path(ui.ctx(), &d);
         } else if tree {
             self.open_tree(ui.ctx());
@@ -1230,7 +1260,7 @@ impl App {
             };
             if let Some(dir) = self.folder.clone() {
                 head(ui, "No photos here");
-                let n = self.subdirs.len();
+                let n = self.subdirs.iter().filter(|d| !d.ends_with("_rejects")).count();
                 if n > 0 {
                     text(ui, &format!("{} has no photos of its own, but there {} inside. Open one on the left, or see all their photos together.", name_of(&dir), if n == 1 { "is a folder".to_string() } else { format!("are {n} folders") }));
                     ui.add_space(8.0);
@@ -1359,6 +1389,26 @@ mod tests {
         app.sort_now();
         assert_eq!(app.lib_sel, Some(files[2].clone()));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_folder_shown_with_its_folders_has_its_own_photos_too() {
+        let (mut app, files, d) = roll("tree", 2);
+        app.folder = Some(d.clone());
+        std::fs::create_dir_all(d.join("_rejects")).unwrap();
+        std::fs::write(d.join("_rejects/no.jpg"), b"").unwrap();
+        app.subdirs = vec![d.join("_rejects")];
+        assert!(!app.has_folders(), "the rejects aren't part of the roll");
+        std::fs::create_dir_all(d.join("day 2")).unwrap();
+        std::fs::write(d.join("day 2/b.jpg"), b"").unwrap();
+        app.subdirs.push(d.join("day 2"));
+        assert!(app.has_folders());
+        app.open_tree(&egui::Context::default());
+        let Ok(Msg::Collection(_, got)) = app.rx.recv_timeout(std::time::Duration::from_secs(10)) else { panic!("no photos came") };
+        assert_eq!(got, [files, vec![d.join("day 2/b.jpg")]].concat());
+        (app.lib.back, app.collection) = (Some(d.clone()), Some(tree_name(&d)));
+        assert_eq!(app.tree_of(), Some(&d));
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]

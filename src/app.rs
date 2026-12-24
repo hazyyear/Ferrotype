@@ -2820,12 +2820,22 @@ impl App {
         let label = label.map(|l| if has == l { 0 } else { l });
         let set = move |p: &Params| Params { rating: rating.unwrap_or(p.rating), flag: flag.unwrap_or(p.flag), label: label.unwrap_or(p.label), ..p.clone() };
         if open {
+            if self.browsing() {
+                self.commit(); // an edit still being made comes first
+            }
             let was = self.params.clone();
-            self.params = set(&was);
+            let now = set(&was);
             self.show_marks(f, rating, flag, label);
-            if self.params != was && (self.browsing() || self.module == Module::Scan) {
-                self.commit();
-                self.add_step(what, vec![(f.to_path_buf(), was, self.params.clone())]);
+            if now != was && self.browsing() {
+                self.take_marks(&was, &now);
+                self.save();
+                self.add_step(what, vec![(f.to_path_buf(), was, now)]);
+            } else if now != was {
+                self.params = now.clone();
+                if self.module == Module::Scan {
+                    self.commit();
+                    self.add_step(what, vec![(f.to_path_buf(), was, now)]);
+                }
             }
         } else if self.batch_running() {
             // After it, or its older copy of this frame's settings would win.
@@ -3065,7 +3075,7 @@ impl App {
                     open = Some(i);
                 }
                 self.frame_menu(&r, f, Place::Filmstrip);
-                r.on_hover_text_at_pointer(f.file_name().unwrap_or_default().to_string_lossy());
+                r.on_hover_text_at_pointer(menus::file_name(f));
             }
         });
         ui.data_mut(|d| d.insert_temp(id.with("x"), out.state.clamped_offset().x));
@@ -3417,7 +3427,7 @@ impl App {
         } else if self.module == Module::Library && self.lib_multi.len() >= 2 {
             self.in_shown_order(&self.lib_multi)
         } else {
-            self.lib_visible()
+            self.cull_listed().unwrap_or_else(|| self.lib_visible())
         };
         frames.retain(|f| self.meta.get(f).is_none_or(|m| m.flag >= 0));
         frames
@@ -3661,9 +3671,14 @@ impl App {
                             if in_open {
                                 ui.painter().hline(r.x_range(), r.bottom() + 2.0, Stroke::new(2.0, TEXT2));
                             }
-                            self.frame_menu(&resp, f, Place::Grid);
                             let in_multi = self.lib_multi.contains(f);
                             let sel = self.lib_sel.as_ref() == Some(f) || in_multi;
+                            // Among several selected, the one the panel on the right shows is inverted.
+                            let main = in_multi && self.lib_sel.as_ref() == Some(f);
+                            let text = RichText::new(menus::file_name(f)).size(12.0).color(if main { INK } else if sel { TEXT } else { LABEL });
+                            // The name is part of the frame. As text to select, Shift and the arrows marked its letters.
+                            let resp = resp.union(ui.add(egui::Label::new(if main { text.background_color(BONE) } else { text }).truncate().selectable(false).sense(Sense::CLICK)));
+                            self.frame_menu(&resp, f, Place::Grid);
                             if sel {
                                 // 3 px beyond the picture is what the scroll area lets through at its edges.
                                 ui.painter().rect_stroke(r.expand(1.0), 7.0, Stroke::new(2.0, ACCENT), egui::StrokeKind::Outside);
@@ -3679,14 +3694,6 @@ impl App {
                             if resp.secondary_clicked() {
                                 right = Some(f.clone());
                             }
-                            let name = match load::copy_of(f) {
-                                Some(o) => format!("{} · {}", o.file_name().unwrap_or_default().to_string_lossy(), f.extension().unwrap_or_default().to_string_lossy().replace("copy", "copy ")),
-                                None => f.file_name().unwrap_or_default().to_string_lossy().to_string(),
-                            };
-                            // Among several selected, the one the panel on the right shows is inverted.
-                            let main = in_multi && self.lib_sel.as_ref() == Some(f);
-                            let text = RichText::new(name).size(12.0).color(if main { INK } else if sel { TEXT } else { LABEL });
-                            ui.add(egui::Label::new(if main { text.background_color(BONE) } else { text }).truncate());
                         });
                     }
                 });
@@ -5418,6 +5425,10 @@ impl eframe::App for App {
         crate::saver::at_exit();
     }
 
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.window_left(ctx);
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.prefs.fit_scale(&ctx);
@@ -5425,7 +5436,7 @@ impl eframe::App for App {
         self.scan_poll(&ctx);
         self.watch_folder(&ctx);
         self.watch_edits(&ctx);
-        self.disk_poll(&ctx);
+        self.disk_poll();
         self.canvas_keys(&ctx);
         self.shortcuts(&ctx);
         if self.module != self.shown_module {
@@ -5447,7 +5458,11 @@ impl eframe::App for App {
             self.thumb_due = false;
         }
         if let Some(f) = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf())) {
-            self.open_path(&ctx, &f);
+            // A dialog is about the roll behind it: with another one there, its button moved that one's rejects.
+            // A photo opens where you are; a folder is a new roll.
+            if ctx.memory(|m| m.top_modal_layer().is_some()) {
+                self.status = "Close the open dialog first, then drop it again".into();
+            } else if load::is_supported(&f) && f.is_file() { self.open_path(&ctx, &f) } else { self.open_roll(&ctx, &f) }
         }
         let side = |fill| egui::Frame::new().fill(fill).stroke(Stroke::new(1.0, BORDER));
         let pad = |fill, x: i8, y: i8| egui::Frame::new().fill(fill).inner_margin(egui::Margin::symmetric(x, y));
@@ -5465,8 +5480,11 @@ impl eframe::App for App {
             Module::Scan => self.scan_module(ui),
             Module::Library => {
                 if panels { egui::Panel::left("lib_left").exact_size(260.0).resizable(false).frame(pad(PANEL, 12, 16)).show(ui, |ui| self.library_left(ui)); }
-                if panels { egui::Panel::right("lib_right").exact_size(320.0).resizable(false).frame(pad(PANEL, 16, 16)).show(ui, |ui| {
+                // The scroll bar has the panel's margin to itself: over the text it hid the ends of the values.
+                let margin = egui::Margin { left: 16, right: 2, top: 16, bottom: 16 };
+                if panels { egui::Panel::right("lib_right").exact_size(320.0).resizable(false).frame(egui::Frame::new().fill(PANEL).inner_margin(margin)).show(ui, |ui| {
                     egui::ScrollArea::vertical().id_salt("lib_info").auto_shrink([false, false]).show(ui, |ui| {
+                        ui.set_max_width(ui.available_width() - 14.0);
                         self.library_info(ui);
                         self.roll_panel(ui);
                     });

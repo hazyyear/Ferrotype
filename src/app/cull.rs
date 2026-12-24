@@ -274,6 +274,11 @@ impl App {
 
     // ---------- going through the frames ----------
 
+    /// The frames of the list chosen in Cull (unrated, picks or rejects), when that is the one on screen.
+    pub(super) fn cull_listed(&self) -> Option<Vec<PathBuf>> {
+        (self.module == Module::Cull && self.cull.only > 0).then(|| self.cull.frames.to_vec())
+    }
+
     /// Work out the frames Cull goes through and the one it is on, before its panel, strip and picture are drawn.
     fn cull_frames(&mut self) {
         let generation = self.thumb_gen.load(std::sync::atomic::Ordering::Relaxed);
@@ -380,18 +385,22 @@ impl App {
         }
     }
 
-    /// Marks and steps, one press at a time and in the order they were typed. Culling fast, several land in one frame:
-    /// taken all at once, a second press was lost and "next, pick" picked the frame before it.
+    /// Marks, steps and undo, one press at a time and in the order they were typed. Culling fast, several land in one
+    /// frame: taken all at once, a second press was lost and "next, pick" picked the frame before it.
     fn cull_typed(&mut self, ctx: &egui::Context) {
         let map: Vec<((Key, bool), &str)> = keys::ACTIONS.iter().filter(|a| matches!(a.0, "next" | "prev") || mark_of(a.0).is_some()).filter_map(|a| Some((self.key_of(a.0)?, a.0))).collect();
         let mut typed = vec![];
         ctx.input_mut(|i| i.events.retain(|e| {
             let egui::Event::Key { key, pressed: true, modifiers: m, .. } = e else { return true };
-            let hit = if m.command || m.alt { None } else { map.iter().find(|a| a.0 == (*key, m.shift)) };
-            typed.extend(hit.map(|a| a.1));
+            let hit = if m.command || m.alt { menus::undo_key(*key, m) } else { map.iter().find(|a| a.0 == (*key, m.shift)).map(|a| a.1) };
+            typed.extend(hit);
             hit.is_none()
         }));
         for id in typed {
+            if matches!(id, "undo" | "redo") {
+                self.undo_or_redo(id == "undo");
+                continue;
+            }
             match mark_of(id) {
                 Some((rating, flag, label)) => {
                     if let Some(f) = self.lib_sel.clone().filter(|_| !self.cull.frames.is_empty()) {
@@ -643,7 +652,9 @@ impl App {
             return None;
         }
         let (n, below) = (scored.len(), scored.iter().filter(|s| **s < v).count());
-        Some(if below + 1 == n { format!("Sharpest of the {n} shown") } else if below == 0 { format!("{} of the {n} shown", if scored.iter().any(|s| *s > v) { "Softest" } else { "As sharp as the rest" }) } else { format!("Sharper than {}% of the {n} shown", below * 100 / (n - 1)) })
+        // Frames are measured as they are reached.
+        let of = if n == self.cull.frames.len() { format!("of the {n} shown") } else { format!("of {n} measured") };
+        Some(if below + 1 == n { format!("Sharpest {of}") } else if below == 0 { format!("{} {of}", if scored.iter().any(|s| *s > v) { "Softest" } else { "As sharp as the rest" }) } else { format!("Sharper than {}% {of}", below * 100 / (n - 1)) })
     }
 
     // ---------- the view ----------
@@ -715,7 +726,7 @@ impl App {
         for (k, f) in shown.iter().enumerate() {
             let Some((r, _)) = place(k, eye) else {
                 if self.cull.failed.contains(f) {
-                    let name = f.file_name().unwrap_or_default().to_string_lossy();
+                    let name = menus::file_name(f);
                     ui.put(panes[k], egui::Label::new(RichText::new(format!("Can't open {name}")).color(TEXT2)));
                 } else {
                     ui.put(panes[k], egui::Spinner::new());
@@ -854,7 +865,7 @@ impl App {
             let t = p.text(pos2(x, y), Align2::RIGHT_CENTER, format!("{} of {}", i + 1, frames.len()), FontId::monospace(11.5), TEXT2);
             x = t.left() - 14.0;
         }
-        let mut name = egui::text::LayoutJob::simple_singleline(f.file_name().unwrap_or_default().to_string_lossy().to_string(), FontId::proportional(12.5), if m.flag < 0 { TEXT3 } else { TEXT });
+        let mut name = egui::text::LayoutJob::simple_singleline(menus::file_name(f), FontId::proportional(12.5), if m.flag < 0 { TEXT3 } else { TEXT });
         name.wrap = egui::text::TextWrapping::truncate_at_width((x - left).max(40.0));
         let name = p.layout_job(name);
         let end = left + name.size().x;
@@ -883,7 +894,7 @@ impl App {
         }
         let stars = text.chars().filter(|c| *c == '★').count();
         if !here {
-            let name = about.and_then(|a| a.file_name()).unwrap_or_default().to_string_lossy();
+            let name = about.map(|a| menus::file_name(a)).unwrap_or_default();
             let what = if stars > 0 { format!("{stars} star{}", if stars == 1 { "" } else { "s" }) } else { text.clone() };
             badge(ui.painter(), r.min, false, &format!("{name}: {what}"));
             ui.ctx().request_repaint_after(std::time::Duration::from_secs_f32(1.41 - age));
@@ -917,7 +928,7 @@ impl App {
                 1 => ("Nothing left to rate", "Every frame has stars or a flag.".into()),
                 2 => ("No picks yet", format!("Press {} on a frame to pick it.", keys::display(self.keymap.key("pick")))),
                 3 => ("No rejects", format!("Press {} on a frame to reject it.", keys::display(self.keymap.key("reject")))),
-                _ => ("No frames to cull", "The Library's filters hide every frame. Change them there.".into()),
+                _ => ("No frames to cull", if self.filters_on() { "The Library's filters hide every frame. Change them there.".into() } else { "The Library's search hides every frame. Change it there.".into() }),
             }
         };
         let mut all = false;
@@ -970,7 +981,7 @@ impl App {
                 });
                 if rejected > 0 && self.folder.is_some() {
                     ui.add_space(8.0);
-                    away = ui.add(egui::Button::new(format!("Move {rejected} reject{} to _rejects", if rejected == 1 { "" } else { "s" })).min_size(vec2(0.0, 32.0)))
+                    away = ui.add(egui::Button::new(format!("Move {rejected} reject{} to _rejects…", if rejected == 1 { "" } else { "s" })).min_size(vec2(0.0, 32.0)))
                         .on_hover_text("Moves the rejected files and their settings into a _rejects folder next to this roll. Nothing is deleted").clicked();
                 }
                 ui.add_space(12.0);
@@ -982,7 +993,7 @@ impl App {
             self.lib_sel = self.files.first().cloned();
         }
         if away {
-            self.move_rejects(ui.ctx());
+            self.choose(menus::Cmd::MoveRejects);
         }
         if first {
             self.cull.end = false;
@@ -1101,7 +1112,9 @@ impl App {
             self.cull.show_only(self.cull.only);
         }
         if self.cull.hidden > 0 {
-            ui.label(RichText::new(format!("The Library's filters hide {} more", self.cull.hidden)).size(11.0).color(TEXT3));
+            let n = self.cull.hidden;
+            let why = if self.filters_on() { format!("The Library's filters hide {n} more") } else if !self.lib_query.trim().is_empty() { format!("The Library's search hides {n} more") } else { format!("{n} more in closed stacks") };
+            ui.label(RichText::new(why).size(11.0).color(TEXT3));
         }
         ui.add_space(14.0);
     }
@@ -1221,8 +1234,8 @@ impl App {
             ui.label(caps("Files"));
             ui.label(RichText::new(format!("Moves {rejects} rejected file{} and their settings into a _rejects folder next to this roll. Nothing is deleted.", if rejects == 1 { "" } else { "s" })).size(11.0).color(TEXT3));
             ui.add_space(4.0);
-            if ui.add(egui::Button::new(format!("Move {rejects} reject{} to _rejects", if rejects == 1 { "" } else { "s" })).min_size(vec2(ui.available_width(), 32.0))).clicked() {
-                self.move_rejects(ui.ctx());
+            if ui.add(egui::Button::new(format!("Move {rejects} reject{} to _rejects…", if rejects == 1 { "" } else { "s" })).min_size(vec2(ui.available_width(), 32.0))).clicked() {
+                self.choose(menus::Cmd::MoveRejects);
             }
         }
     }
@@ -1240,6 +1253,38 @@ mod tests {
         assert_eq!(step_over(5, 4, 1, |_| false), None);
         assert_eq!(step_over(5, 0, -1, |_| false), None);
         assert_eq!(step_over(5, 4, -1, |j| j == 3), Some(2));
+    }
+
+    #[test]
+    fn undo_keeps_its_place_among_the_keys_typed() {
+        let d = std::env::temp_dir().join(format!("ferrotype-cull-order-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let files: Vec<PathBuf> = (0..2).map(|i| d.join(format!("a{i}.jpg"))).collect();
+        files.iter().for_each(|f| std::fs::write(f, b"").unwrap());
+        let mut app = App::new();
+        (app.files, app.lib_sel, app.module) = (files.clone(), Some(files[0].clone()), Module::Cull);
+        app.cull.frames = Arc::new(files.clone());
+        // Reject, no: pick, and the next one. All in one slow frame.
+        let press = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+        let events = vec![press(Key::X, Modifiers::NONE), press(Key::Z, Modifiers::CTRL | Modifiers::COMMAND), press(Key::P, Modifiers::NONE), press(Key::ArrowRight, Modifiers::NONE)];
+        let _ = egui::Context::default().run_ui(egui::RawInput { events, ..Default::default() }, |ui| app.cull_typed(ui.ctx()));
+        app.settle();
+        assert_eq!((params_for(&files[0]).flag, app.lib_sel.as_ref()), (1, Some(&files[1])));
+        // On and on, faster than the files are written: each undo is for the mark before it, and the screen says what
+        // the files do. (The marks of these frames, without a file, aren't known.)
+        let more: Vec<PathBuf> = (2..8).map(|i| d.join(format!("a{i}.jpg"))).collect();
+        more.iter().for_each(|f| std::fs::write(f, b"").unwrap());
+        app.files.extend(more.clone());
+        app.cull.frames = Arc::new(app.files.clone());
+        app.lib_sel = Some(more[0].clone());
+        let events: Vec<_> = more.iter().flat_map(|_| [press(Key::X, Modifiers::NONE), press(Key::Num3, Modifiers::NONE), press(Key::Z, Modifiers::CTRL | Modifiers::COMMAND), press(Key::ArrowRight, Modifiers::NONE)]).collect();
+        let _ = egui::Context::default().run_ui(egui::RawInput { events, ..Default::default() }, |ui| app.cull_typed(ui.ctx()));
+        app.settle();
+        for f in &more {
+            let (p, m) = (params_for(f), app.meta[f]);
+            assert_eq!((p.flag, p.rating, m.flag, m.rating), (-1, 0, -1, 0));
+        }
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]
