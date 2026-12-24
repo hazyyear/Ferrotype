@@ -1150,6 +1150,7 @@ impl App {
                 if r.is_ok() {
                     // The undo steps know the frames by the names just taken back.
                     (self.menu.steps, self.menu.step_at) = (vec![], 0);
+                    self.collections = crate::library::load();
                     self.current = None;
                     self.photo = None;
                     self.open_path(ctx, &d);
@@ -1620,9 +1621,11 @@ impl App {
         }
     }
 
-    /// Files were renamed: undo finds them under their new names.
-    pub(super) fn steps_moved(&mut self, moved: &[(PathBuf, PathBuf)]) {
-        for (f, ..) in self.menu.steps.iter_mut().flat_map(|s| &mut s.photos) {
+    /// Files were renamed: the undo steps and the collections find them under their new names. (The collections file
+    /// was updated with the rename; the list in memory wasn't, and its next save put the old names back.)
+    pub(super) fn names_moved(&mut self, moved: &[(PathBuf, PathBuf)]) {
+        let steps = self.menu.steps.iter_mut().flat_map(|s| &mut s.photos).map(|p| &mut p.0);
+        for f in steps.chain(self.collections.iter_mut().flat_map(|c| &mut c.files)) {
             if let Some(new) = crate::rename::moved_to(moved, f) {
                 *f = new;
             }
@@ -1854,12 +1857,35 @@ impl App {
         // Esc while waiting for a key cancels the binding, not the dialog.
         let binding = self.binding.is_some();
         let open = dialog(ctx, "keys", "Keyboard shortcuts", 980.0, |ui| {
+            // One size whatever the search leaves, so the field stays where you are typing.
+            ui.set_min_height((ctx.content_rect().height() - 140.0).min(740.0));
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.keys_query).hint_text("Find a shortcut or a key").desired_width(240.0));
-                let note = if self.menu.keys_note.is_empty() { "Click a key to change it: then press the new one, Backspace for none, or Esc to leave it." } else { &self.menu.keys_note };
-                ui.add(egui::Label::new(RichText::new(note).size(11.5).color(if self.menu.keys_note.is_empty() { TEXT2 } else { TEXT })).wrap());
+                ui.add(egui::TextEdit::singleline(&mut self.keys_query).hint_text("Find a shortcut or a key").desired_width(220.0));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if let Some(before) = self.menu.keys_before.take() {
+                        // A reset is one click, so taking it back is too.
+                        if ui.button("Put my keys back").clicked() {
+                            self.keymap = before;
+                            self.menu.keys_note = "Your keys are back.".into();
+                            self.save_keys();
+                        } else {
+                            self.menu.keys_before = Some(before);
+                        }
+                    } else if ui.add_enabled(!self.keymap.is_default(), egui::Button::new("Reset to defaults")).on_disabled_hover_text("Every key is as it came").clicked() {
+                        self.menu.keys_before = Some(std::mem::replace(&mut self.keymap, Keymap::defaults()));
+                        self.menu.keys_note = "Every key is back to its default.".into();
+                        self.binding = None;
+                        self.save_keys();
+                    }
+                    let note = if self.menu.keys_note.is_empty() { "Click a key to change it: then press the new one, Backspace for none, or Esc to leave it." } else { &self.menu.keys_note };
+                    let note = egui::Label::new(RichText::new(note).size(11.5).color(if self.menu.keys_note.is_empty() { TEXT2 } else { TEXT })).truncate();
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add_space(6.0);
+                        ui.add(note);
+                    });
+                });
             });
-            ui.add_space(6.0);
+            ui.add_space(8.0);
             let q = self.keys_query.trim().to_lowercase();
             let fits = |name: &str, key: &str| q.is_empty() || name.to_lowercase().contains(&q) || key.to_lowercase() == q || (q.len() > 1 && key.to_lowercase().contains(&q));
             // Each group, the column it is in, and its rows: (name, key, id when it can be changed).
@@ -1892,10 +1918,12 @@ impl App {
                 ui.label(RichText::new("No shortcut matches that.").color(TEXT3));
             }
             // Three columns, so the whole list can be taken in at a glance.
+            ui.spacing_mut().item_spacing.x = 32.0;
             ui.columns(3, |cols| {
                 for (g, col, rows) in groups.iter().filter(|g| !g.2.is_empty()) {
                     let ui = &mut cols[*col];
                     ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.spacing_mut().button_padding = vec2(4.0, 0.0);
                     ui.label(caps(g));
                     ui.add_space(4.0);
                     for (name, key, id) in rows {
@@ -1918,27 +1946,11 @@ impl App {
                     ui.add_space(14.0);
                 }
             });
-            ui.horizontal(|ui| {
-                if let Some(before) = self.menu.keys_before.take() {
-                    // A reset is one click, so taking it back is too.
-                    if ui.button("Put my keys back").clicked() {
-                        self.keymap = before;
-                        self.menu.keys_note = "Your keys are back.".into();
-                        self.save_keys();
-                    } else {
-                        self.menu.keys_before = Some(before);
-                    }
-                } else if ui.add_enabled(!self.keymap.is_default(), egui::Button::new("Reset to defaults")).on_disabled_hover_text("Every key is as it came").clicked() {
-                    self.menu.keys_before = Some(std::mem::replace(&mut self.keymap, Keymap::defaults()));
-                    self.menu.keys_note = "Every key is back to its default.".into();
-                    self.binding = None;
-                    self.save_keys();
-                }
-            });
         });
         if !open && !(binding && ctx.input(|i| i.key_pressed(Key::Escape))) {
             self.keys_open = false;
             self.binding = None;
+            self.keys_query.clear();
             self.menu.keys_note.clear();
             self.menu.keys_before = None;
         }
@@ -2200,6 +2212,23 @@ mod tests {
         // What a filter hides isn't changed.
         app.lib_query = "a1".into();
         assert_eq!(app.selection(), files[1..2]);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_rename_is_followed_by_undo_and_by_collections() {
+        let (mut app, files, d) = roll("renamed", 2);
+        app.collections = vec![crate::library::Collection { name: "Trip".into(), files: files.clone(), ..Default::default() }];
+        app.mark(files.clone(), Some(3), None, None);
+        settle(&mut app);
+        let new = d.join("b.jpg");
+        std::fs::rename(&files[0], &new).unwrap();
+        std::fs::rename(crate::sidecar(&files[0]), crate::sidecar(&new)).unwrap();
+        app.names_moved(&[(files[0].clone(), new.clone())]);
+        assert_eq!(app.collections[0].files, [new.clone(), files[1].clone()]);
+        undo(&mut app, true);
+        assert_eq!((params_for(&new).rating, params_for(&files[1]).rating), (0, 0));
+        assert!(!crate::sidecar(&files[0]).exists());
         let _ = std::fs::remove_dir_all(d);
     }
 

@@ -54,14 +54,14 @@ pub const GROUPS: &[(&str, &str)] = &[("rate0", "Rate and flag"), ("next", "Move
 
 /// What the mouse and a few keys do inside a view, for the shortcuts dialog: (what you do, what happens).
 pub const GESTURES: &[(&str, &str)] = &[
-    ("Esc", "Leave a picker, a tool, then 1:1 zoom"),
+    ("Esc", "Step out of a tool, the zoom or hidden panels"),
     ("Enter", "Finish a crop"),
     ("Right-click", "What you can do with a frame"),
     ("Hold on the photo", "Show before"),
     ("Double-click a slider", "Back to its default"),
     ("Shift+drag a slider", "Fine steps"),
     ("Click a slider's value", "Type a value"),
-    ("Ctrl/Cmd-click", "Add or remove a frame"),
+    (if cfg!(target_os = "macos") { "⌘-click" } else { "Ctrl-click" }, "Add or remove a frame"),
     ("Shift-click", "Select up to this frame"),
 ];
 

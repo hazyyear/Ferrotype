@@ -1758,12 +1758,14 @@ impl App {
                         let map = |p: &mut Option<PathBuf>| if let Some(new) = p.as_deref().and_then(|c| crate::rename::moved_to(&moved, c)) { *p = Some(new) };
                         map(&mut self.current);
                         map(&mut self.lib_sel);
-                        self.steps_moved(&moved);
+                        self.names_moved(&moved);
                         self.lib_multi.clear();
                         // The roll notes on disk now use the new frame names: read them again.
                         self.roll_dir = None;
                         if let Some(d) = self.folder.clone() {
                             self.open_path(ctx, &d);
+                        } else if let Some(i) = self.collections.iter().position(|c| Some(&c.name) == self.collection.as_ref()) {
+                            self.open_collection(i);
                         }
                     }
                     Err(e) => self.status = format!("Rename failed: {e}"),
