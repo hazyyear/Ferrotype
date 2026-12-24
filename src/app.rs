@@ -11,6 +11,8 @@ mod film_view;
 mod history;
 mod masks;
 mod menus;
+mod organise;
+mod organise_dialogs;
 mod print;
 mod roll_apply;
 mod scan_view;
@@ -20,6 +22,7 @@ mod settings;
 mod strip_boxes;
 use canvas::{Zoom, drag_crop, marked, proofed, turn_between};
 use masks::{Draw, MaskUi};
+use organise_dialogs::{GeoDlg, ImportDlg};
 use curve::{CURVE_HELP, ZONES, curve_channels, curve_editor, grading_wheels};
 use develop_left::{dots_menu, one_line};
 use history::{keep_own, move_marks};
@@ -180,6 +183,8 @@ enum Msg {
     Away(Box<disk::Away>),
     /// A change to several frames' saved settings finished.
     Synced(Box<menus::Batch>),
+    /// Something read for the Library (see `organise`).
+    Lib(organise::LibMsg),
 }
 
 /// A drag with the heal tool: painting a new stroke, moving a spot's source (with the grab offset), moving the spot
@@ -201,22 +206,13 @@ enum CropGrab {
     Turn,
 }
 
-/// The batch rename window: which photos, the pattern, and a preview of the first few new names.
+/// The batch rename window: which photos, the pattern, and the new names it makes.
 struct RenameDlg {
     files: Vec<PathBuf>,
     pattern: String,
     roll: String,
     preview: Vec<(String, String)>,
-    previewed: (String, String),
-}
-
-/// The geotag window: a GPX track, the photos to place (with their camera-clock capture times) and the camera
-/// clock's offset from UTC in minutes.
-struct GeoDlg {
-    name: String,
-    track: Vec<crate::geotag::Point>,
-    files: Vec<(PathBuf, Option<i64>)>,
-    offset: i32,
+    previewed: organise_dialogs::Naming,
 }
 
 /// A photo read on the loader thread, with its preview sizes already made, so opening doesn't stall the UI.
@@ -450,14 +446,14 @@ pub struct App {
     open_error: Option<String>,
     /// Edited / film scan / rating / flag of each photo with a sidecar. Read once per folder, not every frame.
     meta: std::collections::HashMap<PathBuf, Meta>,
-    /// 0 all, 1 = 1 star or more, 2 = 3 stars or more, 3 = picks only. Rejects are hidden except under "All".
+    /// Only photos with this many stars or more (0 all). Rejects are hidden while it is on.
     lib_rating: usize,
     subdirs: Vec<PathBuf>,
     thumb_size: f32,
     lib_sel: Option<PathBuf>,
     lib_query: String,
     lib_filter: [bool; 4], // RAW, JPEG, TIFF, Other
-    /// Library status filter: 0 all, 1 edited, 2 film scans, 3 rejects.
+    /// Library status filter: 0 all, 1 edited, 2 film scans, 3 rejects, 4 picks, 5 neither rated nor flagged.
     lib_status: usize,
     /// Library: show bursts and duplicates as one thumbnail. `bursts` are the groups found for `bursts_key`
     /// (folder generation, photo count), `burst_open` the groups shown expanded (by their first photo).
@@ -506,8 +502,8 @@ pub struct App {
     picking_greys: bool,
     status: String,
     presets: Vec<crate::presets::Preset>,
-    /// The Library panel's camera details: the photo they are for, read once when it is selected.
-    info_shot: Option<(PathBuf, Option<crate::lens::Shot>)>,
+    /// The Library panel's camera and file details: the photo they are for, read once when it is selected.
+    info_shot: Option<(PathBuf, organise::Details)>,
     /// The first this many presets are built in; the rest are the user's.
     builtin_presets: usize,
     preset_tex: Vec<TextureHandle>,
@@ -666,6 +662,8 @@ pub struct App {
     /// The healing spot under the pointer, and whether the circles are hidden.
     spot_over: Option<usize>,
     marks_hidden: bool,
+    /// The Library's order, selection, info panel and undo (see `organise`).
+    lib: organise::Lib,
 }
 
 pub fn run(start: Option<PathBuf>) -> eframe::Result {
@@ -690,6 +688,7 @@ pub fn run(start: Option<PathBuf>) -> eframe::Result {
         if !app.colour.printer.is_empty() {
             app.load_printer();
         }
+        app.restore_library(&cc.egui_ctx, start.is_none());
         if let Some(p) = start {
             app.open_path(&cc.egui_ctx, &p);
         }
@@ -872,11 +871,15 @@ fn cover_uv(tex: &TextureHandle, aspect: f32) -> Rect {
     }
 }
 
-/// Rendered thumbnails are kept in the user cache folder, keyed by the photo and its edits, so reopening a folder is instant.
-fn thumb_cache(f: &Path) -> Option<PathBuf> {
-    let modified = |p: &Path| std::fs::metadata(p).ok().and_then(|m| m.modified().ok());
+/// Rendered thumbnails are kept in the user cache folder, keyed by the photo and its edits (`params`), so reopening a
+/// folder is instant. Ratings, keywords and the like don't show in the picture, so they don't count: a folder just
+/// culled used to make every thumbnail again.
+fn thumb_cache(f: &Path, params: &Option<Params>) -> Option<PathBuf> {
+    let modified = std::fs::metadata(load::copy_of(f).as_deref().unwrap_or(f)).ok().and_then(|m| m.modified().ok());
+    let edits = params.as_ref().map(|p| Params { rating: 0, flag: 0, label: 0, keywords: vec![], title: String::new(), caption: String::new(), gps: None, snapshots: vec![], ..p.clone() })
+        .filter(|p| *p != Params::for_file(f)).map(|p| serde_json::to_string(&p).unwrap_or_default());
     // `v2`: embedded colour profiles are read since; older thumbnails of tagged JPEGs (Display P3) are stale.
-    let mut key = format!("v2|{}|{:?}|{:?}", f.display(), modified(load::copy_of(f).as_deref().unwrap_or(f)), modified(&crate::sidecar(f)));
+    let mut key = format!("v2|{}|{modified:?}|{}", f.display(), edits.unwrap_or("None".into()));
     // TIFF scans: read through their colour profile, and the roll can say its untagged scans are linear.
     if f.to_string_lossy().to_ascii_lowercase().contains(".tif") {
         let data = f.parent().and_then(crate::roll::read).map(|r| r.scan_data).unwrap_or_default();
@@ -1023,6 +1026,7 @@ impl App {
             steps: vec![history::Step::opened()], step_name: None, step_at: std::time::Instant::now(), nudge: false, past: vec![], applied: None, peek: Default::default(), left: Default::default(), sections,
             grade_zone: 0, sync_all: false,
             canvas_at: (Rect::NOTHING, Rect::NOTHING), canvas_fit: 1.0, wipe_grab: false, before_busy: false, clip_ends: [true; 2], clipped: [0.0; 2], crop_was: None, crop_keep: None, spot_over: None, marks_hidden: false,
+            lib: Default::default(),
         }
     }
 
@@ -1031,14 +1035,20 @@ impl App {
     fn open_path(&mut self, ctx: &egui::Context, path: &Path) {
         // `ferrotype photo.jpg` has an empty parent: that means the current folder.
         let (dir, file) = if path.is_dir() { (path.to_path_buf(), None) } else { (path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf(), Some(path.to_path_buf())) };
-        let entries: Vec<PathBuf> = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path()).collect();
+        let listing = match std::fs::read_dir(&dir) {
+            Ok(d) => d,
+            // Gone, or not allowed: stay where we are and say so, rather than show it as an empty folder.
+            Err(e) => {
+                self.status = format!("Could not open {}: {e}", dir.display());
+                return;
+            }
+        };
+        let entries: Vec<std::fs::DirEntry> = listing.flatten().collect();
+        self.subdirs = entries.iter().filter(|e| organise::is_folder(e)).map(|e| e.path()).collect();
+        self.subdirs.sort_by(|a, b| crate::library::natural(&a.to_string_lossy(), &b.to_string_lossy()));
+        let entries: Vec<PathBuf> = entries.into_iter().map(|e| e.path()).collect();
         let files = crate::photos_in(&entries);
-        self.subdirs = entries.into_iter().filter(|p| p.is_dir() && !p.file_name().unwrap_or_default().to_string_lossy().starts_with('.')).collect();
-        self.subdirs.sort();
         self.collection = None;
-        if !files.is_empty() {
-            self.remember_roll(&dir);
-        }
         // Ratings and edit marks arrive with each thumbnail: reading every sidecar here froze the window on cloud folders.
         self.meta.clear();
         self.cull.failed.clear();
@@ -1047,28 +1057,47 @@ impl App {
         self.edit_watch.retain(|(f, _)| f.parent() == Some(dir.as_path()));
         self.show_files(ctx, files, Some(dir));
         if let Some(f) = file {
-            self.select(ctx, f);
+            if load::is_supported(&f) {
+                self.select(ctx, f);
+            } else {
+                self.status = format!("{} can't be opened: it isn't a photo. This is the folder it is in", f.file_name().unwrap_or_default().to_string_lossy());
+            }
         }
     }
 
-    /// Show these photos in the Library: a folder's (with `dir`), or a collection's (from anywhere).
+    /// Show these photos in the Library: a folder's (with `dir`), or a collection's (from anywhere). Showing the
+    /// same folder again (after a merge, a rename, an import) keeps the selection and the place in the grid.
     fn show_files(&mut self, ctx: &egui::Context, files: Vec<PathBuf>, dir: Option<PathBuf>) {
+        self.flush_info();
         if dir.is_none() {
             self.subdirs.clear();
             self.meta.clear();
         }
+        let same = dir.is_some() && dir == self.folder;
         self.folder = dir;
         self.files = files.clone();
-        self.thumbs.clear();
+        if same {
+            let here: std::collections::HashSet<&PathBuf> = files.iter().collect();
+            self.thumbs.retain(|f, _| here.contains(f));
+            self.lib_multi.retain(|f| here.contains(f));
+        } else {
+            self.thumbs.clear();
+            self.lib_multi.clear();
+        }
         self.thumb_used.borrow_mut().clear();
         self.thumb_pending.clear();
         self.thumb_ready.clear();
-        self.lib_sel = files.first().cloned();
-        self.lib_multi.clear();
+        self.lib.fresh = !same || self.lib_sel.as_ref().is_none_or(|s| !files.contains(s));
+        if self.lib.fresh {
+            self.lib_sel = files.first().cloned();
+        }
         self.search.clear();
         use std::sync::atomic::Ordering::Relaxed;
         let gen_now = self.thumb_gen.fetch_add(1, Relaxed) + 1;
-        self.spawn_thumbs(ctx, files, gen_now);
+        let dir = self.folder.clone();
+        self.library_opened(ctx, dir.as_deref(), same);
+        self.keep_sorted(ctx);
+        self.spawn_thumbs(ctx, self.files.clone(), gen_now);
     }
 
     /// Build the search details for the photos shown, in the background, the first time they're searched.
@@ -1090,14 +1119,6 @@ impl App {
         });
     }
 
-    /// Refresh one photo's search details after its keywords or rating changed.
-    fn reindex(&mut self, f: &Path) {
-        if self.search.contains_key(f) {
-            let p = params_for(f);
-            self.search.insert(f.to_path_buf(), crate::library::entry(f, &p));
-        }
-    }
-
     /// Open a collection: its photos are found off the UI thread (a smart one searches its folder tree).
     fn open_collection(&mut self, i: usize) {
         let Some(c) = self.collections.get(i).cloned() else { return };
@@ -1115,34 +1136,41 @@ impl App {
         }
     }
 
-    /// Decode (or read from the cache) thumbnails for `files` in the background.
-    fn spawn_thumbs(&self, ctx: &egui::Context, files: Vec<PathBuf>, gen_now: usize) {
+    /// Decode (or read from the cache) thumbnails for `files` in the background: the ones on screen first, then the
+    /// rest in order. On threads of their own: as jobs on the shared workers they took turns before an opened
+    /// photo's decode and render, which then waited for a whole folder.
+    fn spawn_thumbs(&mut self, ctx: &egui::Context, files: Vec<PathBuf>, gen_now: usize) {
         use std::sync::atomic::Ordering::Relaxed;
-        let (tx, ctx2, gen_) = (self.tx.clone(), ctx.clone(), self.thumb_gen.clone());
-        std::thread::spawn(move || {
-            files.par_iter().for_each(|f| {
-                if gen_.load(Relaxed) != gen_now {
-                    return; // another folder was opened: stop decoding this one
+        self.thumb_pending.extend(files.iter().cloned());
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(files.len());
+        let queue = Arc::new(Mutex::new(organise::ThumbQueue::new(files)));
+        for _ in 0..threads {
+            let (tx, ctx2, gen_, queue, first) = (self.tx.clone(), ctx.clone(), self.thumb_gen.clone(), queue.clone(), self.lib.first.clone());
+            std::thread::spawn(move || {
+                let next = || queue.lock().ok()?.next(&first.lock().ok()?);
+                while let Some(f) = next() {
+                    if gen_.load(Relaxed) != gen_now {
+                        return; // another folder was opened: stop decoding this one
+                    }
+                    let params = read_params(&f);
+                    let meta = params.as_ref().map(Meta::of);
+                    if let Some(t) = params.as_ref().and_then(organise::Texts::any) {
+                        let _ = tx.send(Msg::Lib(organise::LibMsg::Texts(gen_now, f.clone(), t)));
+                    }
+                    // One bad file loses only its own thumbnail, not the rest of the batch.
+                    let made = caught(|| Ok(Self::thumb_of(&f, &params))).ok().flatten();
+                    // Sent even without a picture, so the rating still arrives.
+                    let _ = tx.send(Msg::Thumb(gen_now, f, made.unwrap_or_default(), meta));
+                    ctx2.request_repaint();
                 }
-                // The cache goes by the edits file, so that is written first, and looked at before the edits are
-                // read: a change made in between gives a thumbnail nobody asks for again, not a wrong one.
-                crate::saver::settle(f);
-                let cache = thumb_cache(f).filter(|_| crate::saver::held(f).is_none());
-                // One bad file loses only its own thumbnail, not the rest of the batch.
-                let params = caught(|| Ok(read_params(f))).ok().flatten();
-                let meta = params.as_ref().map(Meta::of);
-                let made = caught(|| Ok(Self::thumb_of(f, &params, cache.as_deref()))).ok().flatten();
-                // Sent even without a picture, so the rating still arrives.
-                let _ = tx.send(Msg::Thumb(gen_now, f.clone(), made.unwrap_or_default(), meta));
-                ctx2.request_repaint();
             });
-        });
+        }
     }
 
     /// A thumbnail from the cache, or decoded and rendered (and then cached).
-    fn thumb_of(f: &Path, params: &Option<Params>, cache: Option<&Path>) -> Option<ColorImage> {
-        let cached = cache.and_then(|c| {
-            let i = image::open(c).ok()?;
+    fn thumb_of(f: &Path, params: &Option<Params>) -> Option<ColorImage> {
+        let cached = thumb_cache(f, params).and_then(|c| {
+            let i = image::open(&c).ok()?;
             // A hit counts as a use, so start-up trimming drops thumbnails nobody looks at, not old ones.
             let _ = std::fs::File::options().append(true).open(c).and_then(|f| f.set_modified(std::time::SystemTime::now()));
             Some(i)
@@ -1158,7 +1186,7 @@ impl App {
             }
             let out = develop::render(&img, &p, 0.05);
             // The cache keeps sRGB; the screen's profile is applied when it's shown.
-            if let Some(c) = cache {
+            if let Some(c) = thumb_cache(f, params) {
                 let _ = std::fs::create_dir_all(c.parent().unwrap());
                 let rgb: Vec<u8> = out.iter().map(|v| (v * 255.0 + 0.5) as u8).collect();
                 let _ = image::save_buffer(c, &rgb, out.width(), out.height(), image::ExtendedColorType::Rgb8);
@@ -1214,8 +1242,8 @@ impl App {
                 self.meta.insert(f.clone(), Meta::of(&p));
             }
         }
+        // `keep_sorted` puts them in their place.
         self.files.extend(ready.iter().cloned());
-        load::sort_photos(&mut self.files);
         self.spawn_thumbs(ctx, ready.clone(), self.thumb_gen.load(std::sync::atomic::Ordering::Relaxed));
         let newest = ready.last().unwrap().clone();
         self.status = format!("New: {}", newest.file_name().unwrap_or_default().to_string_lossy());
@@ -1405,13 +1433,14 @@ impl App {
         let t = self.thumbs.get(f);
         if t.is_some() {
             self.thumb_used.borrow_mut().insert(f.to_path_buf(), self.frame);
-        } else if self.thumb_ready.contains(f) {
+        } else if !self.lib.failed.contains(f) {
             self.thumb_want.borrow_mut().push(f.to_path_buf());
         }
         t
     }
 
-    /// Keep at most THUMB_KEEP textures (dropping the longest unseen), and reload the evicted ones that came back into view.
+    /// Keep at most THUMB_KEEP textures (dropping the longest unseen). Thumbnails asked for on screen are made next
+    /// when they are still waiting their turn, and made (again) when nobody is: evicted, edited, or a new photo.
     fn manage_thumbs(&mut self, ctx: &egui::Context) {
         self.frame += 1;
         if self.thumbs.len() > THUMB_KEEP {
@@ -1423,14 +1452,18 @@ impl App {
                 used.remove(&k);
             }
         }
-        let want: Vec<PathBuf> = std::mem::take(&mut *self.thumb_want.borrow_mut()).into_iter()
-            .filter(|f| !self.thumbs.contains_key(f) && self.thumb_pending.insert(f.clone())).collect();
+        let asked = std::mem::take(&mut *self.thumb_want.borrow_mut());
+        let (waiting, want): (Vec<PathBuf>, Vec<PathBuf>) = asked.into_iter().filter(|f| !self.thumbs.contains_key(f)).partition(|f| self.thumb_pending.contains(f));
+        if let Ok(mut first) = self.lib.first.lock() {
+            *first = waiting;
+        }
         if !want.is_empty() {
             self.spawn_thumbs(ctx, want, self.thumb_gen.load(std::sync::atomic::Ordering::Relaxed));
         }
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        self.library_poll(ctx);
         self.manage_thumbs(ctx);
         while let Ok(m) = self.rx.try_recv() {
             match m {
@@ -1441,10 +1474,16 @@ impl App {
                         if let Some(m) = meta {
                             self.meta.entry(p.clone()).or_insert(m);
                         }
-                        if img.size[0] > 0 {
-                            let t = ctx.load_texture(p.display().to_string(), img, TextureOptions::LINEAR);
-                            self.thumbs.insert(p.clone(), t);
-                            self.thumb_used.borrow_mut().entry(p.clone()).or_insert(self.frame);
+                        if img.size[0] == 0 {
+                            self.lib.failed.insert(p);
+                        } else {
+                            self.lib.failed.remove(&p);
+                            // Past what is kept, only the ones on screen: the rest wait on disk until they are.
+                            if self.thumbs.len() < THUMB_KEEP || self.lib.first.lock().is_ok_and(|f| f.contains(&p)) {
+                                let t = ctx.load_texture(p.display().to_string(), img, TextureOptions::LINEAR);
+                                self.thumbs.insert(p.clone(), t);
+                                self.thumb_used.borrow_mut().entry(p.clone()).or_insert(self.frame);
+                            }
                             self.thumb_ready.insert(p);
                         }
                     }
@@ -1491,7 +1530,6 @@ impl App {
                             && !self.files.contains(&out)
                         {
                             self.files.push(out.clone());
-                            load::sort_photos(&mut self.files);
                             self.spawn_thumbs(ctx, vec![out], self.thumb_gen.load(std::sync::atomic::Ordering::Relaxed));
                         }
                     }
@@ -1501,7 +1539,7 @@ impl App {
                     if self.bursts_key == Some(key) {
                         self.burst_of = groups.iter().enumerate().flat_map(|(k, g)| g.iter().map(move |f| (f.clone(), k))).collect();
                         let n: usize = groups.iter().map(|g| g.len() - 1).sum();
-                        self.status = if groups.is_empty() { "No bursts or duplicates found".into() } else { format!("Stacked {} bursts and duplicates ({n} photos tucked away)", groups.len()) };
+                        self.status = if groups.is_empty() { "No bursts or duplicates found".into() } else { format!("{} stack{}, {n} photo{} tucked away", groups.len(), if groups.len() == 1 { "" } else { "s" }, if n == 1 { "" } else { "s" }) };
                         self.bursts = groups;
                     }
                 }
@@ -1542,13 +1580,19 @@ impl App {
                 Msg::Indexed(generation, entries) => {
                     self.search_busy = false;
                     if generation == self.thumb_gen.load(std::sync::atomic::Ordering::Relaxed) {
-                        self.search = entries.into_iter().collect();
+                        self.search.extend(entries);
                         self.search_gen = generation;
                     }
                 }
+                Msg::Lib(m) => self.library_msg(ctx, m),
                 Msg::Collection(name, files) => {
                     self.show_files(ctx, files, None);
                     self.status = format!("{name}: {} photo{}", self.files.len(), if self.files.len() == 1 { "" } else { "s" });
+                    // A hand-picked list keeps photos it can't find (a drive that isn't plugged in): say how many.
+                    let gone = self.collections.iter().find(|c| c.name == name && !c.is_smart()).map_or(0, |c| c.files.len().saturating_sub(self.files.len()));
+                    if gone > 0 {
+                        self.status += &format!(", {gone} not found. Moved, or on a drive that isn't connected");
+                    }
                     self.collection = Some(name);
                 }
                 Msg::IrCleaned(p, amt, r) => {
@@ -1586,17 +1630,7 @@ impl App {
                 }
                 Msg::Zoomed(d) => self.zoom_rendered(ctx, *d),
                 Msg::Framed(key, img) => self.before_rendered(ctx, key, img),
-                Msg::Imported(done, errs) => {
-                    self.import_busy = false;
-                    self.status = match (done.len(), errs.first()) {
-                        (n, None) => format!("Imported {n} files"),
-                        (n, Some(e)) => format!("Imported {n} files; {} could not be copied ({e})", errs.len()),
-                    };
-                    // Open the folder the last photo went into.
-                    if let Some(d) = done.last().and_then(|f| f.parent()).map(Path::to_path_buf) {
-                        self.open_path(ctx, &d);
-                    }
-                }
+                Msg::Imported(done, errs) => self.imported(ctx, done, &errs),
                 Msg::Pano(r) => {
                     self.pano_busy = false;
                     match r {
@@ -1646,20 +1680,11 @@ impl App {
                         // Edits made while the files moved follow them.
                         crate::saver::renamed(|f| crate::rename::moved_to(&moved, f));
                         let photos = moved.iter().filter(|(a, _)| load::is_supported(a)).count();
-                        self.status = format!("Renamed {photos} photo{}. Undo last rename, under File, takes it back", if photos == 1 { "" } else { "s" });
-                        // A virtual copy moves only as its sidecar: `moved_to` finds its new name too.
-                        let map = |p: &mut Option<PathBuf>| if let Some(new) = p.as_deref().and_then(|c| crate::rename::moved_to(&moved, c)) { *p = Some(new) };
-                        map(&mut self.current);
-                        map(&mut self.lib_sel);
-                        self.names_moved(&moved);
-                        self.lib_multi.clear();
-                        // The roll notes on disk now use the new frame names: read them again.
-                        self.roll_dir = None;
-                        if let Some(d) = self.folder.clone() {
-                            self.open_path(ctx, &d);
-                        } else if let Some(i) = self.collections.iter().position(|c| Some(&c.name) == self.collection.as_ref()) {
-                            self.open_collection(i);
-                        }
+                        self.status = match photos {
+                            0 => "Nothing to rename: the names are like that already".into(),
+                            n => format!("Renamed {n} photo{}. Undo last rename, under File, takes it back", if n == 1 { "" } else { "s" }),
+                        };
+                        self.photos_renamed(ctx, &moved);
                     }
                     Err(e) => {
                         crate::saver::renamed(|_| None);
@@ -1774,7 +1799,12 @@ impl App {
 
     fn refresh_thumb(&mut self) {
         let Some(cur) = self.current.clone() else { return };
-        if let (Some(ci), Some(t)) = (&self.last_rgb, self.thumbs.get_mut(&cur))
+        // A virtual copy starts with its photo's texture: changing that in place changed the photo's thumbnail too.
+        let shared = self.thumbs.get(&cur).is_some_and(|t| self.thumbs.iter().any(|(f, o)| *f != cur && o.id() == t.id()));
+        if shared {
+            self.thumbs.remove(&cur);
+            self.thumb_pending.remove(&cur);
+        } else if let (Some(ci), Some(t)) = (&self.last_rgb, self.thumbs.get_mut(&cur))
             && let Some(rgba) = image::RgbaImage::from_raw(ci.size[0] as u32, ci.size[1] as u32, ci.as_raw().to_vec())
         {
             let small = image::imageops::thumbnail(&rgba, THUMB, THUMB * ci.size[1] as u32 / ci.size[0].max(1) as u32);
@@ -2036,279 +2066,6 @@ impl App {
         };
     }
 
-    fn open_import(&mut self) {
-        // The source is filled in with the first card found, when the window first looks.
-        self.import_dlg = Some(ImportDlg { src: String::new(), opts: crate::import::ImportOpts::load(), plan: None, shots: Default::default(), planning: None, seen: Default::default(), changed: 0.0, cards: (f64::NEG_INFINITY, vec![]) });
-    }
-
-    /// Import from a card: where from, where to, folders and names, a backup copy, then copy on a thread.
-    fn import_window(&mut self, ctx: &egui::Context) {
-        let Some(d) = &mut self.import_dlg else { return };
-        // Plan again when the source or settings change. It reads each photo's date, so it runs on a thread, once
-        // typing has paused: a half-typed path such as "/" must not scan the whole disk on the UI thread.
-        let want = (d.src.clone(), d.opts.clone());
-        let now = ctx.input(|i| i.time);
-        if d.seen != want {
-            d.seen = want.clone();
-            d.changed = now;
-        }
-        // Cards come and go: look every two seconds, not every frame (on Windows that probes every drive
-        // letter, and an empty card reader or a sleeping network drive can take a while to answer).
-        if now - d.cards.0 > 2.0 {
-            let first = d.cards.0 == f64::NEG_INFINITY;
-            d.cards = (now, crate::import::cards());
-            if first && d.src.is_empty() && let Some(c) = d.cards.1.first() {
-                d.src = c.display().to_string();
-            }
-        }
-        ctx.request_repaint_after(std::time::Duration::from_secs(2));
-        if let Some((k, rx)) = &d.planning
-            && let Ok(jobs) = rx.try_recv()
-        {
-            d.plan = Some((k.clone(), jobs));
-            d.planning = None;
-        }
-        let usable = !d.src.trim().is_empty() && Path::new(&d.src).is_dir();
-        let stale = d.plan.as_ref().is_none_or(|p| p.0 != want);
-        if stale && usable && d.planning.is_none() {
-            let wait = 0.4 - (now - d.changed);
-            if wait > 0.0 {
-                ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
-            } else {
-                let (tx, rx) = std::sync::mpsc::channel();
-                let (src, o, shots, c2) = (PathBuf::from(&d.src), d.opts.clone(), d.shots.clone(), ctx.clone());
-                std::thread::spawn(move || {
-                    let mut cache = std::mem::take(&mut *shots.lock().unwrap());
-                    let jobs = crate::import::plan_cached(&src, &o, &mut cache);
-                    *shots.lock().unwrap() = cache;
-                    let _ = tx.send(jobs);
-                    c2.request_repaint();
-                });
-                d.planning = Some((want.clone(), rx));
-            }
-        }
-        let looking = stale && usable;
-        let mut go = false;
-        let open = dialog(ctx, "import", "Import photos", 420.0, |ui| {
-            ui.spacing_mut().item_spacing.y = 8.0;
-            ui.label(caps("From"));
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut d.src).hint_text("A memory card's DCIM folder, or any folder").desired_width(ui.available_width() - 80.0));
-                if ui.button("Choose…").clicked()
-                    && let Some(f) = rfd::FileDialog::new().pick_folder()
-                {
-                    d.src = f.display().to_string();
-                }
-            });
-            let cards = d.cards.1.clone();
-            if !cards.is_empty() {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Cards").size(12.0).color(LABEL));
-                    for c in cards {
-                        let s = c.display().to_string();
-                        if chip(ui, &s, d.src == s).clicked() {
-                            d.src = s;
-                        }
-                    }
-                });
-            }
-            ui.label(caps("To"));
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut d.opts.dest).hint_text("Your photo folder").desired_width(ui.available_width() - 80.0));
-                if ui.button("Choose…").clicked()
-                    && let Some(f) = rfd::FileDialog::new().pick_folder()
-                {
-                    d.opts.dest = f.display().to_string();
-                }
-            });
-            let mut li = crate::import::LAYOUTS.iter().position(|l| l.0 == d.opts.folders).unwrap_or(0);
-            egui::ComboBox::from_id_salt("import_layout").width(ui.available_width()).selected_text(format!("Folders: {}", crate::import::LAYOUTS[li].1)).show_ui(ui, |ui| {
-                for (k, l) in crate::import::LAYOUTS.iter().enumerate() {
-                    pick(ui, &mut li, k, l.1);
-                }
-            });
-            d.opts.folders = crate::import::LAYOUTS[li].0.to_string();
-            let name_box = ui.add(egui::TextEdit::singleline(&mut d.opts.name).hint_text("New names (optional), for example {date}-{n}").desired_width(f32::INFINITY));
-            // The name tokens only while naming: most imports keep the camera's names.
-            if name_box.has_focus() || !d.opts.name.trim().is_empty() {
-                token_chips(ui, &mut d.opts.name);
-            }
-            ui.horizontal(|ui| {
-                let mut on = !d.opts.backup.is_empty();
-                ui.label(RichText::new("Second copy to").size(12.0).color(LABEL)).on_hover_text("A backup of every imported photo, for example on an external drive");
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if switch(ui, &mut on).changed() && on
-                        && let Some(f) = rfd::FileDialog::new().pick_folder()
-                    {
-                        d.opts.backup = f.display().to_string();
-                    }
-                    if !on {
-                        d.opts.backup.clear();
-                    } else {
-                        ui.add(egui::Label::new(RichText::new(&d.opts.backup).size(11.5).color(TEXT2)).truncate());
-                    }
-                });
-            });
-            switch_row(ui, "Leave out photos imported before", &mut d.opts.skip_known);
-            let (n, new) = d.plan.as_ref().map_or((0, 0), |p| (p.1.len(), p.1.iter().filter(|j| !(d.opts.skip_known && j.known)).count()));
-            let first = d.plan.as_ref().and_then(|p| p.1.iter().find(|j| !(d.opts.skip_known && j.known)));
-            ui.label(RichText::new(if looking { "Looking for photos…".to_string() } else if d.src.trim().is_empty() { "Choose a card or folder to import from.".to_string() } else if n == 0 { "No photos found there yet.".to_string() } else {
-                format!("{new} of {n} photos to import{}", first.map(|j| format!(", for example to {}", j.to.strip_prefix(&d.opts.dest).unwrap_or(&j.to).display())).unwrap_or_default())
-            }).size(11.5).color(TEXT2));
-            ui.label(RichText::new("Nothing on the card is changed or deleted.").size(11.5).color(TEXT3));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let verb = if new > 0 && !looking { format!("Import {new} photo{}", if new == 1 { "" } else { "s" }) } else { "Import".into() };
-                go = primary(ui, &verb, !looking && new > 0 && !d.opts.dest.trim().is_empty()).clicked();
-            });
-        });
-        if go && let Some(d) = self.import_dlg.take() {
-            d.opts.save();
-            let jobs = d.plan.map(|p| p.1).unwrap_or_default();
-            self.import_busy = true;
-            let (tx, ctx2, o) = (self.tx.clone(), ctx.clone(), d.opts);
-            std::thread::spawn(move || {
-                let _job = crate::saver::job("Importing");
-                let tx2 = tx.clone();
-                let c3 = ctx2.clone();
-                let (done, errs) = crate::import::run(&jobs, &o, &move |i, n| {
-                    let _ = tx2.send(Msg::Status(format!("Importing {i} of {n}…")));
-                    c3.request_repaint();
-                });
-                let _ = tx.send(Msg::Imported(done, errs));
-                ctx2.request_repaint();
-            });
-        } else if !open {
-            self.import_dlg = None;
-        }
-    }
-
-    /// Batch rename: pattern with tokens, a live preview, then rename on a background thread.
-    fn rename_window(&mut self, ctx: &egui::Context) {
-        let Some(d) = &mut self.rename_dlg else { return };
-        if d.previewed != (d.pattern.clone(), d.roll.clone()) {
-            d.previewed = (d.pattern.clone(), d.roll.clone());
-            let first: Vec<PathBuf> = d.files.iter().take(4).cloned().collect();
-            let name = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().to_string();
-            d.preview = crate::rename::plan(&first, &d.pattern, &d.roll).into_iter().filter(|(a, _)| first.contains(a)).map(|(a, b)| (name(&a), name(&b))).collect();
-        }
-        let mut go = false;
-        let title = format!("Rename {} photo{}", d.files.len(), if d.files.len() == 1 { "" } else { "s" });
-        let open = dialog(ctx, "rename", &title, 380.0, |ui| {
-            ui.add(egui::TextEdit::singleline(&mut d.pattern).desired_width(f32::INFINITY));
-            token_chips(ui, &mut d.pattern);
-            ui.add(egui::TextEdit::singleline(&mut d.roll).hint_text("Roll number (for {roll})").desired_width(f32::INFINITY));
-            ui.add_space(6.0);
-            for (a, b) in &d.preview {
-                ui.label(RichText::new(format!("{a}  →  {b}")).monospace().size(11.0).color(TEXT2));
-            }
-            if d.files.len() > 4 {
-                ui.label(RichText::new("…").color(TEXT3));
-            }
-            ui.label(RichText::new("Edits, Lightroom .xmp files and virtual copies are renamed too, and RAW+JPEG pairs keep matching names. Undo last rename, under File, puts the names back.").size(11.5).color(TEXT2));
-            go = primary(ui, "Rename", !d.pattern.trim().is_empty()).clicked();
-        });
-        if go {
-            let (files, pattern, roll) = (d.files.clone(), d.pattern.clone(), d.roll.clone());
-            self.commit();
-            let (tx, ctx2) = (self.tx.clone(), ctx.clone());
-            self.status = "Renaming…".into();
-            std::thread::spawn(move || {
-                let _job = crate::saver::job("Renaming");
-                // Until `Msg::Renamed` is taken in: an edit saved while the files move would land under an old name.
-                for d in files.iter().filter_map(|f| f.parent()).collect::<std::collections::BTreeSet<_>>() {
-                    crate::saver::pause(d);
-                }
-                let r = caught(|| {
-                    let plan = crate::rename::plan(&files, &pattern, &roll);
-                    crate::rename::apply(&plan).map(|_| plan)
-                });
-                let _ = tx.send(Msg::Renamed(r));
-                ctx2.request_repaint();
-            });
-        }
-        if go || !open {
-            self.rename_dlg = None;
-        }
-    }
-
-    /// Pick a GPX track, then read it and the capture times of `files` off the UI thread.
-    fn start_geotag(&mut self, ctx: &egui::Context, files: Vec<PathBuf>) {
-        let Some(gpx) = rfd::FileDialog::new().set_title("Choose a GPX track").add_filter("GPX track", &["gpx"]).pick_file() else { return };
-        self.status = "Reading the track…".into();
-        let (tx, ctx) = (self.tx.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            let r = crate::geotag::read_gpx(&gpx).map(|track| {
-                let files: Vec<(PathBuf, Option<i64>)> = files.par_iter().filter(|f| load::copy_of(f).is_none())
-                    .map(|f| (f.clone(), crate::lens::shot(f).and_then(|s| crate::geotag::camera_seconds(&s.taken)))).collect();
-                let times: Vec<i64> = files.iter().filter_map(|f| f.1).collect();
-                let offset = crate::geotag::guess_offset(&track, &times);
-                GeoDlg { name: gpx.file_name().unwrap_or_default().to_string_lossy().to_string(), track, files, offset }
-            });
-            let _ = tx.send(Msg::Geo(r));
-            ctx.request_repaint();
-        });
-    }
-
-    fn geotag_window(&mut self, ctx: &egui::Context) {
-        let Some(d) = &mut self.geo_dlg else { return };
-        let placed: Vec<(PathBuf, crate::geotag::Gps)> = d.files.iter()
-            .filter_map(|(f, t)| Some((f.clone(), crate::geotag::locate(&d.track, (*t)? - d.offset as i64 * 60)?))).collect();
-        let mut go = false;
-        let open = dialog(ctx, "geotag", "Geotag from a GPX track", 380.0, |ui| {
-            let (a, b) = (d.track.first().map(|p| p.t).unwrap_or(0), d.track.last().map(|p| p.t).unwrap_or(0));
-            ui.label(RichText::new(format!("{} has {} points over {:.1} hours.", d.name, d.track.len(), (b - a) as f32 / 3600.0)).size(12.0).color(TEXT2));
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Camera clock").size(12.0).color(LABEL));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Guess").on_hover_text("Finds the time zone that puts the most photos on the track").clicked() {
-                        let times: Vec<i64> = d.files.iter().filter_map(|f| f.1).collect();
-                        d.offset = crate::geotag::guess_offset(&d.track, &times);
-                    }
-                    if ui.button("+").clicked() {
-                        d.offset = (d.offset + 15).min(14 * 60);
-                    }
-                    ui.label(RichText::new(format!("UTC{:+}:{:02}", d.offset / 60, (d.offset % 60).abs())).monospace().size(12.0));
-                    if ui.button("−").clicked() {
-                        d.offset = (d.offset - 15).max(-14 * 60);
-                    }
-                });
-            });
-            ui.label(RichText::new("The time zone the camera's clock was set to. A camera an hour fast in UTC+1 is UTC+2.").size(11.5).color(TEXT2));
-            ui.add_space(6.0);
-            let no_time = d.files.iter().filter(|f| f.1.is_none()).count();
-            let mut msg = format!("{} of {} photos fall on the track.", placed.len(), d.files.len());
-            if no_time > 0 {
-                msg += &format!(" {no_time} have no capture time.");
-            }
-            ui.label(RichText::new(msg).size(12.0));
-            ui.label(RichText::new("Locations are saved with the edits. Exports include them only when you switch on Location in Print.").size(11.5).color(TEXT2));
-            go = primary(ui, &format!("Place {} photos", placed.len()), !placed.is_empty()).clicked();
-        });
-        if go {
-            self.commit();
-            let mut n = 0;
-            for (f, g) in &placed {
-                let mut p = if self.current.as_ref() == Some(f) { self.params.clone() } else { params_for(f) };
-                p.gps = Some((*g).into());
-                crate::saver::save(f, &p);
-                n += 1;
-                self.meta.insert(f.clone(), Meta::of(&p));
-                if self.current.as_ref() == Some(f) {
-                    self.params.gps = p.gps;
-                    for h in &mut self.history {
-                        h.gps = p.gps;
-                    }
-                }
-            }
-            self.status = format!("Placed {n} photos on the map");
-        }
-        if go || !open {
-            self.geo_dlg = None;
-        }
-    }
-
-    /// Export settings: format, size and quality, then the file or folder dialog.
     // ---------- tools on the photo ----------
 
     fn to_frame(&self, uv: egui::Vec2) -> [f32; 2] {
@@ -3655,10 +3412,11 @@ impl App {
 
     /// What Print prints in Library and Cull: the selection, else what Library shows. Rejects are never printed.
     fn print_frames(&self) -> Vec<PathBuf> {
+        // The photos selected together, in the order shown, as the Print button says.
         let mut frames = if !self.export_sel.is_empty() {
             self.export_sel.clone()
         } else if self.module == Module::Library && self.lib_multi.len() >= 2 {
-            self.selection()
+            self.in_shown_order(&self.lib_multi)
         } else {
             self.lib_visible()
         };
@@ -3673,14 +3431,15 @@ impl App {
             let e = ext_of(&real).to_lowercase();
             let kind = if load::is_raw(&real) { 0 } else if e == "jpg" || e == "jpeg" { 1 } else if e == "tif" || e == "tiff" { 2 } else { 3 };
             let m = self.meta.get(*f).copied().unwrap_or_default();
-            let rating_ok = match self.lib_rating { 1 => m.rating >= 1 && m.flag >= 0, 2 => m.rating >= 3 && m.flag >= 0, 3 => m.flag > 0, _ => true };
+            let rating_ok = self.lib_rating == 0 || (m.rating as usize >= self.lib_rating && (m.flag >= 0 || self.lib_status == 3));
+            let label_ok = self.lib.labels == [false; 5] || m.label.checked_sub(1).is_some_and(|k| self.lib.labels[(k as usize).min(4)]);
             // The full search once its details are in; the file name meanwhile.
             let found = q.trim().is_empty() || match self.search.get(*f) {
                 Some(e) => crate::library::matches(e, &q),
                 None => f.file_name().unwrap_or_default().to_string_lossy().to_lowercase().contains(q.trim()),
             };
-            let status_ok = match self.lib_status { 1 => m.edited, 2 => m.neg, 3 => m.flag < 0, _ => true };
-            self.lib_filter[kind] && status_ok && rating_ok && found
+            let status_ok = match self.lib_status { 1 => m.edited, 2 => m.neg, 3 => m.flag < 0, 4 => m.flag > 0, 5 => m.flag == 0 && m.rating == 0, _ => true };
+            self.lib_filter[kind] && status_ok && rating_ok && label_ok && found
         }).cloned().collect();
         if self.stack_bursts && !self.bursts.is_empty() {
             let shown: std::collections::HashSet<PathBuf> = v.iter().cloned().collect();
@@ -3712,6 +3471,15 @@ impl App {
         }
     }
 
+    /// Open the stack `f` is in, or close it.
+    fn toggle_stack(&mut self, f: &PathBuf) {
+        if let Some(first) = self.burst_of.get(f).map(|k| self.bursts[*k][0].clone())
+            && !self.burst_open.remove(&first)
+        {
+            self.burst_open.insert(first);
+        }
+    }
+
     /// Start finding bursts for the open folder, unless they are known or being found.
     fn want_bursts(&mut self, ctx: &egui::Context) {
         let key = (self.thumb_gen.load(std::sync::atomic::Ordering::Relaxed), self.files.len());
@@ -3730,95 +3498,71 @@ impl App {
     }
 
     fn library_left(&mut self, ui: &mut Ui) {
-        ui.label(caps("Roll"));
-        ui.add_space(2.0);
-        match self.folder.clone() {
-            None if self.collection.is_none() => {
-                ui.label(RichText::new("No roll open").color(TEXT3));
-            }
-            None => {
-                ui.label(RichText::new("Showing a collection").size(12.0).color(TEXT2));
-            }
-            Some(dir) => {
-                if let Some(parent) = dir.parent()
-                    && ui.add(egui::Button::new(RichText::new("‹  Up one level").color(TEXT2)).fill(Color32::TRANSPARENT).stroke(Stroke::NONE)).clicked()
-                {
-                    self.open_path(ui.ctx(), &parent.to_path_buf());
-                    return;
-                }
-                let name = dir.file_name().unwrap_or_default().to_string_lossy().to_string();
-                list_row(ui, &name, &self.files.len().to_string(), true);
-                for s in self.subdirs.clone().iter().take(40) {
-                    if list_row(ui, &format!("   {}", s.file_name().unwrap_or_default().to_string_lossy()), "", false).clicked() {
-                        self.open_path(ui.ctx(), s);
-                        return;
-                    }
-                }
-            }
+        // Previews progress, only while they are still being made. It keeps its place; the rest scrolls.
+        let left = self.previews_left();
+        if left > 0 {
+            egui::Panel::bottom("lib_previews").show_separator_line(false).frame(egui::Frame::new().fill(PANEL)).show(ui, |ui| {
+                egui::Frame::new().fill(CARD).corner_radius(8).inner_margin(10.0).show(ui, |ui| ui.vertical(|ui| {
+                    let (n, made) = (self.files.len(), self.files.len().saturating_sub(left));
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Previews").size(12.0).color(TEXT2));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(RichText::new(format!("{made}/{n}")).monospace().color(TEXT2)));
+                    });
+                    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 4.0), Sense::hover());
+                    ui.painter().rect_filled(r, 2.0, BTN_BORDER);
+                    ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(r.width() * made as f32 / n.max(1) as f32, 4.0)), 2.0, ACCENT);
+                }));
+            });
         }
-        self.collections_panel(ui);
-        ui.add_space(18.0);
-        // Every filter in one place: type, rating and status.
-        ui.label(caps("Show"));
-        ui.horizontal_wrapped(|ui| {
-            for (i, n) in ["RAW", "JPEG", "TIFF", "Other"].into_iter().enumerate() {
-                if filter_chip(ui, n, self.lib_filter[i]).clicked() {
-                    self.lib_filter[i] = !self.lib_filter[i];
-                }
+        egui::ScrollArea::vertical().id_salt("lib_left").auto_shrink([false, false]).show(ui, |ui| {
+            ui.label(caps("Roll"));
+            ui.add_space(2.0);
+            self.folder_list(ui);
+            self.collections_panel(ui);
+            // Nothing open: nothing to filter, and no folder to watch.
+            if self.folder.is_none() && self.collection.is_none() {
+                return;
+            }
+            ui.add_space(18.0);
+            self.filters_panel(ui);
+            if self.folder.is_none() {
+                return;
+            }
+            ui.add_space(18.0);
+            ui.label(caps("Watch folder"));
+            let toggle = |ui: &mut Ui, label: &str, v: &mut bool, tip: &str| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(label).size(12.5).color(LABEL)).on_hover_text(tip);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| switch(ui, v));
+                });
+            };
+            toggle(ui, "Pick up new frames", &mut self.watch, "For a scanner or tethered camera that saves into this folder. New files appear within two seconds");
+            if self.watch {
+                toggle(ui, "Open each new photo", &mut self.watch_open, "Jump straight to the newest arrival");
+                toggle(ui, "Give it these settings", &mut self.watch_apply, "New frames get the open photo's look and film conversion (handy when scanning a roll)");
             }
         });
-        ui.add_space(8.0);
-        segmented(ui, &mut self.lib_rating, &["All", "1+ stars", "3+ stars", "Picks"]);
-        ui.add_space(8.0);
-        // One status at a time; click the chosen one again to show everything.
-        let counts = [self.files.len(), self.meta.values().filter(|m| m.edited).count(), self.meta.values().filter(|m| m.neg).count(), self.meta.values().filter(|m| m.flag < 0).count()];
-        for (k, name) in ["Any status", "Edited", "Film scans", "Rejects"].into_iter().enumerate() {
-            if list_row(ui, name, &counts[k].to_string(), self.lib_status == k).clicked() {
-                self.lib_status = if self.lib_status == k { 0 } else { k };
-            }
-        }
-        ui.add_space(18.0);
-        ui.label(caps("Watch folder"));
-        let toggle = |ui: &mut Ui, label: &str, v: &mut bool, tip: &str| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(label).size(12.5).color(LABEL)).on_hover_text(tip);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| switch(ui, v));
-            });
-        };
-        toggle(ui, "Pick up new frames", &mut self.watch, "For a scanner or tethered camera that saves into this folder. New files appear within two seconds");
-        if self.watch {
-            toggle(ui, "Open each new photo", &mut self.watch_open, "Jump straight to the newest arrival");
-            toggle(ui, "Give it these settings", &mut self.watch_apply, "New frames get the open photo's look and film conversion (handy when scanning a roll)");
-        }
-        // Previews progress only while it is still working.
-        if self.thumb_ready.len() >= self.files.len() {
-            return;
-        }
-        ui.add_space((ui.available_height() - 62.0).max(18.0));
-        let loaded = self.thumb_ready.len() as f32 / self.files.len().max(1) as f32;
-        egui::Frame::new().fill(CARD).corner_radius(8).inner_margin(10.0).show(ui, |ui| ui.vertical(|ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Previews").size(12.0).color(TEXT2));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(RichText::new(format!("{}/{}", self.thumb_ready.len(), self.files.len())).monospace().color(TEXT2)));
-            });
-            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 4.0), Sense::hover());
-            ui.painter().rect_filled(r, 2.0, BTN_BORDER);
-            ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(r.width() * loaded, 4.0)), 2.0, ACCENT);
-        }));
     }
 
     fn library_toolbar(&mut self, ui: &mut Ui) {
         ui.horizontal_centered(|ui| {
             // Filters live in the left column; the toolbar holds how the grid looks and what to make from it.
-            if filter_chip(ui, "Stack bursts", self.stack_bursts).on_hover_text("Show bursts and duplicate shots as one thumbnail with a count. Right-click one to open its stack").clicked() {
+            self.sort_menu(ui);
+            if filter_chip(ui, "Stack bursts", self.stack_bursts).on_hover_text("Show bursts and duplicate shots as one thumbnail with a count. Click the count to open the stack").clicked() {
                 self.stack_bursts = !self.stack_bursts;
+            }
+            let wide = ui.available_width() > 330.0;
+            if wide {
+                ui.label(RichText::new(self.shown_count()).size(12.0).color(TEXT2));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 self.share_menu(ui);
                 ui.add_space(8.0);
-                plain_slider(ui, &mut self.thumb_size, 120.0, 320.0, 110.0).on_hover_text("Thumbnail size");
-                ui.label(RichText::new("Size").size(12.0).color(TEXT3));
+                plain_slider(ui, &mut self.thumb_size, 120.0, 320.0, if wide { 110.0 } else { 70.0 }).on_hover_text("Thumbnail size");
+                if wide {
+                    ui.label(RichText::new("Size").size(12.0).color(TEXT3));
+                }
             });
         });
     }
@@ -3826,26 +3570,11 @@ impl App {
     fn library_grid(&mut self, ui: &mut Ui) {
         self.want_bursts(&ui.ctx().clone());
         let visible = self.lib_visible();
-        if self.files.is_empty() {
-            ui.centered_and_justified(|ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(ui.available_height() / 2.0 - 110.0);
-                    let (r, _) = ui.allocate_exact_size(vec2(56.0, 56.0), Sense::hover());
-                    paint_mark(ui.painter(), r, TEXT2);
-                    ui.add_space(10.0);
-                    ui.label(RichText::new("No roll yet").family(display()).size(30.0).color(BONE).extra_letter_spacing(-0.4));
-                    ui.label(RichText::new("Open a folder of RAW, JPEG or TIFF frames, or drop them here.").color(TEXT2));
-                    ui.add_space(8.0);
-                    if primary(ui, "Open roll…", true).clicked()
-                        && let Some(d) = rfd::FileDialog::new().pick_folder()
-                    {
-                        self.open_path(ui.ctx(), &d);
-                    }
-                    if ui.button("Import from a memory card…").clicked() {
-                        self.open_import();
-                    }
-                });
-            });
+        self.keep_selection_shown(&visible);
+        let area = ui.max_rect();
+        if visible.is_empty() {
+            self.library_empty(ui);
+            self.drop_hint(ui, area);
             return;
         }
         let (mut select, mut open, mut right) = (None, None, None);
@@ -3854,9 +3583,18 @@ impl App {
         let cols = ((ui.available_width() + gap) / (self.thumb_size + gap)).floor().max(1.0) as usize;
         let cell = (ui.available_width() - gap * (cols - 1) as f32) / cols as f32 - 0.5;
         let rows: Vec<&[PathBuf]> = visible.chunks(cols).collect();
+        self.grid_keys(&ui.ctx().clone(), &visible, cols);
+        // Set out here, where `show_rows` reads it: with another gap inside, every row jumped 6 px as it scrolled by.
+        ui.spacing_mut().item_spacing = vec2(gap, gap);
+        let (row_h, pitch) = (cell / 1.5 + 26.0, cell / 1.5 + 26.0 + gap);
+        let mut scroll = egui::ScrollArea::vertical().auto_shrink([false, false]);
+        if let Some(y) = self.grid_scroll(&visible, cols, pitch) {
+            scroll = scroll.vertical_scroll_offset(y);
+        }
         // Only the rows on screen are laid out, so folders of thousands of photos scroll smoothly.
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, cell / 1.5 + 26.0, rows.len(), |ui, range| {
-            ui.spacing_mut().item_spacing = vec2(gap, gap);
+        let drawn = scroll.show_rows(ui, row_h, rows.len(), |ui, range| {
+            // The selection's outline is drawn just outside the thumbnail: the first row's was cut off at the top.
+            ui.set_clip_rect(ui.clip_rect().expand(4.0));
             for row in &rows[range] {
                 ui.horizontal(|ui| {
                     for f in row.iter() {
@@ -3868,6 +3606,8 @@ impl App {
                             ui.painter().rect_filled(r, 6.0, CARD);
                             if let Some(t) = self.thumb(f) {
                                 egui::Image::new(t).corner_radius(4).paint_at(ui, fit_rect(t, r));
+                            } else if self.lib.failed.contains(f) {
+                                ui.painter().text(r.center(), Align2::CENTER_CENTER, "Can't read this file", FontId::proportional(12.0), TEXT2);
                             }
                             let r = resp.rect;
                             // Type badge and edited mark, as in the mockup.
@@ -3892,20 +3632,32 @@ impl App {
                                 ui.painter().rect_filled(Rect::from_center_size(c, vec2(18.0, 18.0)), 4.0, Color32::from_rgba_unmultiplied(20, 20, 22, 215));
                                 ui.painter().circle_filled(c, 3.5, ACCENT);
                             }
+                            if m.flag < 0 {
+                                ui.painter().text(r.center(), Align2::CENTER_CENTER, "×", FontId::proportional(28.0), TEXT2);
+                            }
                             if m.label > 0 {
-                                ui.painter().rect_filled(Rect::from_min_max(pos2(r.right() - 26.0, r.bottom() - 6.0), pos2(r.right() - 6.0, r.bottom() - 2.0)), 2.0, LABEL_COLORS[(m.label - 1).min(4) as usize]);
+                                // A dot, as in the filmstrip.
+                                let c = pos2(r.right() - 14.0, r.bottom() - 14.0);
+                                ui.painter().circle_filled(c, 6.0, LABEL_COLORS[(m.label - 1).min(4) as usize]);
+                                ui.painter().circle_stroke(c, 6.5, Stroke::new(1.5, INK));
                             }
                             let (stacked, in_open) = self.burst_badge(f);
-                            if stacked > 0 {
+                            // On the top frame, also while its stack is open: the same place closes it again.
+                            let n = if in_open { self.burst_of.get(f).map(|k| &self.bursts[*k]).filter(|g| g[0] == *f).map_or(0, |g| g.len()) } else { stacked };
+                            if n > 0 {
                                 // A count over two offset cards, top right (left of the edited mark).
-                                let g = ui.painter().layout_no_wrap(stacked.to_string(), FontId::monospace(10.0), TEXT);
+                                let (fill, ink) = if in_open { (BONE, INK) } else { (Color32::from_rgba_unmultiplied(20, 20, 22, 215), TEXT) };
+                                let g = ui.painter().layout_no_wrap(n.to_string(), FontId::monospace(10.0), ink);
                                 let b = Rect::from_min_size(pos2(r.right() - 34.0 - g.size().x - 12.0, r.top() + 6.0), g.size() + vec2(18.0, 4.0));
-                                ui.painter().rect_filled(b, 4.0, Color32::from_rgba_unmultiplied(20, 20, 22, 215));
+                                ui.painter().rect_filled(b, 4.0, fill);
                                 for k in 0..2 {
                                     let o = k as f32 * 2.0;
-                                    ui.painter().rect_stroke(Rect::from_min_size(b.min + vec2(4.0 + o, 4.0 - o + 2.0), vec2(5.0, 6.0)), 1.0, Stroke::new(1.0, TEXT), egui::StrokeKind::Inside);
+                                    ui.painter().rect_stroke(Rect::from_min_size(b.min + vec2(4.0 + o, 4.0 - o + 2.0), vec2(5.0, 6.0)), 1.0, Stroke::new(1.0, ink), egui::StrokeKind::Inside);
                                 }
-                                ui.painter().galley(b.min + vec2(14.0, 2.0), g, TEXT);
+                                ui.painter().galley(b.min + vec2(14.0, 2.0), g, ink);
+                                if ui.interact(b.expand(5.0), resp.id.with("stack"), Sense::click()).on_hover_text(if in_open { "Close this stack" } else { "Open this stack" }).clicked() {
+                                    self.toggle_stack(f);
+                                }
                             }
                             if in_open {
                                 ui.painter().hline(r.x_range(), r.bottom() + 2.0, Stroke::new(2.0, TEXT2));
@@ -3914,7 +3666,8 @@ impl App {
                             let in_multi = self.lib_multi.contains(f);
                             let sel = self.lib_sel.as_ref() == Some(f) || in_multi;
                             if sel {
-                                ui.painter().rect_stroke(r.expand(2.0), 7.0, Stroke::new(2.0, ACCENT), egui::StrokeKind::Outside);
+                                // 3 px beyond the picture is what the scroll area lets through at its edges.
+                                ui.painter().rect_stroke(r.expand(1.0), 7.0, Stroke::new(2.0, ACCENT), egui::StrokeKind::Outside);
                             } else if resp.hovered() {
                                 ui.painter().rect_stroke(r.expand(1.0), 7.0, Stroke::new(1.0, hex(0x55555C)), egui::StrokeKind::Outside);
                             }
@@ -3931,48 +3684,28 @@ impl App {
                                 Some(o) => format!("{} · {}", o.file_name().unwrap_or_default().to_string_lossy(), f.extension().unwrap_or_default().to_string_lossy().replace("copy", "copy ")),
                                 None => f.file_name().unwrap_or_default().to_string_lossy().to_string(),
                             };
-                            ui.add(egui::Label::new(RichText::new(name).size(12.0).color(if sel { TEXT } else { LABEL })).truncate());
+                            // Among several selected, the one the panel on the right shows is inverted.
+                            let main = in_multi && self.lib_sel.as_ref() == Some(f);
+                            let text = RichText::new(name).size(12.0).color(if main { INK } else if sel { TEXT } else { LABEL });
+                            ui.add(egui::Label::new(if main { text.background_color(BONE) } else { text }).truncate());
                         });
                     }
                 });
             }
         });
+        self.grid_drawn(drawn.state.clamped_offset().y, drawn.inner_rect.height(), cols, pitch);
+        self.drop_hint(ui, area);
         if let Some(f) = select {
-            // Ctrl/Cmd-click adds or removes one photo; Shift-click selects a run (for panoramas).
-            if cmd || shift {
-                if self.lib_multi.is_empty()
-                    && let Some(s) = &self.lib_sel
-                {
-                    self.lib_multi.push(s.clone());
-                }
-                if shift {
-                    let (a, b) = (self.lib_sel.as_ref().and_then(|s| visible.iter().position(|v| v == s)), visible.iter().position(|v| *v == f));
-                    if let (Some(a), Some(b)) = (a, b) {
-                        for v in &visible[a.min(b)..=a.max(b)] {
-                            if !self.lib_multi.contains(v) {
-                                self.lib_multi.push(v.clone());
-                            }
-                        }
-                    }
-                } else if let Some(i) = self.lib_multi.iter().position(|v| *v == f) {
-                    self.lib_multi.remove(i);
-                } else {
-                    self.lib_multi.push(f.clone());
-                }
-                if self.lib_multi.len() >= 2 {
-                    self.status = format!("{} frames selected. Right-click them, or use the menus, for what you can do with them", self.lib_multi.len());
-                }
-            } else {
-                self.lib_multi.clear();
-            }
-            self.lib_sel = Some(f);
+            // Ctrl/Cmd-click adds or removes one photo; Shift-click selects everything up to it.
+            self.click_photo(&visible, &f, cmd, shift);
         }
         if let Some(f) = right {
             // The menu is for the frame under the pointer: it becomes the selection, unless it is part of it.
-            if !self.lib_multi.contains(&f) {
-                self.lib_multi.clear();
+            if self.lib_multi.contains(&f) {
+                self.lib_sel = Some(f);
+            } else {
+                self.click_photo(&visible, &f, false, false);
             }
-            self.lib_sel = Some(f);
         }
         if let Some(f) = open {
             self.select(ui.ctx(), f);
@@ -3991,8 +3724,13 @@ impl App {
                     && small_action(ui, "Save search", false).on_hover_text("A smart collection runs this search over this folder and its subfolders, and stays up to date").clicked()
                 {
                     let name = format!("{q} · {}", dir.file_name().unwrap_or_default().to_string_lossy());
-                    self.collections.push(crate::library::Collection { name, query: q, folder: dir, ..Default::default() });
-                    self.save_collections();
+                    if self.collections.iter().any(|c| c.name == name) {
+                        self.status = format!("{name} is saved already");
+                    } else {
+                        self.status = format!("Saved as the collection {name}");
+                        self.collections.push(crate::library::Collection { name, query: q, folder: dir, ..Default::default() });
+                        self.save_collections();
+                    }
                 }
                 if self.new_coll.is_none() && small_action(ui, "+ New", false).on_hover_text("A collection of the selected photos (or an empty one)").clicked() {
                     let files = if self.lib_multi.is_empty() { self.lib_sel.clone().into_iter().collect() } else { self.lib_multi.clone() };
@@ -4011,17 +3749,27 @@ impl App {
             }
             let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
             let done = (resp.has_focus() || resp.lost_focus()) && enter;
-            let cancel = resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
-            if done || cancel {
+            // Esc has taken the focus away already when it gets here.
+            let cancel = (resp.has_focus() || resp.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Escape));
+            if done || cancel || resp.lost_focus() && name.trim().is_empty() {
                 ui.memory_mut(|m| m.data.remove::<bool>(id));
             }
-            if done && !name.trim().is_empty() {
+            // Two of one name could not be told apart: the open one is known by its name.
+            let same = self.collections.iter().any(|c| c.name.eq_ignore_ascii_case(name.trim()));
+            if same {
+                ui.label(RichText::new("Another collection has this name.").size(11.5).color(TEXT2));
+            }
+            if cancel {
+                self.new_coll = None;
+            } else if done && same {
+                resp.request_focus();
+            } else if done && !name.trim().is_empty() {
                 let c = crate::library::Collection { name: name.trim().to_string(), files: files.clone(), ..Default::default() };
                 self.status = format!("Collection {} made", c.name);
                 self.collections.push(c);
                 self.new_coll = None;
                 self.save_collections();
-            } else if cancel || (done && name.trim().is_empty()) {
+            } else if resp.lost_focus() && name.trim().is_empty() {
                 self.new_coll = None;
             }
         }
@@ -4041,226 +3789,6 @@ impl App {
         if let Some(i) = open {
             self.open_collection(i);
         }
-    }
-
-    /// Keywords of the selected photo (or of every selected photo, when several are): chips with ×, and a field.
-    /// Title and caption of the selected photo, saved with its edits when a field loses focus.
-    fn caption_panel(&mut self, ui: &mut Ui, f: &Path) {
-        if self.info_text.0.as_deref() != Some(f) {
-            let q = if self.current.as_deref() == Some(f) { self.params.clone() } else { params_for(f) };
-            self.info_text = (Some(f.to_path_buf()), q.title, q.caption);
-        }
-        ui.add_space(12.0);
-        ui.label(caps("Title and caption"));
-        let t = ui.add(egui::TextEdit::singleline(&mut self.info_text.1).hint_text("Title").desired_width(f32::INFINITY));
-        let c = ui.add(egui::TextEdit::multiline(&mut self.info_text.2).hint_text("Caption").desired_rows(2).desired_width(f32::INFINITY));
-        if t.lost_focus() || c.lost_focus() {
-            let (title, caption) = (self.info_text.1.trim().to_string(), self.info_text.2.trim().to_string());
-            let mut q = params_for(f);
-            if q.title != title || q.caption != caption {
-                (q.title, q.caption) = (title.clone(), caption.clone());
-                if write_params(f, &q).is_ok() && self.current.as_deref() == Some(f) {
-                    (self.params.title, self.params.caption) = (title.clone(), caption.clone());
-                    for h in &mut self.history {
-                        (h.title, h.caption) = (title.clone(), caption.clone());
-                    }
-                }
-                self.reindex(f);
-            }
-        }
-    }
-
-    fn keywords_panel(&mut self, ui: &mut Ui, f: &Path) {
-        let targets: Vec<PathBuf> = if self.lib_multi.len() >= 2 && self.lib_multi.iter().any(|m| m == f) { self.lib_multi.clone() } else { vec![f.to_path_buf()] };
-        let kws = params_for(f).keywords;
-        ui.add_space(12.0);
-        ui.horizontal(|ui| {
-            ui.label(caps("Keywords"));
-            if targets.len() > 1 {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(RichText::new(format!("{} photos", targets.len())).size(11.0).color(TEXT3)));
-            }
-        });
-        let mut remove = None;
-        // Only take a row for chips when there are some; an empty row left a gap under the heading.
-        if !kws.is_empty() { ui.horizontal_wrapped(|ui| {
-            for k in &kws {
-                if chip(ui, &format!("{k}  ×"), false).on_hover_text("Remove").clicked() {
-                    remove = Some(k.clone());
-                }
-            }
-        }); }
-        let resp = ui.add(egui::TextEdit::singleline(&mut self.kw_text).hint_text("Add keywords, for example street, Lisbon").desired_width(f32::INFINITY));
-        let add = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        let mut change: Option<(Vec<String>, Option<String>)> = None;
-        if add {
-            let new = crate::library::split_keywords(&self.kw_text);
-            self.kw_text.clear();
-            if !new.is_empty() {
-                change = Some((new, None));
-            }
-            resp.request_focus();
-        }
-        if let Some(r) = remove {
-            change = Some((vec![], Some(r)));
-        }
-        if let Some((add, rm)) = change {
-            for t in &targets {
-                let mut q = params_for(t);
-                for k in &add {
-                    if !q.keywords.iter().any(|o| o.eq_ignore_ascii_case(k)) {
-                        q.keywords.push(k.clone());
-                    }
-                }
-                if let Some(r) = &rm {
-                    q.keywords.retain(|o| !o.eq_ignore_ascii_case(r));
-                }
-                if write_params(t, &q).is_ok() {
-                    self.meta.insert(t.clone(), Meta::of(&q));
-                    // The open photo's settings in memory must not write the old keywords back.
-                    if self.current.as_deref() == Some(t.as_path()) {
-                        self.params.keywords = q.keywords.clone();
-                        for h in &mut self.history {
-                            h.keywords = q.keywords.clone();
-                        }
-                    }
-                }
-                self.reindex(t);
-            }
-        }
-    }
-
-    fn library_info(&mut self, ui: &mut Ui) {
-        let Some(f) = self.lib_sel.clone() else {
-            ui.label(RichText::new("Select a frame").color(TEXT3));
-            return;
-        };
-        let w = ui.available_width();
-        match self.thumb(&f) {
-            Some(t) => {
-                let (r, _) = ui.allocate_exact_size(vec2(w, w / 1.5), Sense::hover());
-                ui.painter().rect_filled(r, 6.0, CARD);
-                egui::Image::new(t).corner_radius(4).paint_at(ui, fit_rect(t, r));
-            }
-            None => {
-                let (r, _) = ui.allocate_exact_size(vec2(w, w / 1.5), Sense::hover());
-                ui.painter().rect_filled(r, 6.0, CARD);
-            }
-        }
-        ui.add_space(6.0);
-        ui.add(egui::Label::new(RichText::new(f.file_name().unwrap_or_default().to_string_lossy()).family(semi()).size(14.0)).truncate());
-        ui.add_space(8.0);
-        let real = load::copy_of(&f).unwrap_or(f.clone());
-        let meta = std::fs::metadata(&real).ok();
-        let mm = self.meta.get(&f).copied();
-        // The camera's details, read once for the selected photo (search already finds by them: iso>1600, f<2.8).
-        if self.info_shot.as_ref().is_none_or(|(p, _)| *p != real) {
-            self.info_shot = Some((real.clone(), crate::lens::shot(&real)));
-        }
-        let shot = self.info_shot.as_ref().and_then(|(_, s)| s.clone()).unwrap_or_default();
-        let camera = [shot.make.trim(), shot.model.trim()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" ");
-        // "NIKON CORPORATION NIKON D3S" reads as "NIKON D3S".
-        let camera = match shot.make.split_whitespace().next() { Some(m) if shot.model.to_lowercase().starts_with(&m.to_lowercase()) => shot.model.trim().to_string(), _ => camera };
-        let shutter = if shot.shutter <= 0.0 { String::new() } else if shot.shutter < 0.5 { format!("1/{} s", (1.0 / shot.shutter).round()) } else { format!("{} s", (shot.shutter * 10.0).round() / 10.0) };
-        let exposure = [
-            if shot.focal > 0.0 { format!("{:.0} mm", shot.focal) } else { String::new() },
-            if shot.fnum > 0.0 { format!("f/{}", (shot.fnum * 10.0).round() / 10.0) } else { String::new() },
-            shutter,
-            if shot.iso > 0.0 { format!("ISO {:.0}", shot.iso) } else { String::new() },
-        ].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("  ");
-        let taken = shot.taken.get(..16).map(|t| t.replacen(':', "-", 2)).unwrap_or_default();
-        let rows = [
-            ("Type", if load::is_raw(&real) { format!("{} raw", ext_of(&real)) } else { ext_of(&real) }),
-            ("File size", meta.as_ref().map(|m| if m.len() < 1_000_000 { format!("{:.0} KB", (m.len() as f64 / 1e3).ceil()) } else { format!("{:.1} MB", m.len() as f64 / 1e6) }).unwrap_or_default()),
-            ("Status", match mm { Some(m) if m.neg => "Film scan".into(), Some(m) if m.edited => "Edited".into(), _ => if real != f { "Virtual copy".into() } else { "Unedited".into() } }),
-            ("Camera", camera),
-            ("Lens", shot.lens.trim().to_string()),
-            ("Exposure", exposure),
-            ("Taken", taken),
-        ];
-        let rows: Vec<_> = rows.into_iter().filter(|(_, v)| !v.is_empty()).collect();
-        for (k, v) in rows {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(k).size(12.0).color(TEXT3));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(RichText::new(v).size(12.0)));
-            });
-        }
-        let gps = if self.current.as_ref() == Some(&f) { self.params.gps } else { mm.and_then(|m| m.gps) };
-        if let Some(g) = gps {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Location").size(12.0).color(TEXT3));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add(egui::Button::new(RichText::new("Map").size(12.0)).small()).on_hover_text("Open this place on OpenStreetMap").clicked() {
-                        ui.ctx().open_url(egui::OpenUrl::new_tab(crate::geotag::map_url(&g.gps())));
-                    }
-                    ui.label(RichText::new(crate::geotag::describe(&g.gps())).size(12.0));
-                });
-            });
-        }
-        // Rating and flag, also on the keyboard: 0–5, P pick, X reject, U clear.
-        let m = self.meta.get(&f).copied().unwrap_or_default();
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Rating").size(12.0).color(TEXT3));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                for (flag, name) in [(-1i8, "Reject"), (1, "Pick")] {
-                    if chip(ui, name, m.flag == flag).on_hover_text(if flag > 0 { "P" } else { "X" }).clicked() {
-                        self.rate(&f, None, Some(if m.flag == flag { 0 } else { flag }), None);
-                    }
-                }
-                // 24 px per star: the minimum target size. Empty stars use the control border colour (3:1).
-                let (r, resp) = ui.allocate_exact_size(vec2(120.0, 24.0), Sense::click());
-                let hover = resp.hover_pos().map(|p| (((p.x - r.left()) / 24.0) as u8 + 1).min(5));
-                for i in 0..5u8 {
-                    let c = pos2(r.left() + 12.0 + i as f32 * 24.0, r.center().y);
-                    let lit = i < hover.unwrap_or(m.rating);
-                    paint_stars(ui.painter(), c, 1, 6.5, if lit { if hover.is_some() { TEXT2 } else { ACCENT } } else { BTN_BORDER });
-                }
-                if resp.clicked()
-                    && let Some(p) = resp.interact_pointer_pos()
-                {
-                    let n = (((p.x - r.left()) / 24.0) as u8 + 1).min(5);
-                    self.rate(&f, Some(if n == m.rating { 0 } else { n }), None, None);
-                }
-            });
-        });
-        ui.horizontal(|ui| {
-            // The colour's name too, so the label doesn't rely on colour alone.
-            let name = m.label.checked_sub(1).and_then(|k| ["Red", "Yellow", "Green", "Blue", "Purple"].get(k as usize)).map_or(String::new(), |n| format!(" · {n}"));
-            ui.label(RichText::new(format!("Label{name}")).size(12.0).color(TEXT3));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                for k in (0..5u8).rev() {
-                    let (r, resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
-                    let on = m.label == k + 1;
-                    ui.painter().circle_filled(r.center(), if on { 6.5 } else { 5.5 }, LABEL_COLORS[k as usize].gamma_multiply(if on { 1.0 } else { 0.8 }));
-                    if on {
-                        ui.painter().circle_stroke(r.center(), 7.5, Stroke::new(1.0, TEXT));
-                    }
-                    if resp.on_hover_text(["Red", "Yellow", "Green", "Blue", "Purple"][k as usize]).clicked() {
-                        self.rate(&f, None, None, Some(k + 1));
-                    }
-                }
-            });
-        });
-        self.keywords_panel(ui, &f);
-        self.caption_panel(ui, &f);
-        ui.add_space(12.0);
-        ui.columns(2, |c| {
-            if c[0].add(egui::Button::new("Open as negative").min_size(vec2(c[0].available_width(), 32.0))).clicked() {
-                let mut q = params_for(&f);
-                q.neg.enabled = true;
-                if write_params(&f, &q).is_ok() {
-                    self.meta.insert(f.clone(), Meta::of(&q));
-                }
-                self.module = Module::Negative;
-                self.select(c[0].ctx(), f.clone());
-            }
-            c[1].scope(|ui| {
-                ui.spacing_mut().interact_size.x = ui.available_width();
-                if ui.add(egui::Button::new(RichText::new("Open in Develop").color(INK).family(semi())).fill(BONE).stroke(Stroke::NONE).min_size(vec2(ui.available_width(), 32.0))).clicked() {
-                    self.module = Module::Develop;
-                    self.select(ui.ctx(), f.clone());
-                }
-            });
-        });
     }
 
     /// Roll notes for the open folder, and the selected frame's own notes. Saved as they are typed.
@@ -4393,6 +3921,9 @@ impl App {
             let mut fr = r.frame(&f);
             ui.add_space(10.0);
             ui.label(caps("This frame"));
+            if self.module == Module::Library && self.lib_multi.len() > 1 {
+                ui.label(RichText::new(format!("Only {key}, not all that are selected.")).size(11.5).color(TEXT2));
+            }
             let mut fc = false;
             let (ap_empty, fl_empty) = (fr.aperture <= 0.0, fr.focal <= 0.0);
             fc |= row(ui, "Aperture", &mut |ui: &mut Ui| number(ui, ap_empty, |ui| ui.add(egui::DragValue::new(&mut fr.aperture).range(0.0..=64.0).speed(0.1).custom_formatter(|v, _| if v <= 0.0 { "Not noted".into() } else { format!("f/{v:.1}") }))));
@@ -5722,8 +5253,10 @@ impl App {
             return;
         }
         let cur = self.lib_sel.as_ref().and_then(|s| vis.iter().position(|f| f == s));
+        self.lib.fresh = false;
         let i = cur.map_or(0, |i| (i as isize + d).clamp(0, vis.len() as isize - 1) as usize);
         self.lib_sel = Some(vis[i].clone());
+        self.select_one();
     }
 
     fn add_snapshot(&mut self) {
@@ -5775,21 +5308,6 @@ impl App {
 }
 
 const ASPECTS: [(&str, Option<f32>); 7] = [("Free", None), ("1:1", Some(1.0)), ("4:5", Some(0.8)), ("2:3", Some(2.0 / 3.0)), ("3:2", Some(1.5)), ("16:9", Some(16.0 / 9.0)), ("Custom", None)];
-struct ImportDlg {
-    src: String,
-    opts: crate::import::ImportOpts,
-    /// The plan, and the source and settings it was made for.
-    plan: Option<((String, crate::import::ImportOpts), Vec<crate::import::Job>)>,
-    /// Camera details of the photos on the card, read once (shared with the planning thread).
-    shots: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, crate::lens::Shot>>>,
-    /// A plan being made on a thread, and what it is for.
-    planning: Option<((String, crate::import::ImportOpts), std::sync::mpsc::Receiver<Vec<crate::import::Job>>)>,
-    /// The source and settings last seen, and when they changed, so planning waits for typing to pause.
-    seen: (String, crate::import::ImportOpts),
-    changed: f64,
-    /// Cards plugged in, and when that was last looked at.
-    cards: (f64, Vec<PathBuf>),
-}
 
 /// How far to turn the photo (degrees, positive = clockwise on screen) so the line a→b becomes level, or upright
 /// when it is steeper than 45°. None for a line too short to mean anything.
@@ -5891,6 +5409,7 @@ impl eframe::App for App {
     /// A caption still being typed is not saved until its field loses focus: save it when the window closes.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.commit();
+        self.close_library();
         self.finish_jobs();
         crate::saver::at_exit();
     }

@@ -560,7 +560,7 @@ impl App {
     /// Subfolders can be printed along when the whole folder is: not for a selection, a filter or a collection.
     fn can_print_tree(&self) -> bool {
         self.folder.is_some() && self.collection.is_none() && self.export_sel.is_empty() && self.lib_multi.len() < 2 && !self.subdirs.is_empty()
-            && self.lib_query.trim().is_empty() && self.lib_rating == 0 && self.lib_status == 0 && self.lib_filter == [true; 4]
+            && self.lib_query.trim().is_empty() && !self.filters_on()
     }
 
     // ---------- the dialog ----------

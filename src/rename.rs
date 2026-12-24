@@ -22,7 +22,7 @@ pub fn plan(files: &[PathBuf], pattern: &str, roll: &str) -> Vec<(PathBuf, PathB
     let mut out = vec![];
     // Each folder is listed once: listing it again for every photo made big rolls (and network folders) slow.
     // With it go the stems of the photos in it that stay.
-    let mut listings: std::collections::HashMap<PathBuf, (Vec<(String, PathBuf)>, HashSet<String>)> = Default::default();
+    let mut listings: std::collections::HashMap<PathBuf, (Listing, HashSet<String>)> = Default::default();
     for (n, (dir, stem, members)) in groups.iter().enumerate() {
         let first = &members[0];
         let p = crate::params_for(first);
@@ -32,7 +32,7 @@ pub fn plan(files: &[PathBuf], pattern: &str, roll: &str) -> Vec<(PathBuf, PathB
         // only differ in their ending may not get the same stem either: they would pass for a RAW+JPEG pair, and
         // two RAWs would share one Lightroom XMP file.
         let (listing, staying) = listings.entry(dir.clone()).or_insert_with(|| {
-            let all: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| (e.file_name().to_string_lossy().to_string(), e.path())).collect();
+            let all = list(dir);
             let staying = all.iter().filter(|(_, f)| crate::load::is_supported(f) && !moving.contains(f)).filter_map(|(_, f)| Some(f.file_stem()?.to_string_lossy().into_owned())).collect();
             (all, staying)
         });
@@ -57,15 +57,7 @@ pub fn plan(files: &[PathBuf], pattern: &str, roll: &str) -> Vec<(PathBuf, PathB
         for m in members {
             let to = dir.join(with_stem(m, &new_stem));
             out.push((m.clone(), to.clone()));
-            // Companions named after the whole file name: sidecar, damaged sidecar, virtual copies.
-            let name = m.file_name().unwrap_or_default().to_string_lossy().to_string();
-            let new_name = to.file_name().unwrap_or_default().to_string_lossy().to_string();
-            let prefix = format!("{name}.");
-            for (n, path) in listing.iter() {
-                if let Some(rest) = n.strip_prefix(&prefix) {
-                    out.push((path.clone(), dir.join(format!("{new_name}.{rest}"))));
-                }
-            }
+            out.extend(companions(listing, m, &to));
             // Only a RAW owns `IMG_1.xmp` (see `xmp_path`): renaming the JPEG of a pair must leave the RAW's alone.
             let xmp = crate::xmp_path(m);
             if !xmp_done && !xmp.as_os_str().is_empty() && xmp.exists() {
@@ -73,6 +65,39 @@ pub fn plan(files: &[PathBuf], pattern: &str, roll: &str) -> Vec<(PathBuf, PathB
                 xmp_done = true;
             }
         }
+    }
+    out
+}
+
+/// The names in a folder, with their paths.
+type Listing = Vec<(String, PathBuf)>;
+
+fn list(dir: &Path) -> Listing {
+    std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| (e.file_name().to_string_lossy().to_string(), e.path())).collect()
+}
+
+/// What is named after the whole file name of photo `a` (its sidecar, a damaged one, virtual copies), and where each
+/// goes when the photo becomes `b`.
+fn companions(listing: &Listing, a: &Path, b: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let prefix = format!("{}.", a.file_name().unwrap_or_default().to_string_lossy());
+    let new = b.file_name().unwrap_or_default().to_string_lossy();
+    listing.iter().filter_map(|(n, path)| Some((path.clone(), b.with_file_name(format!("{new}.{}", n.strip_prefix(&prefix)?))))).collect()
+}
+
+/// `plan`, with what came to belong to its photos after it was made: a rating given or a virtual copy made since the
+/// preview, or since the rename that is being undone. Left behind, it would be lost to the photo.
+fn complete(plan: &[(PathBuf, PathBuf)]) -> Vec<(PathBuf, PathBuf)> {
+    let mut have: HashSet<PathBuf> = plan.iter().map(|(a, _)| a.clone()).collect();
+    let mut listings: std::collections::HashMap<PathBuf, Listing> = Default::default();
+    let mut out = plan.to_vec();
+    for (a, b) in plan.iter().filter(|(a, _)| crate::load::is_supported(a)) {
+        let dir = a.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let mut more = companions(listings.entry(dir.to_path_buf()).or_insert_with(|| list(dir)), a, b);
+        let xmp = crate::xmp_path(a);
+        if !xmp.as_os_str().is_empty() && xmp.exists() {
+            more.push((xmp, b.with_extension("xmp")));
+        }
+        out.extend(more.into_iter().filter(|(a, _)| have.insert(a.clone())));
     }
     out
 }
@@ -89,6 +114,7 @@ pub fn apply(plan: &[(PathBuf, PathBuf)]) -> Result<usize, String> {
     if plan.is_empty() {
         return Ok(0);
     }
+    let plan = &complete(plan);
     refuse_clash(plan)?;
     if let Some((a, _)) = plan.iter().find(|(a, _)| !a.exists()) {
         return Err(format!("{} is not there any more", a.display()));
@@ -232,6 +258,7 @@ pub fn undo(dir: &Path) -> Result<usize, String> {
     if back.is_empty() {
         return Err("none of the renamed files are here any more".into());
     }
+    let back = complete(&back);
     // A new photo may have taken an old name since (cameras restart numbering): never rename over it.
     refuse_clash(&back).map_err(|e| format!("{e}, so the rename can't be undone"))?;
     let n = move_all(&back)?;
@@ -294,6 +321,28 @@ mod tests {
         assert_eq!(keys(&dir), vec![("other.tif".into(), 4.0), ("roll-001.tif".into(), 2.8), ("roll-001.tif.copy2".into(), 8.0)]);
         undo(&dir).unwrap();
         assert_eq!(keys(&dir), vec![("other.tif".into(), 4.0), ("scan.tif".into(), 2.8), ("scan.tif.copy2".into(), 8.0)]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn what_is_added_after_the_preview_or_the_rename_moves_too() {
+        let dir = std::env::temp_dir().join(format!("ferrotype-rename5-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let put = |n: &str| std::fs::write(dir.join(n), n).unwrap();
+        let has = |n: &str| dir.join(n).exists();
+        put("A.NEF");
+        put("B.jpg");
+        let plan = plan(&[dir.join("A.NEF"), dir.join("B.jpg")], "trip-{n}", "");
+        // Rated after the preview was made.
+        put("A.NEF.ferrotype.json");
+        apply(&plan).unwrap();
+        assert!(has("trip-001.NEF.ferrotype.json") && !has("A.NEF.ferrotype.json"));
+        // Rated, and a virtual copy made, after the rename.
+        ["trip-002.jpg.ferrotype.json", "trip-001.NEF.copy2.ferrotype.json", "trip-001.xmp"].into_iter().for_each(put);
+        undo(&dir).unwrap();
+        assert!(["A.NEF", "A.NEF.ferrotype.json", "A.NEF.copy2.ferrotype.json", "A.xmp", "B.jpg", "B.jpg.ferrotype.json"].into_iter().all(has));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 6);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

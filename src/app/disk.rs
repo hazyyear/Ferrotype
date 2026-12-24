@@ -195,7 +195,7 @@ impl App {
                 self.thumb_ready.remove(f);
             }
             self.files.extend(added.iter().cloned());
-            load::sort_photos(&mut self.files);
+            self.sort_again();
         }
         for f in &changed {
             self.meta.remove(f); // it comes with the new thumbnail

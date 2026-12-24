@@ -4,13 +4,12 @@
 //! To add a command: a `Cmd`, its line in `name` (and `label` if it carries a count), when it can't run in `why`,
 //! what it does in `run`, and its place in `bar`. A key goes in `KEYED` (one that can be changed) or `CHORDS`.
 use super::*;
+use crate::library::Sort;
 use egui::{Key, Popup, PopupCloseBehavior};
 use egui::containers::menu::{MenuBar, MenuButton, MenuConfig, SubMenu};
 
 /// Height of the top bar: the menus and the status on one line, the tabs and the everyday buttons on the next.
 pub(super) const TOP_H: f32 = 62.0;
-/// Rolls listed under File, Open recent.
-const RECENT_MAX: usize = 10;
 /// Photos the Library's undo steps may hold in all (their settings before and after), so memory stays small.
 const UNDO_PHOTOS: usize = 5000;
 /// The undo step of Pick the sharpest of each burst.
@@ -61,6 +60,9 @@ pub(super) enum Cmd {
     Flag(i8),
     Label(u8),
     Rotate(bool),
+    /// Top to bottom, or left to right.
+    Flip(bool),
+    SavePreset,
     Snapshot,
     VirtualCopy,
     RemoveCopy,
@@ -71,13 +73,24 @@ pub(super) enum Cmd {
     // View
     Go(Module),
     Show(View),
+    /// 100%, or back to the whole photo.
     Zoom,
+    ZoomIn,
+    ZoomOut,
+    ZoomFit,
+    ZoomFill,
     Clipping,
     Scope(usize),
     Compare,
     FocusCheck,
     StackBursts,
     OpenStack,
+    Sort(Sort),
+    /// The other way round.
+    SortTurn,
+    ClearFilters,
+    /// The photos in the folder's folders too.
+    Tree,
     Next,
     Prev,
     Panels,
@@ -86,8 +99,10 @@ pub(super) enum Cmd {
     Crop,
     CropGuide,
     CropTurn,
+    CropPicture,
     Heal,
     Mask(Draw),
+    ShowMask,
     Target,
     Sample,
     PickWb,
@@ -104,7 +119,6 @@ pub(super) enum Cmd {
     AddSelected(usize),
     RenameCollection(usize),
     DeleteCollection(usize),
-    // Snapshots of the open photo
     // Help
     Keys,
     Source,
@@ -192,6 +206,11 @@ const CHORDS: &[(Cmd, Held, Key)] = &[
     (Cmd::Nothing, Held::Cmd, Key::D),
     (Cmd::Find, Held::Cmd, Key::F),
     (Cmd::Settings, Held::Cmd, Key::Comma),
+    // Over the photo `zoom_keys` takes these first.
+    (Cmd::ZoomIn, Held::Cmd, Key::Plus),
+    (Cmd::ZoomIn, Held::Cmd, Key::Equals),
+    (Cmd::ZoomOut, Held::Cmd, Key::Minus),
+    (Cmd::ZoomFit, Held::Cmd, Key::Num0),
     (Cmd::Next, Held::Cmd, Key::ArrowRight),
     (Cmd::Prev, Held::Cmd, Key::ArrowLeft),
     (Cmd::FullScreen, if cfg!(target_os = "macos") { Held::CtrlCmd } else { Held::None }, if cfg!(target_os = "macos") { Key::F } else { Key::F11 }),
@@ -301,8 +320,6 @@ pub(super) struct MenuUi {
     ctx: Option<egui::Context>,
     /// Chosen in a menu, run at the start of the next frame: menus are drawn while the app is borrowed.
     chosen: std::cell::RefCell<Option<(Cmd, Vec<PathBuf>)>>,
-    /// Rolls opened lately, newest first.
-    recent: Vec<PathBuf>,
     /// Changes made while browsing, and how many of them are done (Undo steps back, Redo forward).
     steps: Vec<Step>,
     step_at: usize,
@@ -336,14 +353,10 @@ impl Default for MenuUi {
             }
         });
         MenuUi {
-            ctx: None, chosen: Default::default(), recent: recent_file().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
+            ctx: None, chosen: Default::default(),
             steps: vec![], step_at: 0, jobs, running: 0, roll_running: 0, bare: false, find: false, paste_on: vec![], about: false, ask: None, rename: None, keys_note: String::new(), keys_before: None,
         }
     }
-}
-
-fn recent_file() -> Option<PathBuf> {
-    Some(keys::dirs_config()?.join("recent.json"))
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {
@@ -474,7 +487,7 @@ impl App {
         let neg = self.module == Module::Negative;
         match c {
             Cmd::OpenRoll => "Open roll…".into(),
-            Cmd::Recent(i) => self.menu.recent.get(i).map_or(String::new(), |d| d.file_name().map_or_else(|| d.display().to_string(), |n| n.to_string_lossy().to_string())),
+            Cmd::Recent(i) => self.lib.prefs.recent.get(i).map_or(String::new(), |d| d.file_name().map_or_else(|| d.display().to_string(), |n| n.to_string_lossy().to_string())),
             Cmd::ForgetRecent => "Clear this list".into(),
             Cmd::Import => "Import from a card…".into(),
             Cmd::Print if self.browsing() => format!("Print {}…", frames(self.print_frames().len())),
@@ -510,6 +523,8 @@ impl App {
             Cmd::Flag(_) => "No flag".into(),
             Cmd::Label(l) => ["Red", "Yellow", "Green", "Blue", "Purple"].get(l.saturating_sub(1) as usize).unwrap_or(&"").to_string(),
             Cmd::Rotate(cw) => if cw { "Rotate right" } else { "Rotate left" }.into(),
+            Cmd::Flip(v) => if v { "Flip vertical" } else { "Flip horizontal" }.into(),
+            Cmd::SavePreset => "Save preset…".into(),
             Cmd::Snapshot => "New snapshot".into(),
             Cmd::VirtualCopy => if many { format!("Make {n} virtual copies") } else { "Make a virtual copy".into() },
             Cmd::RemoveCopy => if many { format!("Remove {n} virtual copies…") } else { "Remove this virtual copy…".into() },
@@ -522,13 +537,24 @@ impl App {
             Cmd::Show(View::Before) => if neg { "Negative" } else { "Before" }.into(),
             Cmd::Show(View::Wipe) => "Split".into(),
             Cmd::Show(View::Split) => "2-up".into(),
-            Cmd::Zoom => "1:1 zoom".into(),
+            Cmd::Zoom => "Zoom to 100%".into(),
+            Cmd::ZoomIn => "Zoom in".into(),
+            Cmd::ZoomOut => "Zoom out".into(),
+            Cmd::ZoomFit => "Fit".into(),
+            Cmd::ZoomFill => "Fill".into(),
             Cmd::Clipping => "Show clipping".into(),
             Cmd::Scope(k) => ["Histogram", "Waveform", "Parade", "Vector"][k.min(3)].into(),
             Cmd::Compare => "Compare two frames".into(),
             Cmd::FocusCheck => "Focus check".into(),
             Cmd::StackBursts => "Stack bursts".into(),
             Cmd::OpenStack => match on.first().map(|f| self.burst_badge(f)) { Some((k, _)) if k > 0 => format!("Open stack ({k} frames)"), _ => "Close stack".into() },
+            Cmd::Sort(s) => Sort::ALL.iter().find(|x| x.0 == s).map_or("", |x| x.1).into(),
+            Cmd::SortTurn => {
+                let (now, back) = (self.lib.prefs.sort, self.lib.prefs.reversed);
+                Sort::ALL.iter().find(|x| x.0 == now).map_or("", |x| x.2[!back as usize]).into()
+            }
+            Cmd::ClearFilters => "Clear filters".into(),
+            Cmd::Tree => "Show photos in its folders too".into(),
             Cmd::Next => "Next frame".into(),
             Cmd::Prev => "Previous frame".into(),
             Cmd::Panels => "Hide panels".into(),
@@ -536,6 +562,8 @@ impl App {
             Cmd::Crop => "Crop".into(),
             Cmd::CropGuide => "Next crop guide".into(),
             Cmd::CropTurn => "Turn the crop ratio".into(),
+            Cmd::CropPicture => "Crop to the picture".into(),
+            Cmd::ShowMask => "Show the mask".into(),
             Cmd::Heal => "Heal".into(),
             Cmd::Mask(d) => match d { Draw::Linear => "Linear", Draw::Radial => "Radial", Draw::Brush => "Brush" }.into(),
             Cmd::Target => "Targeted adjustment".into(),
@@ -570,7 +598,7 @@ impl App {
         const SEVERAL: &str = "Select two or more frames in the Library first (Ctrl/Cmd-click or Shift-click)";
         const MERGING: &str = "Another merge is still running";
         match c {
-            Cmd::ForgetRecent => no(self.menu.recent.is_empty(), "No rolls opened yet"),
+            Cmd::ForgetRecent => no(self.lib.prefs.recent.is_empty(), "No rolls opened yet"),
             Cmd::Import => no(self.import_busy, "An import is still running"),
             Cmd::Print | Cmd::PrintAgain if browsing => no(self.files.is_empty(), FIRST).or_else(|| no(self.print_frames().is_empty(), "Every frame shown is a reject, and rejects aren't printed")),
             Cmd::Print | Cmd::PrintAgain => no(self.photo.is_none(), "Open a frame first"),
@@ -584,11 +612,16 @@ impl App {
             Cmd::Paste | Cmd::PasteSome => no(self.copied.is_none(), "Copy a frame's settings first").or_else(|| no(on.is_empty(), FRAME)),
             Cmd::PastePrevious => no(!one_open, EDITING).or_else(|| no(self.prev_params.is_none(), "No frame was open before this one")),
             Cmd::Sync => no(!one_open, "Open the frame to copy from in Develop first"),
-            Cmd::Snapshot | Cmd::Clipping => no(!one_open, EDITING),
+            Cmd::Snapshot | Cmd::Clipping | Cmd::Flip(_) | Cmd::SavePreset | Cmd::CropPicture => no(!one_open || self.photo.is_none(), EDITING),
+            Cmd::ShowMask => no(self.module != Module::Develop || self.tool != Tool::Mask, "Choose a mask tool first"),
             Cmd::Scope(_) => no(!matches!(self.module, Module::Develop | Module::Negative), EDITING),
             Cmd::Show(View::Wipe) => no(self.module != Module::Develop, "Only in Develop").or_else(|| no(self.current.is_none(), EDITING)),
             Cmd::Show(_) => no(!one_open, EDITING),
-            Cmd::Zoom => no(!one_open || self.photo.is_none(), EDITING),
+            Cmd::Zoom | Cmd::ZoomIn | Cmd::ZoomOut | Cmd::ZoomFit | Cmd::ZoomFill if self.module == Module::Cull => no(self.lib_sel.is_none(), FIRST),
+            Cmd::Zoom | Cmd::ZoomIn | Cmd::ZoomOut | Cmd::ZoomFit | Cmd::ZoomFill => no(!one_open || self.photo.is_none(), EDITING).or_else(|| no(self.darkroom_view() != 0, "Close the darkroom view first")),
+            Cmd::Sort(_) | Cmd::SortTurn => no(self.files.is_empty(), FIRST),
+            Cmd::ClearFilters => no(!self.filters_on(), "No filter is on"),
+            Cmd::Tree => no(self.folder.is_none(), FIRST).or_else(|| no(self.subdirs.is_empty(), "This folder has no folders in it")),
             Cmd::CropGuide | Cmd::CropTurn => no(self.tool != Tool::Crop || self.module != Module::Develop, "Choose the Crop tool first"),
             Cmd::All => no(self.module != Module::Library && !self.on_sheet(), "Only in the Library").or_else(|| no(self.files.is_empty(), FIRST)),
             Cmd::Nothing => no(self.module != Module::Library && !self.on_sheet(), "Only in the Library").or_else(|| no(on.len() < 2, "Only one frame is selected")),
@@ -616,7 +649,11 @@ impl App {
             Cmd::Label(l) => Some(all(&|m| m.label == l)),
             Cmd::Go(m) => Some(self.module == m),
             Cmd::Show(v) => Some(!self.browsing() && self.view == v),
-            Cmd::Zoom => Some(self.zoom.is_some()),
+            Cmd::Zoom => Some(self.eye().is_some_and(|e| !e.fill && e.scale == 1.0)),
+            Cmd::ZoomFit => Some((!self.browsing() || self.module == Module::Cull) && self.eye().is_none()),
+            Cmd::ZoomFill => Some(self.eye().is_some_and(|e| e.fill)),
+            Cmd::Sort(s) => Some(self.lib.prefs.sort == s),
+            Cmd::ShowMask => Some(self.mask_ui.overlay_on()),
             Cmd::Clipping => Some(self.clip_view),
             Cmd::Scope(k) => Some(self.scope == k),
             Cmd::Compare => Some(self.module == Module::Cull && self.cull.compare),
@@ -647,7 +684,7 @@ impl App {
     /// More about commands whose name can't say it all.
     fn tip(&self, c: Cmd) -> Option<String> {
         Some(match c {
-            Cmd::Recent(i) => return self.menu.recent.get(i).map(|d| d.display().to_string()),
+            Cmd::Recent(i) => return self.lib.prefs.recent.get(i).map(|d| d.display().to_string()),
             Cmd::EditIn(i) => format!("Opens a 16-bit TIFF copy with your edits in {}. Save it there and it appears next to the original", self.editors.get(i)?.path.display()),
             Cmd::EditOther => "Opens a 16-bit TIFF copy with your edits in another program. Save it there and it appears next to the original".into(),
             Cmd::PrintAgain => "The same frames as Print…, straight to the last folder with the last settings".into(),
@@ -671,7 +708,7 @@ impl App {
     // ---------- the menus ----------
 
     fn recent_rows(&self) -> Vec<Row> {
-        let mut v: Vec<Row> = (0..self.menu.recent.len()).map(|i| Row::Do(Cmd::Recent(i))).collect();
+        let mut v: Vec<Row> = (0..self.lib.prefs.recent.len()).map(|i| Row::Do(Cmd::Recent(i))).collect();
         if !v.is_empty() {
             v.push(Row::Line);
         }
@@ -728,21 +765,22 @@ impl App {
             vec![
                 Do(Cmd::OpenDevelop), Do(Cmd::OpenNegative), Line,
                 stars, flag, label, Line,
-                Do(Cmd::Rotate(false)), Do(Cmd::Rotate(true)), Line,
-                Do(Cmd::Snapshot), Do(Cmd::VirtualCopy), Do(Cmd::RemoveCopy), Line,
+                Do(Cmd::Rotate(false)), Do(Cmd::Rotate(true)), Do(Cmd::Flip(false)), Do(Cmd::Flip(true)), Line,
+                Do(Cmd::SavePreset), Do(Cmd::Snapshot), Do(Cmd::VirtualCopy), Do(Cmd::RemoveCopy), Line,
                 self.collection_rows(n), Do(Cmd::TakeOut), Do(Cmd::Geotag),
             ],
             // View
             vec![
                 Do(Cmd::Go(Module::Library)), Do(Cmd::Go(Module::Scan)), Do(Cmd::Go(Module::Cull)), Do(Cmd::Go(Module::Develop)), Do(Cmd::Go(Module::Negative)), Line,
                 Do(Cmd::Show(View::After)), Do(Cmd::Show(View::Before)), Do(Cmd::Show(View::Wipe)), Do(Cmd::Show(View::Split)), Line,
-                Do(Cmd::Zoom), Do(Cmd::Clipping), Sub("Histogram".into(), (0..4).map(|k| Do(Cmd::Scope(k))).collect()), Line,
+                Do(Cmd::Zoom), Sub("Zoom".into(), vec![Do(Cmd::ZoomIn), Do(Cmd::ZoomOut), Line, Do(Cmd::ZoomFit), Do(Cmd::ZoomFill)]), Do(Cmd::Clipping), Sub("Histogram".into(), (0..4).map(|k| Do(Cmd::Scope(k))).collect()), Line,
                 Do(Cmd::Compare), Do(Cmd::FocusCheck), Do(Cmd::StackBursts), Line,
+                Sub("Sort by".into(), Sort::ALL.iter().map(|s| Do(Cmd::Sort(s.0))).chain([Line, Do(Cmd::SortTurn)]).collect()), Do(Cmd::ClearFilters), Do(Cmd::Tree), Line,
                 Do(Cmd::Panels), Do(Cmd::FullScreen),
             ],
             // Tools
             vec![
-                Do(Cmd::Crop), Do(Cmd::Heal), Sub("Mask".into(), [Draw::Linear, Draw::Radial, Draw::Brush].map(|d| Do(Cmd::Mask(d))).into()),
+                Do(Cmd::Crop), Do(Cmd::CropPicture), Do(Cmd::Heal), Sub("Mask".into(), vec![Do(Cmd::Mask(Draw::Linear)), Do(Cmd::Mask(Draw::Radial)), Do(Cmd::Mask(Draw::Brush)), Line, Do(Cmd::ShowMask)]),
                 Do(Cmd::Target), Do(Cmd::Sample), Do(Cmd::PickWb), Do(Cmd::FindDust), Line,
                 Do(Cmd::Hdr), Self::pano_rows(n), Do(Cmd::FocusStack), Do(Cmd::HdrFind), Line,
                 Do(Cmd::PickSharpest), Do(Cmd::MoveRejects),
@@ -1060,7 +1098,7 @@ impl App {
     }
 
     /// The collection shown, when it is one filled by hand.
-    fn open_plain_collection(&self) -> Option<usize> {
+    pub(super) fn open_plain_collection(&self) -> Option<usize> {
         let name = self.collection.as_ref()?;
         self.collections.iter().position(|c| c.name == *name && !c.is_smart())
     }
@@ -1125,7 +1163,7 @@ impl App {
                 }
             }
             Cmd::Recent(i) => {
-                let Some(d) = self.menu.recent.get(i).cloned() else { return };
+                let Some(d) = self.lib.prefs.recent.get(i).cloned() else { return };
                 if d.is_dir() {
                     self.open_roll(ctx, &d);
                 } else {
@@ -1133,8 +1171,8 @@ impl App {
                 }
             }
             Cmd::ForgetRecent => {
-                self.menu.recent.clear();
-                self.save_recent();
+                self.lib.prefs.recent.clear();
+                self.lib.prefs.save();
             }
             Cmd::Import => self.open_import(),
             Cmd::Print => self.open_print(),
@@ -1153,11 +1191,11 @@ impl App {
             Cmd::Gallery => self.make_gallery(ctx),
             Cmd::Rename => {
                 self.finish_jobs();
-                let files = on.into_iter().filter(|f| load::copy_of(f).is_none()).collect();
-                self.rename_dlg = Some(RenameDlg { files, pattern: "{date}-{n}".into(), roll: self.export.roll.clone(), preview: vec![], previewed: Default::default() });
+                self.rename_dlg = Some(RenameDlg { files: on, pattern: String::new(), roll: self.export.roll.clone(), preview: vec![], previewed: Default::default() });
             }
             Cmd::UndoRename => {
                 let Some(d) = self.folder.clone() else { return };
+                self.flush_info();
                 self.commit();
                 self.finish_jobs();
                 let r = crate::rename::undo(&d);
@@ -1213,17 +1251,15 @@ impl App {
                 if self.on_sheet() {
                     self.scan.sel = self.files.clone();
                 } else {
-                    self.lib_multi = self.lib_visible();
-                    if self.lib_sel.as_ref().is_none_or(|s| !self.lib_multi.contains(s)) {
-                        self.lib_sel = self.lib_multi.first().cloned();
-                    }
+                    self.select_all();
                 }
                 self.status = format!("{} selected", frames(self.targets().len()));
             }
             Cmd::Nothing => {
-                self.lib_multi.clear();
                 if self.on_sheet() {
                     self.scan.sel.clear();
+                } else {
+                    self.select_one();
                 }
                 self.status.clear();
             }
@@ -1254,6 +1290,8 @@ impl App {
                 p.rotate(cw);
                 p
             }),
+            Cmd::Flip(v) => self.flip(v),
+            Cmd::SavePreset => self.open_save_preset(),
             Cmd::Snapshot => self.add_snapshot(),
             Cmd::VirtualCopy => {
                 let mut made = vec![];
@@ -1286,16 +1324,7 @@ impl App {
                 self.menu.bare = false;
                 self.new_coll = Some((String::new(), on));
             }
-            Cmd::TakeOut => {
-                let Some(i) = self.open_plain_collection() else { return };
-                let c = &mut self.collections[i];
-                c.files.retain(|f| !on.contains(f));
-                self.status = format!("Took {} out of {}. The files stay where they are", frames(on.len()), c.name);
-                self.files.retain(|f| !on.contains(f));
-                self.lib_multi.clear();
-                self.lib_sel = self.files.first().cloned();
-                self.save_collections();
-            }
+            Cmd::TakeOut => self.remove_from_collection(&on),
             Cmd::Geotag => {
                 let mut files = self.selected_or_shown();
                 // A stack's hidden frames were taken at the same place: place them too.
@@ -1310,6 +1339,14 @@ impl App {
                 self.view = if self.view == v { View::After } else { v };
             }
             Cmd::Zoom => self.toggle_zoom([0.5, 0.5]),
+            Cmd::ZoomIn => self.zoom_step(true),
+            Cmd::ZoomOut => self.zoom_step(false),
+            Cmd::ZoomFit => self.zoom_fit(),
+            Cmd::ZoomFill => self.zoom_fill(),
+            Cmd::Sort(s) => self.sort_by(s, false),
+            Cmd::SortTurn => self.sort_by(self.lib.prefs.sort, !self.lib.prefs.reversed),
+            Cmd::ClearFilters => self.clear_filters(),
+            Cmd::Tree => self.open_tree(ctx),
             Cmd::Clipping => self.clip_view = !self.clip_view,
             Cmd::Scope(k) => self.scope = k,
             Cmd::Compare | Cmd::FocusCheck => {
@@ -1324,11 +1361,7 @@ impl App {
                     self.go(ctx, Module::Library);
                 }
             }
-            Cmd::OpenStack => if let Some(first) = sole.and_then(|f| self.burst_of.get(&f)).map(|k| self.bursts[*k][0].clone())
-                && !self.burst_open.remove(&first)
-            {
-                self.burst_open.insert(first);
-            }
+            Cmd::OpenStack => if let Some(f) = sole { self.toggle_stack(&f) },
             Cmd::Next | Cmd::Prev => {
                 let d = if c == Cmd::Next { 1 } else { -1 };
                 if self.browsing() {
@@ -1347,6 +1380,8 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!on));
             }
             Cmd::Crop => edit(self, Tool::Crop),
+            Cmd::CropPicture => self.crop_to_picture(),
+            Cmd::ShowMask => self.toggle_mask_overlay(),
             Cmd::Heal => edit(self, Tool::Heal),
             Cmd::Target => edit(self, Tool::Target),
             Cmd::Sample => edit(self, Tool::Sample),
@@ -1381,6 +1416,7 @@ impl App {
             Cmd::FocusStack => self.focus_stack(ctx, sorted(on)),
             Cmd::PickSharpest => self.pick_sharpest(ctx),
             Cmd::MoveRejects => {
+                self.flush_info();
                 self.commit();
                 self.finish_jobs();
                 self.move_rejects(ctx);
@@ -1445,7 +1481,7 @@ impl App {
 
     /// New stars, flag or colour label for these frames, as one undo step. A label they all have already is taken
     /// off, as in Lightroom.
-    fn mark(&mut self, on: Vec<PathBuf>, stars: Option<u8>, flag: Option<i8>, label: Option<u8>) {
+    pub(super) fn mark(&mut self, on: Vec<PathBuf>, stars: Option<u8>, flag: Option<i8>, label: Option<u8>) {
         let n = on.len();
         let what = match (stars, flag, label) {
             (Some(r), ..) => self.label(Cmd::Rate(r), &[]),
@@ -1564,6 +1600,7 @@ impl App {
             }
             self.commit();
         }
+        self.marks_saved(&b.done);
         for (p, was, _) in &b.failed {
             if let Some(m) = self.meta.get_mut(p) {
                 *m = Meta::of(was);
@@ -1611,7 +1648,9 @@ impl App {
         let i = if back { self.menu.step_at.checked_sub(1)? } else { self.menu.step_at };
         let s = self.menu.steps.get(i)?;
         let others = s.at == self.history_at() && !s.photos.iter().any(|p| Some(&p.0) == self.current.as_ref());
-        (self.browsing() || self.on_sheet() || others).then_some(i)
+        // Not for a roll that isn't open now: photos out of sight would change.
+        let here = s.photos.first().is_some_and(|p| self.files.contains(&p.0));
+        (here && self.browsing() || self.on_sheet() || others).then_some(i)
     }
 
     pub(super) fn add_step(&mut self, what: &'static str, photos: Vec<(PathBuf, Params, Params)>) {
@@ -1720,28 +1759,6 @@ impl App {
             count.fetch_add(newer as usize, std::sync::atomic::Ordering::Relaxed);
             q
         }));
-    }
-
-    // ---------- recent rolls ----------
-
-    /// Remember a folder for File, Open recent.
-    pub(super) fn remember_roll(&mut self, dir: &Path) {
-        let Ok(d) = std::path::absolute(dir) else { return };
-        if self.menu.recent.first() == Some(&d) {
-            return;
-        }
-        self.menu.recent.retain(|x| *x != d);
-        self.menu.recent.insert(0, d);
-        self.menu.recent.truncate(RECENT_MAX);
-        self.save_recent();
-    }
-
-    fn save_recent(&self) {
-        // A convenience: when it can't be saved, the list just doesn't outlive the window.
-        if let (Some(p), Ok(b)) = (recent_file(), serde_json::to_vec_pretty(&self.menu.recent)) {
-            let _ = p.parent().map(std::fs::create_dir_all);
-            let _ = crate::write_atomic(&p, &b);
-        }
     }
 
     // ---------- keys ----------
@@ -2193,6 +2210,26 @@ fn menu_row(ui: &mut Ui, size: Vec2, enabled: bool, text: &str, key: &str, left:
 }
 
 #[cfg(test)]
+impl App {
+    /// Let the batches finish and hand their results in, as `poll` does.
+    pub(super) fn settle(&mut self) {
+        self.finish_jobs();
+        while let Ok(m) = self.rx.try_recv() {
+            if let Msg::Synced(b) = m {
+                self.batch_done(*b);
+            }
+        }
+        assert_eq!(self.menu.running, 0);
+    }
+
+    pub(super) fn undo_frames(&mut self, back: bool) {
+        let i = self.step_for(back).expect("something to undo");
+        self.undo_step(i, back);
+        self.settle();
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2221,22 +2258,6 @@ mod tests {
         (app, files, d)
     }
 
-    /// Let the batches finish and hand their results in, as `poll` does.
-    fn settle(app: &mut App) {
-        app.finish_jobs();
-        while let Ok(m) = app.rx.try_recv() {
-            if let Msg::Synced(b) = m {
-                app.batch_done(*b);
-            }
-        }
-        assert_eq!(app.menu.running, 0);
-    }
-
-    fn undo(app: &mut App, back: bool) {
-        let i = app.step_for(back).expect("something to undo");
-        app.undo_step(i, back);
-        settle(app);
-    }
 
     #[test]
     fn every_key_has_one_command_and_is_in_a_menu() {
@@ -2318,18 +2339,18 @@ mod tests {
         let (mut app, files, d) = roll("roll-change", 3);
         let turn = |app: &mut App| {
             app.change_frames(app.files.clone(), |_, p| Params { rot90: (p.rot90 + 1) % 4, ..p.clone() }, |n| format!("Turned {n}"));
-            settle(app);
+            app.settle();
         };
         turn(&mut app);
         assert_eq!(app.last_roll_change(), Some(("Turned 3".into(), Some(0))));
         assert!(files.iter().all(|f| params_for(f).rot90 == 1));
-        undo(&mut app, true);
+        app.undo_frames(true);
         assert_eq!(app.last_roll_change(), Some(("Put 3 frames back as before".into(), None)));
         assert!(files.iter().all(|f| params_for(f).rot90 == 0));
         // Another change to frames since: the row no longer offers to take back something older.
         turn(&mut app);
         app.rate(&files[0], Some(3), None, None);
-        settle(&mut app);
+        app.settle();
         assert!(app.last_roll_change().is_none() && !app.can_undo_roll());
         let _ = std::fs::remove_dir_all(d);
     }
@@ -2353,19 +2374,19 @@ mod tests {
         let on = app.targets();
         assert_eq!(on, files[..3]);
         app.mark(on, Some(4), None, None);
-        settle(&mut app);
+        app.settle();
         assert_eq!(files.iter().map(|f| params_for(f).rating).collect::<Vec<_>>(), [4, 4, 4, 0]);
         // An edit made in Develop after it outlives the undo.
         write_params(&files[0], &Params { exposure: 0.5, ..params_for(&files[0]) }).unwrap();
-        undo(&mut app, true);
+        app.undo_frames(true);
         assert_eq!((params_for(&files[0]).rating, params_for(&files[0]).exposure, params_for(&files[1]).rating), (0, 0.5, 0));
-        undo(&mut app, false);
+        app.undo_frames(false);
         assert_eq!(params_for(&files[2]).rating, 4);
         // The same label again takes it off, on all of them.
         for want in [2, 0] {
             let on = app.targets();
             app.mark(on, None, None, Some(2));
-            settle(&mut app);
+            app.settle();
             assert!(files[..3].iter().all(|f| params_for(f).label == want && app.meta[f].label == want));
         }
         let _ = std::fs::remove_dir_all(d);
@@ -2376,7 +2397,7 @@ mod tests {
         let (mut app, files, d) = roll("open", 3);
         app.current = Some(files[0].clone());
         app.mark(files.clone(), Some(4), None, None);
-        settle(&mut app);
+        app.settle();
         // The open photo has it on screen and in its history too.
         assert_eq!((app.params.rating, app.history.len()), (4, 2));
         app.module = Module::Develop;
@@ -2385,9 +2406,9 @@ mod tests {
         assert_eq!((app.params.rating, params_for(&files[1]).rating), (0, 4));
         // A sync to the other frames is the last thing done: undo takes that back.
         app.sync_files(files[1..].to_vec(), |p| Params { exposure: 1.0, ..p.clone() });
-        settle(&mut app);
+        app.settle();
         assert_eq!(params_for(&files[2]).exposure, 1.0);
-        undo(&mut app, true);
+        app.undo_frames(true);
         assert_eq!((params_for(&files[2]).exposure, params_for(&files[2]).rating), (0.0, 4));
         let _ = std::fs::remove_dir_all(d);
     }
@@ -2411,13 +2432,13 @@ mod tests {
         let (mut app, files, d) = roll("renamed", 2);
         app.collections = vec![crate::library::Collection { name: "Trip".into(), files: files.clone(), ..Default::default() }];
         app.mark(files.clone(), Some(3), None, None);
-        settle(&mut app);
+        app.settle();
         let new = d.join("b.jpg");
         std::fs::rename(&files[0], &new).unwrap();
         std::fs::rename(crate::sidecar(&files[0]), crate::sidecar(&new)).unwrap();
         app.names_moved(&[(files[0].clone(), new.clone())]);
         assert_eq!(app.collections[0].files, [new.clone(), files[1].clone()]);
-        undo(&mut app, true);
+        app.undo_frames(true);
         assert_eq!((params_for(&new).rating, params_for(&files[1]).rating), (0, 0));
         assert!(!crate::sidecar(&files[0]).exists());
         let _ = std::fs::remove_dir_all(d);
@@ -2428,7 +2449,7 @@ mod tests {
         let (mut app, files, d) = roll("gone", 2);
         std::fs::remove_file(&files[1]).unwrap();
         app.mark(files.clone(), Some(5), None, None);
-        settle(&mut app);
+        app.settle();
         assert_eq!(params_for(&files[0]).rating, 5);
         assert!(!crate::sidecar(&files[1]).exists());
         assert!(status_is_error(&app.status), "{}", app.status);

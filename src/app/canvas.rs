@@ -385,7 +385,7 @@ impl App {
     }
 
     /// Where the zoomed view looks, in Cull or on the canvas. None: the whole photo shows.
-    fn eye(&self) -> Option<Eye> {
+    pub(super) fn eye(&self) -> Option<Eye> {
         if self.module == Module::Cull { self.cull.eye } else { self.zoom.as_ref().map(|z| z.eye) }
     }
 
