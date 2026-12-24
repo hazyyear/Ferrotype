@@ -101,8 +101,8 @@ pub fn to_space(img: &mut Rgb32FImage, space: Space) {
 
 // ---------- input profiles ----------
 
-/// Read an image's values through its embedded ICC profile into linear sRGB primaries, in place. Values outside
-/// sRGB (from Adobe RGB or ProPhoto) stay as negative or >1 channels. Returns false, leaving the image untouched,
+/// Read an image's values through its embedded ICC profile into linear sRGB primaries, in place. Colours
+/// outside sRGB (from Display P3, Adobe RGB or ProPhoto) stay as negative channels. Returns false, leaving the image untouched,
 /// for a profile that can't be used or that is plain sRGB (the caller's own sRGB path is the same and faster).
 pub fn input_to_linear(img: &mut Rgb32FImage, icc: &[u8], grey: bool) -> bool {
     use moxcms::{Layout, ToneReprCurve, TransformOptions};
@@ -128,8 +128,11 @@ pub fn input_to_linear(img: &mut Rgb32FImage, icc: &[u8], grey: bool) -> bool {
     if src.color_space != moxcms::DataColorSpace::Rgb || is_srgb(&src) {
         return false;
     }
-    let mut dst = ColorProfile::new_srgb();
-    dst.cicp = None; // or its sRGB transfer wins over the linear curves below
+    // The transform cuts off whatever its destination can't hold, so it goes to ProPhoto's primaries, which hold
+    // every colour a photo has, and from there to sRGB's by the matrix alone. A channel past white is held there:
+    // a render takes it for a highlight and fades it, and a bright red would open pale.
+    let mut dst = Space::ProPhoto.profile();
+    dst.cicp = None; // or its transfer wins over the linear curves below
     dst.red_trc = Some(linear.clone());
     dst.green_trc = Some(linear.clone());
     dst.blue_trc = Some(linear);
@@ -139,7 +142,9 @@ pub fn input_to_linear(img: &mut Rgb32FImage, icc: &[u8], grey: bool) -> bool {
     if img.par_chunks(rows).zip(out.par_chunks_mut(rows)).any(|(a, b)| t.transform(a, b).is_err()) {
         return false;
     }
-    img.copy_from_slice(&out);
+    let m = dst.transform_matrix(&ColorProfile::new_srgb());
+    let m = [0, 1, 2].map(|i| [0, 1, 2].map(|j| m.v[i][j] as f32));
+    img.par_chunks_mut(3).zip(out.par_chunks(3)).for_each(|(p, c)| (0..3).for_each(|k| p[k] = (m[k][0] * c[0] + m[k][1] * c[1] + m[k][2] * c[2]).min(1.0)));
     true
 }
 
@@ -511,6 +516,15 @@ mod tests {
             for k in 0..3 {
                 assert!((px.0[k] - t[k]).abs() < 0.004, "{:?} vs {t:?}", px.0);
             }
+        }
+        // A green only Adobe RGB and ProPhoto hold comes through both, and is there again in a wide export.
+        for space in [Space::AdobeRgb, Space::ProPhoto] {
+            let green = [-0.25f32, 0.7, -0.03];
+            let mut img = Rgb32FImage::from_pixel(4, 4, image::Rgb(green.map(|v| if v < 0.0 { -crate::load::linear_to_srgb(-v) } else { crate::load::linear_to_srgb(v) })));
+            to_space(&mut img, space);
+            assert!(input_to_linear(&mut img, &space.icc(), false));
+            let got = img.get_pixel(1, 1).0;
+            assert!((0..3).all(|k| (got[k] - green[k]).abs() < 0.004), "{space:?}: {got:?}");
         }
         // sRGB itself is left to the caller's faster path.
         assert!(!input_to_linear(&mut img, &ColorProfile::new_srgb().encode().unwrap(), false));
