@@ -811,7 +811,7 @@ impl App {
             egui::Image::new(t).corner_radius(4).paint_at(ui, fit_rect(t, r));
         }
         ui.add_space(6.0);
-        let heading = if several { format!("{} photos selected", files.len()) } else { name_of(&f) };
+        let heading = if several { format!("{} photos selected", files.len()) } else { menus::file_name(&f) };
         ui.add(egui::Label::new(RichText::new(heading).family(semi()).size(14.0)).truncate());
         if several {
             ui.label(RichText::new("Ratings, labels, keywords and captions go to all of them.").size(12.0).color(TEXT2));
@@ -988,7 +988,7 @@ impl App {
         ui.add_space(20.0);
         ui.label(caps("Details"));
         if several {
-            ui.add(egui::Label::new(RichText::new(name_of(f)).size(12.0).color(TEXT2)).truncate());
+            ui.add(egui::Label::new(RichText::new(menus::file_name(f)).size(12.0).color(TEXT2)).truncate());
         }
         let none = Details::default();
         let d = self.info_shot.as_ref().filter(|(p, _)| *p == real).map_or(&none, |d| &d.1);

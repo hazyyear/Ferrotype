@@ -724,7 +724,7 @@ impl App {
         for (k, f) in shown.iter().enumerate() {
             let Some((r, _)) = place(k, eye) else {
                 if self.cull.failed.contains(f) {
-                    let name = f.file_name().unwrap_or_default().to_string_lossy();
+                    let name = menus::file_name(f);
                     ui.put(panes[k], egui::Label::new(RichText::new(format!("Can't open {name}")).color(TEXT2)));
                 } else {
                     ui.put(panes[k], egui::Spinner::new());
@@ -863,7 +863,7 @@ impl App {
             let t = p.text(pos2(x, y), Align2::RIGHT_CENTER, format!("{} of {}", i + 1, frames.len()), FontId::monospace(11.5), TEXT2);
             x = t.left() - 14.0;
         }
-        let mut name = egui::text::LayoutJob::simple_singleline(f.file_name().unwrap_or_default().to_string_lossy().to_string(), FontId::proportional(12.5), if m.flag < 0 { TEXT3 } else { TEXT });
+        let mut name = egui::text::LayoutJob::simple_singleline(menus::file_name(f), FontId::proportional(12.5), if m.flag < 0 { TEXT3 } else { TEXT });
         name.wrap = egui::text::TextWrapping::truncate_at_width((x - left).max(40.0));
         let name = p.layout_job(name);
         let end = left + name.size().x;
@@ -892,7 +892,7 @@ impl App {
         }
         let stars = text.chars().filter(|c| *c == '★').count();
         if !here {
-            let name = about.and_then(|a| a.file_name()).unwrap_or_default().to_string_lossy();
+            let name = about.map(|a| menus::file_name(a)).unwrap_or_default();
             let what = if stars > 0 { format!("{stars} star{}", if stars == 1 { "" } else { "s" }) } else { text.clone() };
             badge(ui.painter(), r.min, false, &format!("{name}: {what}"));
             ui.ctx().request_repaint_after(std::time::Duration::from_secs_f32(1.41 - age));

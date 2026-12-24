@@ -367,8 +367,8 @@ fn frames(n: usize) -> String {
     plural(n, "frame", "frames")
 }
 
-fn file_name(f: &Path) -> String {
-    // A virtual copy is named after its photo: "DSC_1.NEF copy 2".
+/// A photo's name as shown everywhere. A virtual copy is named after its photo: "DSC_1.NEF copy 2".
+pub(super) fn file_name(f: &Path) -> String {
     match load::copy_of(f) {
         Some(o) => format!("{} {}", o.file_name().unwrap_or_default().to_string_lossy(), f.extension().unwrap_or_default().to_string_lossy().replace("copy", "copy ")),
         None => f.file_name().unwrap_or_default().to_string_lossy().to_string(),

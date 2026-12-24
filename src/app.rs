@@ -3076,7 +3076,7 @@ impl App {
                     open = Some(i);
                 }
                 self.frame_menu(&r, f, Place::Filmstrip);
-                r.on_hover_text_at_pointer(f.file_name().unwrap_or_default().to_string_lossy());
+                r.on_hover_text_at_pointer(menus::file_name(f));
             }
         });
         ui.data_mut(|d| d.insert_temp(id.with("x"), out.state.clamped_offset().x));
@@ -3690,13 +3690,9 @@ impl App {
                             if resp.secondary_clicked() {
                                 right = Some(f.clone());
                             }
-                            let name = match load::copy_of(f) {
-                                Some(o) => format!("{} · {}", o.file_name().unwrap_or_default().to_string_lossy(), f.extension().unwrap_or_default().to_string_lossy().replace("copy", "copy ")),
-                                None => f.file_name().unwrap_or_default().to_string_lossy().to_string(),
-                            };
                             // Among several selected, the one the panel on the right shows is inverted.
                             let main = in_multi && self.lib_sel.as_ref() == Some(f);
-                            let text = RichText::new(name).size(12.0).color(if main { INK } else if sel { TEXT } else { LABEL });
+                            let text = RichText::new(menus::file_name(f)).size(12.0).color(if main { INK } else if sel { TEXT } else { LABEL });
                             ui.add(egui::Label::new(if main { text.background_color(BONE) } else { text }).truncate());
                         });
                     }
