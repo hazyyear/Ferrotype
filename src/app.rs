@@ -1283,6 +1283,7 @@ impl App {
         self.picking_greys = false;
         self.samples.clear();
         self.spot_sel = None;
+        self.mask_ui.part = None; // counted in the last photo's masks
         // Zoomed in, the next photo opens at the same place and scale, for checking focus from frame to frame.
         self.zoom = self.zoom.take().map(|z| Zoom::new(z.eye));
         if self.module == Module::Library {

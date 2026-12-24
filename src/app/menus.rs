@@ -2460,6 +2460,23 @@ mod tests {
     }
 
     #[test]
+    fn delete_takes_no_mask_shape_that_was_not_touched() {
+        use crate::develop::{Mask, MaskOp, MaskPart, Shape};
+        let (mut app, files, d) = roll("maskpart", 2);
+        let part = || MaskPart { shape: Shape::Brush { dabs: vec![[0.2, 0.2, 0.05, 1.0]] }, op: MaskOp::Add, invert: false };
+        let masks = vec![Mask { parts: vec![part(), part()], ..Default::default() }];
+        crate::write_params(&files[1], &Params { masks: masks.clone(), ..Default::default() }).unwrap();
+        let ctx = egui::Context::default();
+        app.select(&ctx, files[0].clone());
+        app.params.masks = masks;
+        app.mask_ui.part = Some(1);
+        app.select(&ctx, files[1].clone());
+        app.delete_mask_shape();
+        assert_eq!(app.params.masks[0].parts.len(), 2);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
     fn a_menu_on_an_unselected_frame_is_for_that_frame_alone() {
         let (mut app, files, d) = roll("which", 5);
         app.lib_multi = files[..3].to_vec();

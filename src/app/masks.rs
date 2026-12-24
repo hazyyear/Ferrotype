@@ -35,8 +35,8 @@ pub(super) struct MaskUi {
     pointed: bool,
     /// The mask being renamed, its name so far, and whether its field has had the keyboard.
     rename: Option<(usize, String, bool)>,
-    /// The shape last drawn or touched on the photo: what Delete removes.
-    part: Option<usize>,
+    /// The shape last drawn or touched on the photo, in the mask that is chosen: what Delete removes.
+    pub part: Option<usize>,
     /// Where the pointer last was while a whole gradient is dragged (frame fractions).
     last: [f32; 2],
 }
@@ -232,6 +232,9 @@ pub(super) fn masks_panel(ui: &mut Ui, st: &mut MaskUi, p: &mut Params) -> (bool
                 (st.sel, st.resting, st.pick) = (i, false, false);
                 want_tool = true;
             }
+            if chosen.is_some() || act.is_some() {
+                st.part = None; // counted in the mask that was chosen: Delete would take a shape of another one
+            }
             if let Some((i, a)) = act {
                 let name = p.masks[i].name.clone();
                 match a {
@@ -279,7 +282,7 @@ pub(super) fn masks_panel(ui: &mut Ui, st: &mut MaskUi, p: &mut Params) -> (bool
         add_shape(st, &mut m, k, MaskOp::Add);
         step = Some(format!("New {}", m.name));
         p.masks.push(m);
-        st.sel = p.masks.len() - 1;
+        (st.sel, st.part) = (p.masks.len() - 1, None);
         return (true, step);
     }
     let Some(m) = p.masks.get_mut(st.sel) else { return (want_tool, step) };
@@ -335,6 +338,7 @@ pub(super) fn masks_panel(ui: &mut Ui, st: &mut MaskUi, p: &mut Params) -> (bool
     if let Some(k) = remove_part {
         step = Some(format!("{}: {} removed", m.name, m.parts[k].shape.name().to_lowercase()));
         m.parts.remove(k);
+        st.part = None;
     }
     if m.parts.is_empty() {
         ui.label(RichText::new("Nothing in it yet.").size(11.5).color(TEXT2));
