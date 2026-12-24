@@ -1712,7 +1712,7 @@ impl App {
                     // A hand-picked list keeps photos it can't find (a drive that isn't plugged in): say how many.
                     let gone = self.collections.iter().find(|c| c.name == name && !c.is_smart()).map_or(0, |c| c.files.len().saturating_sub(self.files.len()));
                     if gone > 0 {
-                        self.status += &format!(". Can't find {gone} more: moved, or on a drive that isn't connected");
+                        self.status += &format!(", {gone} not found. Moved, or on a drive that isn't connected");
                     }
                     self.collection = Some(name);
                 }
@@ -4675,8 +4675,15 @@ impl App {
             ui.add_space(2.0);
             self.folder_list(ui);
             self.collections_panel(ui);
+            // Nothing open: nothing to filter, and no folder to watch.
+            if self.folder.is_none() && self.collection.is_none() {
+                return;
+            }
             ui.add_space(18.0);
             self.filters_panel(ui);
+            if self.folder.is_none() {
+                return;
+            }
             ui.add_space(18.0);
             ui.label(caps("Watch folder"));
             let toggle = |ui: &mut Ui, label: &str, v: &mut bool, tip: &str| {
@@ -5059,8 +5066,13 @@ impl App {
                     && small_action(ui, "Save search", false).on_hover_text("A smart collection runs this search over this folder and its subfolders, and stays up to date").clicked()
                 {
                     let name = format!("{q} · {}", dir.file_name().unwrap_or_default().to_string_lossy());
-                    self.collections.push(crate::library::Collection { name, query: q, folder: dir, ..Default::default() });
-                    self.save_collections();
+                    if self.collections.iter().any(|c| c.name == name) {
+                        self.status = format!("{name} is saved already");
+                    } else {
+                        self.status = format!("Saved as the collection {name}");
+                        self.collections.push(crate::library::Collection { name, query: q, folder: dir, ..Default::default() });
+                        self.save_collections();
+                    }
                 }
                 if self.new_coll.is_none() && small_action(ui, "+ New", false).on_hover_text("A collection of the selected photos (or an empty one)").clicked() {
                     let files = if self.lib_multi.is_empty() { self.lib_sel.clone().into_iter().collect() } else { self.lib_multi.clone() };
@@ -5079,17 +5091,27 @@ impl App {
             }
             let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
             let done = (resp.has_focus() || resp.lost_focus()) && enter;
-            let cancel = resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
-            if done || cancel {
+            // Esc has taken the focus away already when it gets here.
+            let cancel = (resp.has_focus() || resp.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Escape));
+            if done || cancel || resp.lost_focus() && name.trim().is_empty() {
                 ui.memory_mut(|m| m.data.remove::<bool>(id));
             }
-            if done && !name.trim().is_empty() {
+            // Two of one name could not be told apart: the open one is known by its name.
+            let same = self.collections.iter().any(|c| c.name.eq_ignore_ascii_case(name.trim()));
+            if same {
+                ui.label(RichText::new("Another collection has this name.").size(11.5).color(TEXT2));
+            }
+            if cancel {
+                self.new_coll = None;
+            } else if done && same {
+                resp.request_focus();
+            } else if done && !name.trim().is_empty() {
                 let c = crate::library::Collection { name: name.trim().to_string(), files: files.clone(), ..Default::default() };
                 self.status = format!("Collection {} made", c.name);
                 self.collections.push(c);
                 self.new_coll = None;
                 self.save_collections();
-            } else if cancel || (done && name.trim().is_empty()) {
+            } else if resp.lost_focus() && name.trim().is_empty() {
                 self.new_coll = None;
             }
         }

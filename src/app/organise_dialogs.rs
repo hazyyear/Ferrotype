@@ -511,6 +511,9 @@ fn when(t: i64) -> String {
 /// "2026-05-04 12:00 to 13:10", with the second date when it differs.
 fn span(a: i64, b: i64) -> String {
     let (a, b) = (when(a), when(b));
+    if a == b {
+        return a;
+    }
     let same = a[..a.len() - 5] == b[..b.len() - 5];
     format!("{a} to {}", if same { &b[b.len() - 5..] } else { &b })
 }
@@ -635,6 +638,7 @@ mod tests {
         }
         let t = civil_seconds(2026, 5, 4, 12, 0, 0);
         assert_eq!(span(t, t + 4200), "2026-05-04 12:00 to 13:10");
+        assert_eq!(span(t, t + 20), "2026-05-04 12:00");
         assert_eq!(span(t, t + 86400), "2026-05-04 12:00 to 2026-05-05 12:00");
         assert_eq!([zone(0), zone(330), zone(-30), zone(-570)], ["UTC", "UTC+5:30", "UTC−0:30", "UTC−9:30"]);
     }

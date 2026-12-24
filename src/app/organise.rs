@@ -128,6 +128,9 @@ pub(super) struct Lib {
     redo: Vec<Step>,
     /// Changes being made now have an undo of their own (Pick the sharpest of each burst).
     pub(super) own_undo: bool,
+    /// Whether a field had the keyboard when this frame began, and the one before: the Enter or Esc that leaves a
+    /// field isn't meant for the grid as well.
+    typing: [bool; 2],
     /// The last rating given to a whole selection, and in which frame.
     rated: Option<(u64, Option<u8>, Option<i8>, Option<u8>)>,
     /// Said at the start of the next frame, so what the key press itself reports doesn't cover it.
@@ -310,6 +313,7 @@ impl App {
         if let Some(s) = self.lib.say.take() {
             self.status = s;
         }
+        self.lib.typing = [ctx.egui_wants_keyboard_input(), self.lib.typing[0]];
         if self.module != Module::Library {
             self.flush_info();
         }
@@ -422,7 +426,7 @@ impl App {
         let (now, back) = (self.lib.prefs.sort, self.lib.prefs.reversed);
         let (_, name, ways) = Sort::ALL.into_iter().find(|s| s.0 == now).unwrap_or(Sort::ALL[0]);
         let way = if now == Sort::Name { ways[back as usize].to_string() } else { ways[back as usize].to_lowercase() };
-        let r = egui::ComboBox::from_id_salt("lib_sort").width(186.0).selected_text(format!("{name}, {way}"))
+        let r = egui::ComboBox::from_id_salt("lib_sort").width(186.0).height(320.0).selected_text(format!("{name}, {way}"))
             .show_ui(ui, |ui| {
                 for (s, n, _) in Sort::ALL {
                     if picked(ui, s == now, n).clicked() {
@@ -506,7 +510,7 @@ impl App {
     /// back to one. (Left and right are the Next and Previous frame shortcuts.)
     pub(super) fn grid_keys(&mut self, ctx: &egui::Context, shown: &[PathBuf], cols: usize) {
         use egui::Key;
-        if shown.is_empty() || ctx.egui_wants_keyboard_input() || ctx.memory(|m| m.top_modal_layer().is_some()) || egui::Popup::is_any_open(ctx) {
+        if shown.is_empty() || self.lib.typing != [false; 2] || ctx.egui_wants_keyboard_input() || ctx.memory(|m| m.top_modal_layer().is_some()) || egui::Popup::is_any_open(ctx) {
             return;
         }
         let page = (self.lib.grid.height / self.lib.grid.pitch.max(1.0)).floor().max(1.0) as isize * cols as isize;
@@ -772,6 +776,10 @@ impl App {
                 }
             }
         });
+        // Not saved: back in the field, to try again.
+        if self.lib.say.is_some() {
+            self.kw_text = new.join(", ");
+        }
     }
 
     /// The panel is about to show other photos (or the Library is being left): save what was typed for these.
@@ -782,6 +790,7 @@ impl App {
         self.commit_words();
         let typed = std::mem::take(&mut self.kw_text);
         self.add_keywords(crate::library::split_keywords(&typed));
+        self.kw_text.clear(); // not for the next photo
         self.lib.info = Info::default();
         self.info_text = (None, String::new(), String::new());
     }
@@ -883,7 +892,8 @@ impl App {
             ui.label(RichText::new(t).size(12.0).color(TEXT2));
         };
         ui.horizontal(|ui| {
-            head(ui, "Rating", stars.is_none().then_some("mixed"));
+            // No room for more beside the stars.
+            head(ui, if stars.is_none() { "Mixed" } else { "Rating" }, None);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 for (v, name) in [(-1i8, "Reject"), (1, "Pick")] {
                     if chip(ui, name, flag == Some(v)).on_hover_text(if v > 0 { "Pick (P). Click again to clear" } else { "Reject (X). Click again to clear" }).clicked() {
@@ -982,7 +992,7 @@ impl App {
     fn caption_panel(&mut self, ui: &mut Ui, f: &Path) {
         ui.add_space(12.0);
         ui.label(caps("Title and caption"));
-        let hint = |mixed: bool, name: &str| if mixed { format!("{name} (they differ; typing here replaces them all)") } else { name.to_string() };
+        let hint = |mixed: bool, name: &str| if mixed { format!("{name}s differ: type to replace all") } else { name.to_string() };
         let [a, b] = self.lib.info.mixed;
         // An id per photo: a shared one let undo in the field bring back the words of the photo before.
         let t = ui.add(egui::TextEdit::singleline(&mut self.info_text.1).id(egui::Id::unique(("title", f))).hint_text(hint(a, "Title")).desired_width(f32::INFINITY));
@@ -1270,9 +1280,14 @@ impl App {
                 }
                 return;
             }
-            if self.collection.is_some() {
+            if let Some(name) = &self.collection {
                 head(ui, "Nothing in here");
-                text(ui, "No photos were found for this collection.");
+                text(ui, &match self.collections.iter().find(|c| c.name == *name) {
+                    Some(c) if c.is_smart() => format!("Nothing in {} matches \"{}\" now.", name_of(&c.folder), c.query),
+                    Some(c) if c.files.is_empty() => "Open a folder and right-click photos to add them.".into(),
+                    Some(c) => format!("{} can't be found: moved, or on a drive that isn't connected.", photos(c.files.len())),
+                    None => "No photos were found.".into(),
+                });
                 return;
             }
             head(ui, "No roll yet");
@@ -1330,7 +1345,7 @@ impl App {
         let Some(c) = self.collections.iter_mut().find(|c| Some(&c.name) == self.collection.as_ref() && !c.is_smart()) else { return };
         let was = c.files.len();
         c.files.retain(|f| !files.contains(f));
-        self.status = format!("Took {} out of {}. The files stay where they are", photos(was - c.files.len()), c.name);
+        self.status = format!("Took {} out of {}", photos(was - c.files.len()), c.name);
         self.files.retain(|f| !files.contains(f));
         self.lib_multi.clear();
         self.save_collections();
