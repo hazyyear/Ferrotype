@@ -239,7 +239,8 @@ impl App {
 
     /// The photo's settings with the stock or look under the pointer, while there is one.
     pub(super) fn trying(&self) -> Option<&NegParams> {
-        if self.module != Module::Negative || self.darkroom_view() > 0 || self.picking_base || self.picking_greys || self.view == View::Before {
+        // (With the panels hidden there is no list to point at.)
+        if self.module != Module::Negative || self.menu.bare || self.darkroom_view() > 0 || self.picking_base || self.picking_greys || self.view == View::Before {
             return None;
         }
         self.film.trying.as_ref().map(|t| &t.0)
