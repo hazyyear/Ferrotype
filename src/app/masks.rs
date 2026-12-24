@@ -28,15 +28,35 @@ pub(super) struct MaskUi {
     curve_grab: Option<usize>,
     /// Dragging: (part, handle) where handle 0 = new shape, 1 = point a / centre, 2 = point b / x radius, 3 = y radius.
     drag: Option<(usize, u8)>,
+    /// The overlay stands aside since a setting of the mask was changed: the red covers what is being judged. It
+    /// comes back when the mask's shape changes, another mask is chosen, or its name is pointed at.
+    resting: bool,
+    pointed: bool,
+    /// The mask being renamed, its name so far, and whether its field has had the keyboard.
+    rename: Option<(usize, String, bool)>,
 }
 
 impl Default for MaskUi {
     fn default() -> Self {
-        MaskUi { sel: 0, draw: Draw::Linear, op: MaskOp::Add, overlay: true, pick: false, size: 4.0, erase: false, auto: false, tab: 0, curve_chan: 0, curve_grab: None, drag: None }
+        MaskUi {
+            sel: 0, draw: Draw::Linear, op: MaskOp::Add, overlay: true, pick: false, size: 4.0, erase: false, auto: false, tab: 0, curve_chan: 0, curve_grab: None, drag: None,
+            resting: false, pointed: false, rename: None,
+        }
     }
 }
 
-const OPS: [(MaskOp, &str); 3] = [(MaskOp::Add, "Add"), (MaskOp::Subtract, "Subtract"), (MaskOp::Intersect, "Intersect")];
+impl MaskUi {
+    /// Whether the photo shows the mask in red now.
+    pub fn overlay_on(&self) -> bool {
+        self.overlay && (!self.resting || self.pointed)
+    }
+}
+
+const OPS: [(MaskOp, &str, &str); 3] = [
+    (MaskOp::Add, "Add", "Another shape: the mask covers both"),
+    (MaskOp::Subtract, "Subtract", "A shape to take out of the mask"),
+    (MaskOp::Intersect, "Intersect", "Keep only what is inside the new shape too"),
+];
 
 /// A new shape of `kind` that needs no drawing, or None for drawn shapes.
 fn instant(kind: usize) -> Option<Shape> {
@@ -49,85 +69,232 @@ fn instant(kind: usize) -> Option<Shape> {
     }
 }
 
-const KINDS: [&str; 6] = ["Linear", "Radial", "Brush", "Luminance", "Colour", "Whole"];
+const KINDS: [(&str, &str); 6] = [
+    ("Linear", "Fades across the photo from a line you drag, for a sky or a foreground"),
+    ("Radial", "An ellipse you drag, for a face or a light in a corner"),
+    ("Brush", "Painted by hand"),
+    ("Luminance", "A range of brightness, for example only the bright clouds"),
+    ("Colour", "Everything near a colour you click"),
+    ("Whole photo", "All of it, to subtract other shapes from"),
+];
 
-/// The Masks section of the Develop panel. Returns true when the Mask tool should be switched on (to draw).
-pub(super) fn masks_panel(ui: &mut Ui, st: &mut MaskUi, p: &mut Params) -> bool {
-    let mut want_tool = false;
-    ui.label(RichText::new("New mask").size(11.0).family(semi()).color(TEXT3));
-    ui.horizontal_wrapped(|ui| {
-        for (k, name) in KINDS.iter().enumerate() {
-            if ui.button(*name).clicked() {
-                let mut m = Mask { name: format!("Mask {}", p.masks.len() + 1), ..Default::default() };
-                if let Some(s) = instant(k) {
-                    m.parts.push(MaskPart { shape: s, op: MaskOp::Add, invert: false });
-                    st.pick = k == 4;
-                } else {
-                    st.draw = [Draw::Linear, Draw::Radial, Draw::Brush][k];
-                }
-                st.op = MaskOp::Add;
-                p.masks.push(m);
-                st.sel = p.masks.len() - 1;
-                want_tool = true;
-            }
+/// Add a shape of `kind` to the mask, or get ready to draw one.
+fn add_shape(st: &mut MaskUi, m: &mut Mask, kind: usize, op: MaskOp) {
+    st.op = op;
+    st.resting = false;
+    match instant(kind) {
+        Some(shape) => {
+            m.parts.push(MaskPart { shape, op: if m.parts.is_empty() { MaskOp::Add } else { op }, invert: false });
+            st.pick = kind == 4;
         }
-    });
-    if p.masks.is_empty() {
-        ui.label(RichText::new("A mask limits settings to part of the photo. It can be a gradient, a circle, painted areas, a range of brightness or colour, or any mix of these.").size(11.5).color(TEXT2));
-        return want_tool;
+        None => (st.draw, st.pick) = ([Draw::Linear, Draw::Radial, Draw::Brush][kind], false),
     }
-    st.sel = st.sel.min(p.masks.len() - 1);
-    ui.add_space(6.0);
-    // The list of masks.
-    let mut remove = None;
-    for (i, m) in p.masks.iter_mut().enumerate() {
+}
+
+/// The first "Mask N" not taken: after deleting one of three, the next used to be a second "Mask 3".
+fn new_name(masks: &[Mask]) -> String {
+    (1..).map(|k| format!("Mask {k}")).find(|n| masks.iter().all(|m| m.name != *n)).unwrap()
+}
+
+/// "Sky" copied is "Sky 2", then "Sky 3".
+fn copy_name(masks: &[Mask], of: &str) -> String {
+    let stem = of.trim_end_matches(|c: char| c.is_ascii_digit()).trim_end();
+    let stem = if stem.is_empty() { of } else { stem };
+    (2..).map(|k| format!("{stem} {k}")).find(|n| masks.iter().all(|m| m.name != *n)).unwrap()
+}
+
+/// What to do with a mask, from the menu on its row.
+#[derive(Clone, Copy)]
+enum Act {
+    Rename,
+    Duplicate,
+    Inverted,
+    Hide,
+    Up,
+    Down,
+    Delete,
+}
+
+/// The list of masks: a dot that shows or hides each one's effect, its name, and a menu. Returns what was asked.
+fn mask_list(ui: &mut Ui, st: &mut MaskUi, masks: &mut [Mask]) -> (Option<usize>, Option<(usize, Act)>) {
+    let (mut chosen, mut act) = (None, None);
+    let n = masks.len();
+    ui.spacing_mut().item_spacing.y = 2.0;
+    for (i, m) in masks.iter_mut().enumerate() {
+        let (r, row) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
+        if let Some((k, text, seen)) = &mut st.rename
+            && *k == i
+        {
+            let te = ui.put(r.shrink2(vec2(0.0, 1.0)), egui::TextEdit::singleline(text).margin(vec2(8.0, 5.0)));
+            if !*seen {
+                *seen = true;
+                te.request_focus();
+                let mut state = egui::text_edit::TextEditState::load(ui.ctx(), te.id).unwrap_or_default();
+                state.cursor.set_char_range(Some(egui::text_selection::CCursorRange::select_all_str(text)));
+                state.store(ui.ctx(), te.id);
+            } else if !te.has_focus() {
+                if !ui.input(|i| i.key_pressed(egui::Key::Escape)) && !text.trim().is_empty() {
+                    m.name = text.trim().to_string();
+                }
+                st.rename = None;
+            }
+            continue;
+        }
         let on = i == st.sel;
-        ui.horizontal(|ui| {
-            // Show/hide: a filled dot when on, a ring when hidden.
-            let (dot, resp) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::click());
-            if m.hidden {
-                ui.painter().circle_stroke(dot.center(), 4.5, Stroke::new(1.5, TEXT3));
-            } else {
-                ui.painter().circle_filled(dot.center(), 5.0, ACCENT);
+        if on || row.contains_pointer() {
+            ui.painter().rect_filled(r, 3.0, if on { BONE } else { CARD });
+        }
+        st.pointed |= row.contains_pointer() && on;
+        // Show/hide: a filled dot when on, a ring when hidden.
+        let spot = Rect::from_center_size(pos2(r.left() + 14.0, r.center().y), vec2(26.0, 26.0));
+        let dot = ui.interact(spot, row.id.with("dot"), Sense::click());
+        let fg = if on { INK } else { TEXT };
+        if m.hidden {
+            ui.painter().circle_stroke(spot.center(), 4.5, Stroke::new(1.5, if on { ON_BONE } else { TEXT3 }));
+        } else {
+            ui.painter().circle_filled(spot.center(), 5.0, fg);
+        }
+        dot.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, !m.hidden, format!("{} is on", m.name)));
+        if dot.on_hover_text(if m.hidden { "Hidden: click to show this mask's effect" } else { "Hide this mask's effect" }).clicked() {
+            m.hidden = !m.hidden;
+        }
+        let what = if m.parts.is_empty() { "empty".to_string() } else { m.parts.iter().map(|p| p.shape.name().split(' ').next().unwrap_or("")).collect::<Vec<_>>().join(", ") };
+        let g = one_line(ui, &m.name, FontId::proportional(12.5), if m.hidden && !on { TEXT2 } else { fg }, r.width() - 70.0);
+        let w = g.size().x;
+        ui.painter().galley(pos2(r.left() + 30.0, r.center().y - g.size().y / 2.0), g, fg);
+        let left = r.width() - 30.0 - w - 48.0;
+        if left > 40.0 {
+            let g = one_line(ui, &what, FontId::proportional(11.0), if on { ON_BONE } else { TEXT3 }, left);
+            ui.painter().galley(pos2(r.left() + 40.0 + w, r.center().y - g.size().y / 2.0), g, fg);
+        }
+        row.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, &m.name));
+        let hidden = m.hidden;
+        let hit = dots_menu(ui, r, &row, on, |ui| {
+            let mut hit = None;
+            for (a, text, ok) in [
+                (Act::Rename, "Rename", true), (Act::Duplicate, "Duplicate", true), (Act::Inverted, "Duplicate and invert", true),
+                (Act::Hide, if hidden { "Show" } else { "Hide" }, true), (Act::Up, "Move up", i > 0), (Act::Down, "Move down", i + 1 < n), (Act::Delete, "Delete", true),
+            ] {
+                if ui.add_enabled(ok, egui::Button::new(text)).clicked() {
+                    hit = Some(a);
+                    ui.close();
+                }
             }
-            if resp.on_hover_text("Show or hide this mask's effect").clicked() {
-                m.hidden = !m.hidden;
-            }
-            let name = if m.parts.is_empty() { format!("{} (draw on the photo)", m.name) } else { m.name.clone() };
-            if picked(ui, on, name).clicked() {
-                st.sel = i;
-                want_tool = true;
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.add(egui::Label::new(RichText::new("×").size(13.0).color(TEXT3)).sense(Sense::click())).on_hover_text("Delete this mask").clicked() {
-                    remove = Some(i);
+            hit
+        });
+        if let Some(a) = hit {
+            act = Some((i, a));
+        }
+        if row.double_clicked() {
+            act = Some((i, Act::Rename));
+        }
+        if row.clicked() {
+            chosen = Some(i);
+        }
+    }
+    (chosen, act)
+}
+
+/// The Masks section of the Develop panel. Returns true when the Mask tool should be switched on (to draw), and
+/// what the history should call a step that isn't a change of settings.
+pub(super) fn masks_panel(ui: &mut Ui, st: &mut MaskUi, p: &mut Params) -> (bool, Option<String>) {
+    let (mut want_tool, mut step) = (false, None);
+    ui.spacing_mut().item_spacing.y = 8.0;
+    st.pointed = false;
+    let mut kind = None;
+    let empty = p.masks.is_empty();
+    // Three across, all six in view. Below the first mask they fold into one button, so the settings stay near.
+    let mut grid = |ui: &mut Ui| {
+        for row in 0..2 {
+            ui.columns(3, |c| {
+                for (k, c) in c.iter_mut().enumerate() {
+                    let (name, tip) = KINDS[row * 3 + k];
+                    if c.add(egui::Button::new(RichText::new(name).size(12.0)).min_size(vec2(c.available_width(), 28.0))).on_hover_text(tip).clicked() {
+                        kind = Some(row * 3 + k);
+                    }
                 }
             });
+        }
+    };
+    if empty {
+        ui.label(RichText::new("A mask limits settings to part of the photo. Start with a shape, or with a range of brightness or colour. You can add and subtract more of them after.").size(11.5).color(TEXT2));
+        grid(ui);
+    } else {
+        st.sel = st.sel.min(p.masks.len() - 1);
+        ui.scope(|ui| {
+            let (chosen, act) = mask_list(ui, st, &mut p.masks);
+            if let Some(i) = chosen {
+                (st.sel, st.resting, st.pick) = (i, false, false);
+                want_tool = true;
+            }
+            if let Some((i, a)) = act {
+                let name = p.masks[i].name.clone();
+                match a {
+                    Act::Rename => st.rename = Some((i, name, false)),
+                    Act::Duplicate | Act::Inverted => {
+                        let mut m = p.masks[i].clone();
+                        m.name = copy_name(&p.masks, &name);
+                        // The rest of the photo, ready for settings of its own.
+                        if matches!(a, Act::Inverted) {
+                            m.invert = !m.invert;
+                            m.adj = Params::default();
+                        }
+                        step = Some(format!("{name} copied"));
+                        p.masks.insert(i + 1, m);
+                        (st.sel, st.resting) = (i + 1, false);
+                    }
+                    Act::Hide => p.masks[i].hidden = !p.masks[i].hidden,
+                    Act::Up | Act::Down => {
+                        let j = if matches!(a, Act::Up) { i - 1 } else { i + 1 };
+                        p.masks.swap(i, j);
+                        st.sel = j;
+                        step = Some(format!("{name} moved"));
+                    }
+                    Act::Delete => {
+                        p.masks.remove(i);
+                        if i < st.sel || st.sel >= p.masks.len() {
+                            st.sel = st.sel.saturating_sub(1);
+                        }
+                        step = Some(format!("{name} deleted"));
+                    }
+                }
+            }
+        });
+        ui.menu_button("New mask", |ui| {
+            for (k, (name, tip)) in KINDS.iter().enumerate() {
+                if ui.button(*name).on_hover_text(*tip).clicked() {
+                    kind = Some(k);
+                    ui.close();
+                }
+            }
         });
     }
-    if let Some(i) = remove {
-        p.masks.remove(i);
-        st.sel = st.sel.saturating_sub(usize::from(i <= st.sel && st.sel > 0));
-        return want_tool;
+    if let Some(k) = kind {
+        let mut m = Mask { name: new_name(&p.masks), ..Default::default() };
+        add_shape(st, &mut m, k, MaskOp::Add);
+        step = Some(format!("New {}", m.name));
+        p.masks.push(m);
+        st.sel = p.masks.len() - 1;
+        return (true, step);
     }
-    let m = &mut p.masks[st.sel];
-    ui.add_space(4.0);
-    ui.add(egui::TextEdit::singleline(&mut m.name).desired_width(f32::INFINITY));
+    let Some(m) = p.masks.get_mut(st.sel) else { return (want_tool, step) };
 
-    // Shapes in this mask.
-    group(ui, "Shapes", None);
+    // Its shapes, and three ways to add one.
+    let before = (m.parts.clone(), m.invert, m.feather);
+    ui.add_space(4.0);
+    ui.label(caps(&format!("Shapes in {}", m.name)));
     let mut remove_part = None;
     for (k, part) in m.parts.iter_mut().enumerate() {
         ui.horizontal(|ui| {
             ui.label(RichText::new(part.shape.name()).size(12.0).color(LABEL));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.add(egui::Label::new(RichText::new("×").size(13.0).color(TEXT3)).sense(Sense::click())).on_hover_text("Remove this shape").clicked() {
+                if ghost(ui, "×", false).on_hover_text("Remove this shape").clicked() {
                     remove_part = Some(k);
                 }
                 ui.checkbox(&mut part.invert, "Invert");
                 if k > 0 {
                     egui::ComboBox::from_id_salt(("op", k)).width(84.0).selected_text(OPS.iter().find(|o| o.0 == part.op).map_or("", |o| o.1)).show_ui(ui, |ui| {
-                        for (op, name) in OPS {
+                        for (op, name, _) in OPS {
                             pick(ui, &mut part.op, op, name);
                         }
                     });
@@ -151,7 +318,7 @@ pub(super) fn masks_panel(ui: &mut Ui, st: &mut MaskUi, p: &mut Params) -> bool 
                         want_tool = true;
                     }
                 });
-                slider(ui, "Range", range, 0.0, 100.0, 30.0, None);
+                gated(ui, *range > 0.0 || !st.pick, "Click a colour on the photo first", |ui| slider(ui, "Range", range, 0.0, 100.0, 30.0, None));
             }
             Shape::Radial { feather, angle, .. } => {
                 slider(ui, "Feather", feather, 0.0, 100.0, 50.0, None);
@@ -161,47 +328,61 @@ pub(super) fn masks_panel(ui: &mut Ui, st: &mut MaskUi, p: &mut Params) -> bool 
         }
     }
     if let Some(k) = remove_part {
+        step = Some(format!("{}: {} removed", m.name, m.parts[k].shape.name().to_lowercase()));
         m.parts.remove(k);
     }
-    // Add to the mask.
-    ui.add_space(4.0);
-    ui.label(RichText::new("Add a shape to this mask").size(11.0).family(semi()).color(TEXT3));
+    if m.parts.is_empty() {
+        ui.label(RichText::new("Nothing in it yet.").size(11.5).color(TEXT2));
+    }
     ui.horizontal(|ui| {
-        let mut o = OPS.iter().position(|x| x.0 == st.op).unwrap_or(0);
-        segmented(ui, &mut o, &["Add", "Subtract", "Intersect"]);
-        st.op = OPS[o].0;
-    });
-    ui.horizontal_wrapped(|ui| {
-        for (k, name) in KINDS.iter().enumerate() {
-            if ui.small_button(*name).on_hover_text(format!("{} a {} shape", OPS.iter().find(|x| x.0 == st.op).map_or("Add", |x| x.1), name.to_lowercase())).clicked() {
-                match instant(k) {
-                    Some(s) => {
-                        let op = if m.parts.is_empty() { MaskOp::Add } else { st.op };
-                        m.parts.push(MaskPart { shape: s, op, invert: false });
-                        st.pick = k == 4;
+        for (op, name, tip) in if m.parts.is_empty() { &OPS[..1] } else { &OPS[..] } {
+            let r = ui.menu_button(*name, |ui| {
+                for (k, (kind, tip)) in KINDS.iter().enumerate() {
+                    if ui.button(*kind).on_hover_text(*tip).clicked() {
+                        add_shape(st, m, k, *op);
+                        want_tool = true;
+                        ui.close();
                     }
-                    None => st.draw = [Draw::Linear, Draw::Radial, Draw::Brush][k],
                 }
-                want_tool = true;
-            }
+            });
+            r.response.on_hover_text(*tip);
         }
     });
-    let draw_name = match st.draw { Draw::Linear => "linear gradient", Draw::Radial => "radial gradient", Draw::Brush => "brush" };
-    ui.label(RichText::new(format!("With the Mask tool, dragging on the photo draws a {draw_name}. Drag a handle to adjust it, or right-click a handle to remove that shape.")).size(11.5).color(TEXT2));
-    if st.draw == Draw::Brush {
-        slider(ui, "Brush size", &mut st.size, 0.5, 20.0, 4.0, None);
-        switch_row(ui, "Erase", &mut st.erase);
+    let op = if m.parts.is_empty() { MaskOp::Add } else { st.op };
+    let kind = if st.draw == Draw::Linear { "a linear gradient" } else { "a radial gradient" };
+    ui.label(RichText::new(match (st.draw, op) {
+        _ if st.pick => "Click the photo to pick the colour.".to_string(),
+        (Draw::Brush, MaskOp::Add) => "Paint on the photo to add to the mask.".into(),
+        (Draw::Brush, MaskOp::Subtract) => "Paint on the photo to take away from the mask.".into(),
+        (Draw::Brush, MaskOp::Intersect) => "Paint on the photo to keep only what you paint over.".into(),
+        (_, MaskOp::Add) => format!("Drag on the photo to add {kind}, or drag a handle to change one."),
+        (_, MaskOp::Subtract) => format!("Drag on the photo to subtract {kind}, or drag a handle to change one."),
+        (_, MaskOp::Intersect) => format!("Drag on the photo to keep only what {kind} covers, or drag a handle to change one."),
+    }).size(11.5).color(TEXT2));
+    if st.draw == Draw::Brush && !st.pick {
+        slider_step(ui, "Brush size", None, &mut st.size, 0.5, 20.0, 4.0, None, Some(0.1));
+        switch_row(ui, "Erase", &mut st.erase).on_hover_text("Paint away what the brush covered");
         switch_row(ui, "Auto mask", &mut st.auto).on_hover_text("Keeps the stroke to colours like the one under the centre of the brush, so it stops at edges such as a skyline");
     }
-    group(ui, "Mask", None);
+    ui.add_space(2.0);
     slider(ui, "Opacity", &mut m.opacity, 0.0, 100.0, 100.0, None);
     slider(ui, "Feather", &mut m.feather, 0.0, 100.0, 0.0, None);
-    switch_row(ui, "Invert", &mut m.invert);
-    switch_row(ui, "Show overlay", &mut st.overlay);
+    switch_row(ui, "Invert mask", &mut m.invert).on_hover_text("Cover everything but these shapes");
+    if switch_row(ui, "Show in red", &mut st.overlay).on_hover_text("Tint the photo red where the mask covers it. The tint steps aside while you change the mask's settings; point at the mask's name to see it").clicked() {
+        st.resting = false;
+    }
+    if (&m.parts, m.invert, m.feather) != (&before.0, before.1, before.2) {
+        st.resting = false;
+    }
 
     // The mask's own settings, as changes to the photo's.
+    let was = m.adj.clone();
+    let start = Params::default();
+    if group_row(ui, "Light and colour", &[], m.adj != start).is_some() {
+        step = Some(format!("{}: settings reset", m.name));
+        m.adj = start.clone();
+    }
     let a = &mut m.adj;
-    group(ui, "Light and colour", None);
     let mut t = (a.temp - 5500.0) / 30.0;
     slider(ui, "Temp", &mut t, -100.0, 100.0, 0.0, Some(&|t: f32| neutral_through(wb_gains(5500.0 + t * 30.0, 0.0))));
     a.temp = 5500.0 + t * 30.0;
@@ -213,35 +394,62 @@ pub(super) fn masks_panel(ui: &mut Ui, st: &mut MaskUi, p: &mut Params) -> bool 
     for (name, v) in [("Texture", &mut a.texture), ("Clarity", &mut a.clarity), ("Dehaze", &mut a.dehaze), ("Vibrance", &mut a.vibrance), ("Saturation", &mut a.saturation)] {
         slider(ui, name, v, -100.0, 100.0, 0.0, None);
     }
-    disclose(ui, "Colour mixer", "mask_mixer", |ui| {
+    let dot = |name: &str, on: bool| if on { format!("{name} •") } else { name.to_string() };
+    disclose(ui, &dot("Colour mixer", a.hsl != start.hsl), "mask_mixer", |ui| {
         segmented(ui, &mut st.tab, &["Hue", "Saturation", "Luminance"]);
         for (b, name) in ["Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple", "Magenta"].into_iter().enumerate() {
             slider_ex(ui, name, Some(hsv(HUE_CENTERS[b], 0.7, 0.9)), &mut a.hsl[b][st.tab], -100.0, 100.0, 0.0, None);
         }
     });
-    disclose(ui, "Tone curve", "mask_curve", |ui| {
-        segmented(ui, &mut st.curve_chan, &["RGB", "Red", "Green", "Blue"]);
+    disclose(ui, &dot("Tone curve", a.curves != start.curves), "mask_curve", |ui| {
+        ui.horizontal(|ui| curve_channels(ui, a, &mut st.curve_chan));
         curve_editor(ui, a, st.curve_chan, &mut st.curve_grab, None, &[[0.0; 128]; 3]);
         ui.label(RichText::new("Applied after the photo's own curve.").size(11.5).color(TEXT2));
     });
-    disclose(ui, "Detail", "mask_detail", |ui| {
-        let d = Params::default();
-        let mut sharp = a.sh_amt - d.sh_amt;
+    disclose(ui, &dot("Detail", (a.sh_amt, a.nr_lum, a.nr_col, a.o_fringe) != (start.sh_amt, start.nr_lum, start.nr_col, start.o_fringe)), "mask_detail", |ui| {
+        let mut sharp = a.sh_amt - start.sh_amt;
         slider(ui, "Sharpness", &mut sharp, -100.0, 100.0, 0.0, None);
-        a.sh_amt = d.sh_amt + sharp;
+        a.sh_amt = start.sh_amt + sharp;
         slider(ui, "Noise reduction", &mut a.nr_lum, 0.0, 100.0, 0.0, None);
-        let mut col = a.nr_col - d.nr_col;
+        let mut col = a.nr_col - start.nr_col;
         slider(ui, "Colour noise", &mut col, -25.0, 75.0, 0.0, None);
-        a.nr_col = d.nr_col + col;
-        slider(ui, "Defringe", &mut a.o_fringe, 0.0, 20.0, 0.0, None);
+        a.nr_col = start.nr_col + col;
+        slider_step(ui, "Defringe", None, &mut a.o_fringe, 0.0, 20.0, 0.0, None, Some(0.1));
     });
-    if ui.button("Reset mask settings").clicked() {
-        m.adj = Params::default();
+    // The red covers just what a setting is judged by, so it stands aside from the first change.
+    if m.adj != was {
+        st.resting = true;
     }
-    want_tool
+    (want_tool, step)
 }
 
 impl App {
+    /// A larger or smaller brush for the tool that is on: a mask's brush, or Heal. False when neither is, so the
+    /// key can mean something else (a quarter turn).
+    #[allow(dead_code)] // for [ and ] in shortcuts()
+    pub(super) fn brush_size(&mut self, up: bool) -> bool {
+        // A fifth at a time, and always by at least a tenth.
+        let step = |v: f32, max: f32| {
+            let n = (v * 10.0).round();
+            let to = if up { (n * 1.2).round().max(n + 1.0) } else { (n / 1.2).round().min(n - 1.0) };
+            (to / 10.0).clamp(0.5, max)
+        };
+        match self.tool {
+            Tool::Mask if self.mask_ui.draw == Draw::Brush => self.mask_ui.size = step(self.mask_ui.size, 20.0),
+            Tool::Heal => self.spot_size = step(self.spot_size, 10.0),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Show or hide the red where the selected mask covers the photo.
+    #[allow(dead_code)] // for a key and a menu entry
+    pub(super) fn toggle_mask_overlay(&mut self) {
+        // While it stands aside for a setting, the key brings it back rather than turning it off unseen.
+        self.mask_ui.overlay = !self.mask_ui.overlay_on();
+        self.mask_ui.resting = false;
+    }
+
     /// The Mask tool on the photo: draw shapes into the selected mask, move their handles, pick colours.
     pub(super) fn mask_tool(&mut self, ui: &Ui, resp: &egui::Response, r: Rect) {
         let [cw, ch, ox, oy, fw, fh, ..] = self.view_map;
@@ -253,7 +461,7 @@ impl App {
         // Make sure a mask is selected to draw into.
         let ensure = |s: &mut Self| {
             if s.params.masks.is_empty() || s.mask_ui.sel >= s.params.masks.len() {
-                s.params.masks.push(Mask { name: format!("Mask {}", s.params.masks.len() + 1), ..Default::default() });
+                s.params.masks.push(Mask { name: new_name(&s.params.masks), ..Default::default() });
                 s.mask_ui.sel = s.params.masks.len() - 1;
             }
         };
@@ -307,6 +515,10 @@ impl App {
             return;
         }
         let rad = self.mask_ui.size / 100.0;
+        // Drawing: the red shows where.
+        if resp.drag_started() || resp.clicked() {
+            self.mask_ui.resting = false;
+        }
         if resp.drag_started()
             && let Some(pos) = ui.input(|i| i.pointer.press_origin())
         {
@@ -444,5 +656,41 @@ impl App {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn masks_get_names_of_their_own() {
+        let named = |n: &[&str]| n.iter().map(|n| Mask { name: n.to_string(), ..Default::default() }).collect::<Vec<_>>();
+        assert_eq!(new_name(&[]), "Mask 1");
+        assert_eq!(new_name(&named(&["Mask 1", "Mask 3"])), "Mask 2");
+        assert_eq!(copy_name(&named(&["Sky"]), "Sky"), "Sky 2");
+        assert_eq!(copy_name(&named(&["Sky", "Sky 2"]), "Sky 2"), "Sky 3");
+        assert_eq!(copy_name(&named(&["7"]), "7"), "7 2");
+    }
+
+    #[test]
+    fn auto_mask_strokes_are_still_auto_when_the_photo_is_opened_again() {
+        let dabs = vec![[0.2, 0.2, 0.05, 2.0], [0.3, 0.2, 0.05, -2.0], [0.4, 0.2, 0.05, 1.0], [0.5, 0.2, 0.05, -1.0], [0.6, 0.2, 0.05, 9.0]];
+        let mut p = Params { masks: vec![Mask { parts: vec![MaskPart { shape: Shape::Brush { dabs }, op: MaskOp::Add, invert: false }], ..Default::default() }], ..Default::default() };
+        p.sanitize();
+        let Shape::Brush { dabs } = &p.masks[0].parts[0].shape else { panic!() };
+        assert_eq!(dabs.iter().map(|d| d[3]).collect::<Vec<_>>(), [2.0, -2.0, 1.0, -1.0, 2.0]);
+    }
+
+    #[test]
+    fn the_red_stands_aside_for_settings_and_comes_back() {
+        let mut st = MaskUi::default();
+        assert!(st.overlay_on());
+        st.resting = true;
+        assert!(!st.overlay_on());
+        st.pointed = true;
+        assert!(st.overlay_on());
+        (st.overlay, st.pointed) = (false, true);
+        assert!(!st.overlay_on(), "switched off stays off");
     }
 }

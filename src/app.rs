@@ -1,10 +1,19 @@
 //! The editor window: Library, Develop and Negative modules.
 use crate::develop::{self, HUE_CENTERS, Params, hue_rotate, luma, wb_gains};
 
+mod copying;
+mod curve;
+mod develop_left;
+mod history;
 mod masks;
+mod sections;
 mod scan_view;
 mod scanner_view;
 use masks::{Draw, MaskUi};
+use curve::{CURVE_HELP, ZONES, curve_channels, curve_editor, grading_wheels};
+use develop_left::{dots_menu, one_line};
+use history::{keep_own, move_marks};
+use sections::{Heads, gated, group_row};
 use scan_view::ScanUi;
 use crate::load::{self, linear_to_srgb};
 use crate::negative::{self, Kind, Look, STOCKS};
@@ -578,17 +587,12 @@ pub struct App {
     /// Picking neutral greys on a negative (Negative's Balance).
     picking_greys: bool,
     status: String,
-    presets: Vec<(String, Params)>,
+    presets: Vec<crate::presets::Preset>,
     /// The Library panel's camera details: the photo they are for, read once when it is selected.
     info_shot: Option<(PathBuf, Option<crate::lens::Shot>)>,
-    /// The first this many presets are built in (they change only what they set); the rest are the user's.
+    /// The first this many presets are built in; the rest are the user's.
     builtin_presets: usize,
     preset_tex: Vec<TextureHandle>,
-    last_preset: Option<usize>,
-    /// Preset Amount: the settings before the preset, what the preset gave at 100%, and the amount (0–200).
-    preset_mix: Option<(Params, Params)>,
-    preset_amt: f32,
-    preset_name: String,
     stock_query: String,
     /// Your own film stock profiles, and the name for the next one saved.
     my_stocks: Vec<(PathBuf, negative::CustomStock)>,
@@ -701,6 +705,26 @@ pub struct App {
     ai_busy: bool,
     tx: mpsc::Sender<Msg>,
     rx: mpsc::Receiver<Msg>,
+    /// What each entry of `history` is called (always as many), the name an action gave the step it is making,
+    /// when the last one was recorded, and whether an arrow key is making this one.
+    steps: Vec<history::Step>,
+    step_name: Option<(String, String)>,
+    step_at: std::time::Instant,
+    nudge: bool,
+    /// The histories of photos opened before this one.
+    past: Vec<history::PastHistory>,
+    /// The preset on the photo.
+    applied: Option<history::Applied>,
+    /// What the pointer rests on in Develop's panels, shown on the photo meanwhile.
+    peek: develop_left::PeekUi,
+    left: develop_left::LeftUi,
+    sections: sections::SectionsUi,
+    /// The colour grading wheel whose sliders show: shadows, midtones, highlights, global.
+    grade_zone: usize,
+    /// The last Sync or paste onto several photos, to take back; and whether Sync goes to the whole folder although
+    /// some photos are selected.
+    sync_undo: Arc<Mutex<Option<copying::SyncUndo>>>,
+    sync_all: bool,
 }
 
 pub fn run(start: Option<PathBuf>) -> eframe::Result {
@@ -888,18 +912,9 @@ fn srgb_color_image(img: &Rgb32FImage) -> ColorImage {
 }
 
 /// Every preset on a small copy of the photo, for the looks panel.
-pub(crate) fn look_thumbs(preview: &Rgb32FImage, presets: &[(String, Params)], builtin: usize, params: &Params) -> Vec<ColorImage> {
+pub(crate) fn look_thumbs(preview: &Rgb32FImage, presets: &[crate::presets::Preset], params: &Params) -> Vec<ColorImage> {
     let small = load::fit(preview, 96);
-    presets.par_iter().enumerate().map(|(i, (_, p))| to_color_image(&develop::render(&small, &preset_on(params, i < builtin, p), 0.05))).collect()
-}
-
-/// `base` with a preset applied, keeping its border: a built-in look changes only what it sets (`with_preset`); the
-/// user's own presets, saved from a photo, bring all their settings.
-fn preset_on(base: &Params, builtin: bool, preset: &Params) -> Params {
-    let p = Params { border: base.border.clone(), ..preset.clone() };
-    let mut out = if builtin { base.with_preset(&p) } else { base.with_look_of(&p) };
-    out.border = base.border.clone();
-    out
+    presets.par_iter().map(|p| to_color_image(&develop::render(&small, &p.on(params), 0.05))).collect()
 }
 
 /// An sRGB-encoded picture as a texture, through the screen's colour profile when one is set.
@@ -1041,46 +1056,6 @@ fn kind_label(s: &negative::Stock) -> String {
     format!("{}{}", negative::process(s), if negative::discontinued(s) { ", discontinued" } else { "" })
 }
 
-/// Human label + value for the most significant change between two settings (history list).
-fn describe_change(a: &Params, b: &Params) -> (String, String) {
-    let (ja, jb) = (serde_json::to_value(a).unwrap_or_default(), serde_json::to_value(b).unwrap_or_default());
-    let names: &[(&str, &str)] = &[
-        ("temp", "Temp"), ("tint", "Tint"), ("exposure", "Exposure"), ("contrast", "Contrast"), ("highlights", "Highlights"), ("shadows", "Shadows"),
-        ("whites", "Whites"), ("blacks", "Blacks"), ("texture", "Texture"), ("clarity", "Clarity"), ("dehaze", "Dehaze"), ("vibrance", "Vibrance"),
-        ("saturation", "Saturation"), ("c_hi", "Curve highlights"), ("c_li", "Curve lights"), ("c_da", "Curve darks"), ("c_sh", "Curve shadows"),
-        ("hsl", "Colour mixer"), ("grade", "Colour grading"), ("g_blend", "Grading blend"), ("g_bal", "Grading balance"), ("sh_amt", "Sharpening"),
-        ("sh_rad", "Sharpen radius"), ("sh_det", "Sharpen detail"), ("sh_mask", "Sharpen masking"), ("nr_lum", "Luminance NR"), ("nr_det", "NR detail"),
-        ("nr_col", "Colour NR"), ("o_dist", "Distortion"), ("o_vig", "Lens vignetting"), ("o_fringe", "Defringe"), ("t_vert", "Vertical"), ("t_hor", "Horizontal"),
-        ("t_rot", "Rotate"), ("t_scale", "Scale"), ("flip_h", "Flip"), ("crop", "Crop"), ("vig", "Vignette"), ("vig_mid", "Vignette midpoint"),
-        ("vig_round", "Vignette roundness"), ("vig_fea", "Vignette feather"), ("vig_hi", "Vignette highlights"), ("gr_amt", "Grain"), ("gr_size", "Grain size"),
-        ("gr_rough", "Grain roughness"), ("cal_sh", "Shadows tint"), ("cal", "Calibration"), ("neg", "Negative"), ("border", "Border"), ("spots", "Heal"), ("masks", "Masks"), ("hal_amt", "Halation"), ("hal_size", "Halation size"), ("hal_thr", "Halation threshold"), ("gr_type", "Grain type"), ("gr_color", "Grain colour"), ("hal_film", "Halation model"), ("hal_remjet", "Remjet"), ("curves", "Point curve"), ("lut", "LUT"), ("lut_amt", "LUT amount"), ("rating", "Rating"), ("flag", "Flag"),
-        ("rot90", "Rotate 90°"), ("profile", "Profile"), ("label", "Label"), ("ai_nr", "AI denoise"), ("ir_clean", "Infrared clean"), ("snapshots", "Snapshot"),
-        ("bw", "Black & white"), ("agx", "Tone mapper"), ("bw_mix", "B&W mix"), ("bw_sens", "B&W film sensitivity"),
-        ("fs_stock", "Film stock"), ("fs_print", "Print"), ("fs_dir", "DIR couplers"), ("fs_scatter", "Emulsion scatter"), ("format", "Film format"), ("dcp", "Camera profile"), ("dcp_tone", "Profile tone curve"), ("title", "Title"), ("caption", "Caption"),
-    ];
-    let changed: Vec<&(&str, &str)> = names.iter().filter(|(k, _)| ja.get(k) != jb.get(k)).collect();
-    // A toner sets several grading values at once: name the toner, not "Colour grading +1".
-    if b.bw && !changed.is_empty() && changed.iter().all(|(k, _)| ["grade", "g_bal"].contains(k)) && let Some(i) = develop::toner_of(b) {
-        return (format!("Toner {}", develop::TONERS[i].0), String::new());
-    }
-    // Only a fill's variant moved: "Try another fill".
-    if a.spots.len() == b.spots.len() && a.spots.iter().zip(&b.spots).any(|(x, y)| x.variant != y.variant)
-        && a.spots.iter().zip(&b.spots).all(|(x, y)| develop::Spot { variant: y.variant, ..x.clone() } == *y)
-        && changed.iter().all(|(k, _)| *k == "spots") {
-        return ("Another fill".into(), String::new());
-    }
-    match changed.as_slice() {
-        [] => ("No change".into(), String::new()),
-        [(k, n)] => {
-            let val = jb.get(k).and_then(|v| v.as_f64()).map(|v| if v.abs() < 10.0 && v.fract() != 0.0 { format!("{v:+.2}") } else if *k == "temp" { format!("{v:.0}") } else { format!("{v:+.0}") }).unwrap_or_default();
-            (n.to_string(), val)
-        }
-        // Upright (or its Off button) moves several transform sliders at once.
-        many if many.iter().all(|(k, _)| k.starts_with("t_")) => ("Straighten".into(), String::new()),
-        many => (format!("{} +{}", many[0].1, many.len() - 1), String::new()),
-    }
-}
-
 // ---------- gradient generators: each returns the colour a slider value actually produces ----------
 
 fn neutral_through(gains: [f32; 3]) -> Color32 {
@@ -1091,28 +1066,18 @@ fn neutral_through(gains: [f32; 3]) -> Color32 {
 impl App {
     fn new() -> Self {
         let (tx, rx) = mpsc::channel();
-        let mut presets = crate::presets::builtin();
+        let mut presets = crate::presets::Preset::builtins();
         let builtin_presets = presets.len();
-        if let Some(dir) = user_preset_dir() {
-            let mut user: Vec<(String, Params)> = std::fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|e| {
-                let p = e.path();
-                let name = p.file_stem()?.to_str()?.to_string();
-                let mut q: Params = serde_json::from_str(&std::fs::read_to_string(&p).ok()?).ok()?;
-                q.migrate();
-                q.sanitize();
-                Some((name, q))
-            }).collect();
-            user.sort_by(|a, b| a.0.cmp(&b.0));
-            presets.extend(user);
-        }
+        presets.extend(develop_left::user_presets());
+        let (sections, open) = sections::SectionsUi::load();
         Self {
             module: Module::Library, shown_module: Module::Library, folder: None, files: vec![], thumbs: Default::default(), thumb_used: Default::default(), thumb_want: Default::default(), thumb_pending: Default::default(), thumb_ready: Default::default(), frame: 0, thumb_gen: Default::default(), load_gen: Default::default(), kept: Default::default(), ahead_of: None, stepped_back: false, looks_gen: 0, looks_busy: false, open_error: None, meta: Default::default(), lib_rating: 0,
             subdirs: vec![], tex_scale: 1.0, thumb_size: 190.0, lib_sel: None, lib_query: String::new(),
             lib_filter: [true; 4], lib_status: 0, stack_bursts: false, bursts: vec![], burst_of: Default::default(), burst_open: Default::default(), bursts_key: None, current: None, photo: None, loading: false, params: Params::default(), prev_params: None,
             rendered: None, caches: Default::default(), render_busy: false, photo_gen: 0, tex: None, before_tex: None, last_rgb: None, hover_rgb: None, shown_w: 0.0, bins: [[0.0; 128]; 3], scope: 0, scopes: Default::default(), scope_tex: None, scope_dirty: false, scope_tall: false, darkroom: 0, clip_view: false,
             history: vec![Params::default()], hist_pos: 0, copied: None, view: View::After, holding_before: false, picking_base: false, picking_greys: false,
-            status: String::new(), presets, info_shot: None, builtin_presets, preset_tex: vec![], last_preset: None, preset_mix: None, preset_amt: 100.0, preset_name: String::new(), stock_query: String::new(), my_stocks: negative::custom_stocks(), my_stock_name: String::new(), proof: 0,
-            stock_tab: 0, mixer_tab: 0, open: [true, false, false, false, false, false, false, false, false, false, false, false, false, false, false], tool: Tool::None,
+            status: String::new(), presets, info_shot: None, builtin_presets, preset_tex: vec![], stock_query: String::new(), my_stocks: negative::custom_stocks(), my_stock_name: String::new(), proof: 0,
+            stock_tab: 0, mixer_tab: 0, open, tool: Tool::None,
             zoom: None, curve_chan: 0, curve_grab: None, curve_big: false, samples: vec![], target_mode: 0, target_hit: None, rename_dlg: None, paste_groups: develop::paste_defaults(), paste_dlg: None, import_dlg: None, import_busy: false, geo_dlg: None, mask_ui: MaskUi::default(), chart: ChartUi::new(), profiles: crate::calib::saved(), dcps: (None, vec![]),
             crop_grab: None, crop_aspect: 0, crop_guide: 0, crop_custom: [5.0, 7.0], crop_portrait: false, straighten: false, straighten_line: None, guided: false, guides: vec![], spot_size: 2.0, heal_mode: 0, spot_sel: None, heal_drag: None, view_map: [1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0], photo_wh: [1.0, 1.0],
             export: ExportOpts::load(), editors: crate::editors::all(), edit_watch: vec![], edit_watch_at: 0.0, export_dialog: None, export_sel: vec![], export_sets: [false; 3], export_presets: crate::ExportPreset::load_all(), export_preset_name: String::new(), rights: crate::output::Rights::load(), info_text: (None, String::new(), String::new()), keymap: Keymap::load(), roll_open: false, keys_open: false, keys_query: String::new(), settings_open: false, colour: crate::colour::Settings::load(), printer: None, binding: None, picking_wb: false,
@@ -1120,6 +1085,8 @@ impl App {
             watch: false, watch_open: true, watch_apply: false, watch_at: 0.0, watch_sizes: Default::default(), wipe: 0.5, wipe_tex: None,
             cull: Default::default(), scan: ScanUi::default(), ai_busy: false, tx, rx, roll: Default::default(), roll_dir: None,
             search: Default::default(), search_gen: 0, search_busy: false, collections: crate::library::load(), collection: None, new_coll: None, kw_text: String::new(),
+            steps: vec![history::Step::opened()], step_name: None, step_at: std::time::Instant::now(), nudge: false, past: vec![], applied: None, peek: Default::default(), left: Default::default(), sections,
+            grade_zone: 0, sync_undo: Default::default(), sync_all: false,
         }
     }
 
@@ -1323,8 +1290,7 @@ impl App {
         if crate::sidecar_damaged(&path) {
             self.status = "This photo's edits file was damaged, so it starts fresh. The old file is kept as .damaged".into();
         }
-        self.history = vec![self.params.clone()];
-        self.hist_pos = 0;
+        self.start_history(&path);
         self.current = Some(path.clone());
         self.lib_sel = Some(path.clone());
         self.photo = None;
@@ -1334,7 +1300,6 @@ impl App {
         self.open_error = None;
         self.picking_base = false;
         self.picking_greys = false;
-        self.last_preset = None;
         self.samples.clear();
         self.spot_sel = None;
         self.zoom = None;
@@ -1597,18 +1562,26 @@ impl App {
                     }
                 }
                 Msg::Synced(done, f) => {
-                    self.status = format!("Synced to {} frame{}", done.len(), if done.len() == 1 { "" } else { "s" });
+                    self.status = format!("Synced {} photo{}", done.len(), if done.len() == 1 { "" } else { "s" });
                     // A frame opened while the sync ran: its file may hold the sync without the edits made on
                     // screen since, or the reverse. Applying the change to what's on screen keeps both.
                     if let Some(cur) = self.current.clone()
                         && done.iter().any(|(p, _)| *p == cur)
                     {
+                        self.commit();
                         self.params = f(&self.params);
+                        self.applied = None;
+                        self.name_step("Sync settings");
                         self.commit();
                     }
                     // Only what the sync changed: a rating, flag or label set while it ran is newer than the
                     // thread's copy, and Move rejects reads this list.
                     for (p, m) in done {
+                        // The filmstrip showed them as they were until the app was opened again.
+                        if self.current.as_ref() != Some(&p) {
+                            self.thumbs.remove(&p);
+                            self.thumb_pending.remove(&p);
+                        }
                         let e = self.meta.entry(p).or_insert(m);
                         e.edited = m.edited;
                         e.neg = m.neg;
@@ -1860,24 +1833,6 @@ impl App {
         Some(self.roll.stock_name())
     }
 
-    fn commit(&mut self) {
-        if self.history.get(self.hist_pos) == Some(&self.params) {
-            return;
-        }
-        // Straightening or a lens profile moves the photo: heal spots, filters and brush strokes go with it.
-        if let (Some(prev), Some(ph)) = (self.history.get(self.hist_pos), &self.photo) {
-            develop::remap_marks(prev, &mut self.params, ph.preview.width(), ph.preview.height());
-        }
-        self.history.truncate(self.hist_pos + 1);
-        self.history.push(self.params.clone());
-        // Each step is a full copy (brush masks included), so keep the most recent ones only.
-        if self.history.len() > HISTORY_MAX {
-            self.history.remove(0);
-        }
-        self.hist_pos = self.history.len() - 1;
-        self.save();
-    }
-
     /// Write the current settings to the sidecar and refresh this photo's thumbnail from the last render.
     fn save(&mut self) {
         let Some(cur) = self.current.clone() else { return };
@@ -1905,15 +1860,16 @@ impl App {
 
     fn refresh_render(&mut self, ctx: &egui::Context) {
         self.update_denoise(ctx);
+        self.peeked(ctx);
         let Some(photo) = &self.photo else { return };
         // The looks panel's thumbnails (every preset on this photo): made on another thread once the photo's own
         // picture is up, so neither the window nor that first picture waits for them.
         if self.preset_tex.is_empty() && !self.looks_busy && self.rendered.is_some() && !self.presets.is_empty() {
             self.looks_busy = true;
-            let (preview, presets, params, builtin) = (photo.preview.clone(), self.presets.clone(), self.params.clone(), self.builtin_presets);
+            let (preview, presets, params) = (photo.preview.clone(), self.presets.clone(), self.params.clone());
             let (generation, tx, ctx2) = (self.looks_gen, self.tx.clone(), ctx.clone());
             std::thread::spawn(move || {
-                let _ = tx.send(Msg::Looks(generation, look_thumbs(&preview, &presets, builtin, &params)));
+                let _ = tx.send(Msg::Looks(generation, look_thumbs(&preview, &presets, &params)));
                 ctx2.request_repaint();
             });
         }
@@ -1921,13 +1877,19 @@ impl App {
         let busy = ctx.input(|i| i.pointer.any_down()) || ctx.memory(|m| m.has_focus(egui::Id::NULL.with("caption")));
         let draft = busy && self.history.get(self.hist_pos) != Some(&self.params);
         // Cropping and placing a chart show the whole frame, without the border, with the crop drawn on top.
-        let shown = if matches!(self.tool, Tool::Crop | Tool::Chart) { Params { crop: [0.0; 4], border: Default::default(), ..self.params.clone() } } else { self.params.clone() };
-        let overlay = (self.tool == Tool::Mask && self.mask_ui.overlay && self.mask_ui.sel < shown.masks.len()).then_some(self.mask_ui.sel);
+        let look = self.peek.look(&self.params);
+        let shown = if matches!(self.tool, Tool::Crop | Tool::Chart) { Params { crop: [0.0; 4], border: Default::default(), ..look.clone() } } else { look.clone() };
+        let overlay = (self.tool == Tool::Mask && self.mask_ui.overlay_on() && !self.peek.is_on() && self.mask_ui.sel < shown.masks.len()).then_some(self.mask_ui.sel);
         let darkroom = self.darkroom_view();
         // The scopes are only built while one is on screen; switching to one renders again (from the cache).
         let scopes = self.scope != 0;
         let key = (shown.clone(), self.clip_view, draft, self.proof, overlay, Arc::as_ptr(&photo.preview) as usize, darkroom, scopes);
         if self.rendered.as_ref() == Some(&key) {
+            // Picked while it was already on screen from being pointed at: nothing to render, but it is the
+            // photo's picture now.
+            if self.thumb_due && !draft && darkroom == 0 && overlay.is_none() && !self.peek.is_on() && !matches!(self.tool, Tool::Crop | Tool::Chart) {
+                self.refresh_thumb();
+            }
             return;
         }
         // One render at a time, off the UI thread, so sliders and panning never wait for it. When it
@@ -1973,8 +1935,10 @@ impl App {
         }
         self.last_rgb = Some(r.srgb);
         let darkroom = r.key.6;
+        // A preset or snapshot only pointed at must not become the photo's thumbnail.
+        let own = r.key.0 == self.params;
         self.rendered = Some(r.key);
-        if self.thumb_due && !draft && darkroom == 0 && !matches!(self.tool, Tool::Crop | Tool::Chart) && overlay.is_none() {
+        if self.thumb_due && own && !draft && darkroom == 0 && !matches!(self.tool, Tool::Crop | Tool::Chart) && overlay.is_none() {
             self.refresh_thumb();
         }
     }
@@ -2234,43 +2198,6 @@ impl App {
         });
     }
 
-    /// Apply `f` to every other photo's saved settings in the folder.
-    /// On a thread: a cloud or network folder of a thousand frames is thousands of slow file operations.
-    fn sync_folder(&mut self, f: impl Fn(&Params) -> Params + Send + Sync + 'static) {
-        let cur = self.current.clone();
-        let files: Vec<PathBuf> = self.files.iter().filter(|p| Some(*p) != cur.as_ref()).cloned().collect();
-        self.sync_files(files, f);
-    }
-
-    /// Apply `f` to the saved settings of `files`, on a thread (the open photo among them is changed on screen too,
-    /// when the result arrives).
-    fn sync_files(&mut self, files: Vec<PathBuf>, f: impl Fn(&Params) -> Params + Send + Sync + 'static) {
-        self.commit();
-        let tx = self.tx.clone();
-        self.status = format!("Syncing {} frames…", files.len());
-        let f = Arc::new(f);
-        std::thread::spawn(move || {
-            let done: Vec<(PathBuf, Meta)> = files.into_iter().filter_map(|p| {
-                let q = f(&params_for(&p));
-                write_params(&p, &q).ok().map(|()| (p, Meta::of(&q)))
-            }).collect();
-            let _ = tx.send(Msg::Synced(done, f));
-        });
-    }
-
-    /// Jump in history. Saved straight away, or an undone edit would come back next time the photo opens.
-    fn undo(&mut self, d: isize) {
-        self.goto_history((self.hist_pos as isize + d).clamp(0, self.history.len() as isize - 1) as usize);
-    }
-
-    fn goto_history(&mut self, i: usize) {
-        if i != self.hist_pos {
-            self.hist_pos = i;
-            self.params = self.history[i].clone();
-            self.save();
-        }
-    }
-
     fn open_import(&mut self) {
         // The source is filled in with the first card found, when the window first looks.
         self.import_dlg = Some(ImportDlg { src: String::new(), opts: crate::import::ImportOpts::load(), plan: None, shots: Default::default(), planning: None, seen: Default::default(), changed: 0.0, cards: (f64::NEG_INFINITY, vec![]) });
@@ -2413,54 +2340,6 @@ impl App {
             });
         } else if !open {
             self.import_dlg = None;
-        }
-    }
-
-    /// Choose what Paste or Sync copies, then do it.
-    fn paste_window(&mut self, ctx: &egui::Context) {
-        let Some(sync) = self.paste_dlg else { return };
-        let mut go = false;
-        // Sync changes many files at once: the button says how many.
-        let others = self.files.iter().filter(|f| Some(*f) != self.current.as_ref()).count();
-        let groups = &mut self.paste_groups;
-        let open = dialog(ctx, "paste", if sync { "Sync settings to the folder" } else { "Paste settings" }, 360.0, |ui| {
-            ui.label(RichText::new(if sync { "Copy these groups of this photo's settings to every photo in the folder." } else { "Copy these groups of the copied settings to this photo." }).size(12.0).color(TEXT2));
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if small_action(ui, "All", false).clicked() {
-                    groups.iter_mut().for_each(|g| *g = true);
-                }
-                if small_action(ui, "None", false).clicked() {
-                    groups.iter_mut().for_each(|g| *g = false);
-                }
-                if small_action(ui, "Look only", false).on_hover_text("Everything except geometry, retouching and the film conversion").clicked() {
-                    *groups = develop::paste_defaults();
-                }
-            });
-            ui.add_space(4.0);
-            ui.columns(2, |c| {
-                let half = develop::PASTE_GROUPS.len().div_ceil(2);
-                for (i, (name, _, _)) in develop::PASTE_GROUPS.iter().enumerate() {
-                    c[i / half].checkbox(&mut groups[i], RichText::new(*name).size(12.0));
-                }
-            });
-            ui.add_space(10.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let verb = if sync { format!("Sync to {others} photo{}", if others == 1 { "" } else { "s" }) } else { "Paste".into() };
-                go = primary(ui, &verb, groups.iter().any(|g| *g) && (!sync || others > 0)).clicked();
-            });
-        });
-        if go {
-            let on = self.paste_groups.clone();
-            if sync {
-                let me = self.params.clone();
-                self.sync_folder(move |other| other.with_parts_of(&me, &on));
-            } else {
-                self.paste_settings(matches!(self.module, Module::Library | Module::Cull));
-            }
-        }
-        if go || !open {
-            self.paste_dlg = None;
         }
     }
 
@@ -4760,22 +4639,6 @@ impl App {
 
     // ---------- Library ----------
 
-    /// Save a look to the stocks folder under a name no other stock uses ("Matte 2" when "Matte" exists), with
-    /// characters Windows forbids replaced. It joins the list only once the file is written. Returns the name used.
-    fn add_preset(&mut self, name: &str, p: Params) -> Result<String, String> {
-        let clean: String = name.trim().chars().map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '-' } else { c }).collect();
-        let clean = clean.trim_matches(|c: char| c == '.' || c == ' ').to_string();
-        let clean = if clean.is_empty() { "Stock".to_string() } else { clean };
-        let dir = user_preset_dir().ok_or("no settings folder")?;
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let taken = |n: &str| self.presets.iter().any(|(x, _)| x.eq_ignore_ascii_case(n)) || dir.join(format!("{n}.json")).exists();
-        let name = std::iter::once(clean.clone()).chain((2..).map(|k| format!("{clean} {k}"))).find(|n| !taken(n)).unwrap();
-        crate::write_atomic(&dir.join(format!("{name}.json")), serde_json::to_string_pretty(&p).map_err(|e| e.to_string())?.as_bytes()).map_err(|e| e.to_string())?;
-        self.presets.push((name.clone(), p));
-        self.drop_looks();
-        Ok(name)
-    }
-
     /// What Print prints in Library and Cull: the selection, else what Library shows. Rejects are never printed.
     fn print_frames(&self) -> Vec<PathBuf> {
         if !self.export_sel.is_empty() {
@@ -5771,190 +5634,12 @@ impl App {
 
     // ---------- Develop ----------
 
-    fn develop_left(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            ui.label(caps("Presets"));
-        });
-        let mut apply = None;
-        let mut row = |ui: &mut Ui, i: usize| {
-            let on = self.last_preset == Some(i);
-            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
-            if on || resp.hovered() {
-                ui.painter().rect_filled(r, 3.0, if on { BONE } else { CARD });
-            }
-            let th = Rect::from_min_size(r.min + vec2(4.0, 4.0), vec2(40.0, 28.0));
-            match self.preset_tex.get(i) {
-                Some(t) => egui::Image::new(t).uv(cover_uv(t, 40.0 / 28.0)).corner_radius(4).paint_at(ui, th),
-                None => {
-                    ui.painter().rect_filled(th, 4.0, CARD);
-                }
-            }
-            ui.painter().text(pos2(th.right() + 10.0, r.center().y), Align2::LEFT_CENTER, &self.presets[i].0, FontId::proportional(13.0), if on { INK } else { TEXT });
-            if resp.clicked() {
-                apply = Some(i);
-            }
-        };
-        // The built-in looks in their groups, then your own. Basic and your own start open.
-        let mut first = 0;
-        let yours = ("Yours", self.presets.len().saturating_sub(crate::presets::GROUPS.iter().map(|g| g.1).sum()));
-        for (g, (title, n)) in crate::presets::GROUPS.into_iter().chain([yours]).enumerate() {
-            let range = first..(first + n).min(self.presets.len());
-            first = range.end;
-            if range.is_empty() {
-                continue;
-            }
-            let open = g == 0 || title == "Yours";
-            disclose_from(ui, &format!("{title} ({})", range.len()), &format!("presets{g}"), open, |ui| range.for_each(|i| row(ui, i)));
-        }
-        // Film stocks you saved in Negative live in the same list: picking one converts this frame with it.
-        let mut film = None;
-        if !self.my_stocks.is_empty() {
-            ui.add_space(6.0);
-            ui.label(caps("My film"));
-            for (k, (_, c)) in self.my_stocks.iter().enumerate() {
-                let on = self.params.neg.enabled && c.apply(&self.params.neg) == self.params.neg;
-                if ui.add(egui::Button::new(RichText::new(&c.name).size(13.0).color(if on { INK } else { TEXT })).fill(if on { BONE } else { Color32::TRANSPARENT }).stroke(Stroke::NONE).min_size(vec2(ui.available_width(), 30.0))).clicked() {
-                    film = Some(k);
-                }
-            }
-        }
-        if let Some(k) = film {
-            self.params.neg = self.my_stocks[k].1.apply(&self.params.neg);
-            self.status = format!("Converting with {}", self.my_stocks[k].1.name);
-        }
-        if let Some(i) = apply {
-            // Switching between presets starts from the same original, unless it was edited since.
-            let base = match (&self.preset_mix, self.last_preset) {
-                (Some((b, full)), Some(_)) if Params::blend(b, full, self.preset_amt / 100.0) == self.params => b.clone(),
-                _ => self.params.clone(),
-            };
-            let full = preset_on(&base, i < self.builtin_presets, &self.presets[i].1);
-            self.preset_amt = 100.0;
-            self.params = full.clone();
-            self.preset_mix = Some((base, full));
-            self.last_preset = Some(i);
-        }
-        if self.last_preset.is_some()
-            && let Some((base, full)) = &self.preset_mix
-        {
-            let before = self.preset_amt;
-            ui.add_space(4.0);
-            slider(ui, "Amount", &mut self.preset_amt, 0.0, 200.0, 100.0, None);
-            if self.preset_amt != before {
-                self.params = Params::blend(base, full, self.preset_amt / 100.0);
-            }
-        }
-        let mut save = None;
-        ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.preset_name).hint_text("New preset").desired_width(ui.available_width() - 56.0).margin(vec2(8.0, 5.0)));
-            if ui.add_enabled(!self.preset_name.trim().is_empty(), egui::Button::new("Save")).clicked() {
-                save = Some(self.preset_name.clone());
-            }
-        });
-        if let Some(name) = save {
-            let p = self.params.clone();
-            self.status = match self.add_preset(&name, p) {
-                Ok(n) => format!("Saved stock {n}"),
-                Err(e) => format!("Could not save stock: {e}"),
-            };
-            self.preset_name.clear();
-        }
-        // Outlined and full width, so its edge lines up with the preset name field above.
-        if ui.add(egui::Button::new(RichText::new("Import Lightroom presets…").size(12.0).color(TEXT2)).min_size(vec2(ui.available_width(), 28.0))).clicked()
-            && let Some(files) = rfd::FileDialog::new().add_filter("Lightroom preset", &["xmp"]).pick_files()
-        {
-            let (mut n, mut failed) = (0, 0);
-            for f in files {
-                match import_xmp_preset(&f).map(|(name, p)| self.add_preset(&name, p)) {
-                    Some(Ok(_)) => n += 1,
-                    _ => failed += 1,
-                }
-            }
-            self.status = if failed == 0 { format!("Imported {n} stocks") } else { format!("Imported {n} stocks, {failed} could not be read or saved") };
-        }
-        ui.add_space(14.0);
-        ui.horizontal(|ui| {
-            ui.label(caps("Snapshots"));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.add_enabled(self.current.is_some(), egui::Button::new(RichText::new("+ New").size(11.0).color(TEXT2)).fill(Color32::TRANSPARENT).stroke(Stroke::new(1.0, BTN_BORDER)).corner_radius(3).min_size(vec2(0.0, 22.0)))
-                    .on_hover_text(format!("Save these settings to come back to ({})", keys::display(self.keymap.key("snapshot")))).clicked()
-                {
-                    self.add_snapshot();
-                }
-            });
-        });
-        let (mut restore, mut delete) = (None, None);
-        for (i, sn) in self.params.snapshots.iter().enumerate() {
-            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
-            if resp.hovered() {
-                ui.painter().rect_filled(r, 5.0, hex(0x222226));
-            }
-            let current = Params { snapshots: vec![], ..self.params.clone() } == sn.params;
-            ui.painter().text(pos2(r.left() + 6.0, r.center().y), Align2::LEFT_CENTER, &sn.name, FontId::proportional(12.0), if current { TEXT } else { TEXT2 });
-            if current {
-                ui.painter().circle_filled(pos2(r.right() - 10.0, r.center().y), 3.0, ACCENT);
-            }
-            let resp = resp.on_hover_text("Click to go back to it. Right-click to delete");
-            if resp.clicked() {
-                restore = Some(i);
-            }
-            if resp.secondary_clicked() {
-                delete = Some(i);
-            }
-        }
-        if let Some(i) = restore {
-            let snaps = std::mem::take(&mut self.params.snapshots);
-            let snap = snaps[i].params.clone();
-            self.params = Params { snapshots: snaps, ..snap };
-        }
-        if let Some(i) = delete {
-            self.params.snapshots.remove(i);
-        }
-        ui.add_space(14.0);
-        ui.horizontal(|ui| {
-            ui.label(caps("History"));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                // Same small outlined buttons as Snapshots' + New.
-                ui.spacing_mut().item_spacing.x = 6.0;
-                if ui.add_enabled(self.hist_pos + 1 < self.history.len(), egui::Button::new(RichText::new("Redo").size(11.0).color(TEXT2)).fill(Color32::TRANSPARENT).stroke(Stroke::new(1.0, BTN_BORDER)).corner_radius(3).min_size(vec2(0.0, 22.0))).clicked() {
-                    self.undo(1);
-                }
-                if ui.add_enabled(self.hist_pos > 0, egui::Button::new(RichText::new("Undo").size(11.0).color(TEXT2)).fill(Color32::TRANSPARENT).stroke(Stroke::new(1.0, BTN_BORDER)).corner_radius(3).min_size(vec2(0.0, 22.0))).clicked() {
-                    self.undo(-1);
-                }
-            });
-        });
-        let mut jump = None;
-        egui::ScrollArea::vertical().id_salt("hist").auto_shrink([false, false]).show(ui, |ui| {
-            if self.current.is_none() {
-                ui.label(RichText::new("Changes show here once a frame is open.").size(11.0).color(TEXT3));
-            }
-            let rows = if self.current.is_some() { self.history.len() } else { 0 };
-            for i in (0..rows).rev() {
-                let (label, val) = if i == 0 { ("Opened".to_string(), String::new()) } else { describe_change(&self.history[i - 1], &self.history[i]) };
-                let fg = if i == self.hist_pos { INK } else if i > self.hist_pos { TEXT3 } else { TEXT2 };
-                let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
-                if i == self.hist_pos || resp.hovered() {
-                    ui.painter().rect_filled(r, 3.0, if i == self.hist_pos { BONE } else { CARD });
-                }
-                ui.painter().text(pos2(r.left() + 6.0, r.center().y), Align2::LEFT_CENTER, label, FontId::proportional(12.0), fg);
-                ui.painter().text(pos2(r.right() - 6.0, r.center().y), Align2::RIGHT_CENTER, val, FontId::monospace(11.0), fg);
-                if resp.clicked() {
-                    jump = Some(i);
-                }
-            }
-        });
-        if let Some(i) = jump {
-            self.goto_history(i);
-        }
-    }
-
     /// The tone curve in a large window you can move and resize.
     fn curve_window(&mut self, ctx: &egui::Context) {
         let mut open = true;
         egui::Window::new("Tone curve").open(&mut open).default_size([460.0, 470.0]).resizable(true).collapsible(false).show(ctx, |ui| {
             ui.horizontal(|ui| {
-                segmented(ui, &mut self.curve_chan, &["RGB", "Red", "Green", "Blue"]);
+                curve_channels(ui, &mut self.params, &mut self.curve_chan);
                 ui.add_space(12.0);
                 ui.label(RichText::new("Brightness only").size(12.0).color(TEXT2));
                 switch(ui, &mut self.params.curve_lum);
@@ -5963,7 +5648,7 @@ impl App {
             let w = ui.available_width().max(240.0);
             let h = (ui.available_height() - 24.0).max(200.0);
             curve_editor(ui, &mut self.params, self.curve_chan, &mut self.curve_grab, Some(vec2(w, h)), &self.bins);
-            ui.label(RichText::new("Click to add a point, drag to move it, double-click to remove it.").size(11.5).color(TEXT2));
+            ui.label(RichText::new(CURVE_HELP).size(11.5).color(TEXT2));
         });
         if !open {
             self.curve_big = false;
@@ -5985,13 +5670,20 @@ impl App {
         let mut dcp_err = None;
         // Where this kind of file starts (a JPEG has no capture sharpening): reset targets and changed marks.
         let d = self.current.as_deref().map_or_else(Params::default, Params::for_file);
+        // Arrow keys nudge the slider under the pointer; the history joins those presses into one step.
+        self.nudge |= ui.input(|i| i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::ArrowRight));
+        self.sections.changed.update(&self.params, &d);
+        let zoomed = self.zoom.is_some();
+        let mut step: Option<&'static str> = None; // what a button that moves several settings calls itself
         let photo = &self.photo;
         let mixer_tab = &mut self.mixer_tab;
-        let [o_basic, o_curve, o_mixer, o_grade, o_detail, o_lens, o_geo, o_fx, o_cal, o_border, o_spot, o_masks, _o_brush, o_lut, o_stock] = &mut self.open;
+        let mut heads = Heads::new(&mut self.open, &mut self.sections);
+        heads.follow(self.tool, self.target_mode);
+        let grade_zone = &mut self.grade_zone;
         let (curve_chan, curve_grab, curve_big) = (&mut self.curve_chan, &mut self.curve_grab, &mut self.curve_big);
         let bins = self.bins;
         let mask_ui = &mut self.mask_ui;
-        let mut mask_tool_on = false;
+        let (mut mask_tool_on, mut mask_step, mut flip) = (false, None::<String>, None::<bool>);
         let profiles = &self.profiles;
         let mut chart_on = false;
         let mut pick_profile: Option<Option<crate::calib::ColorProfile>> = None;
@@ -6012,6 +5704,7 @@ impl App {
         let lens_query = &mut self.lens_query;
         let ai_busy = self.ai_busy;
         let picking_wb = self.picking_wb;
+        let zoom_key = keys::display(self.keymap.key("zoom"));
 
         // Gradients sampled from the same maths the pipeline uses.
         // Neutral ramp for ±100 tone sliders, even in perceived brightness (a, b are linear light).
@@ -6033,7 +5726,7 @@ impl App {
 
         // While the Mask tool is on, the panel is just the masks, as in Lightroom.
         if self.tool == Tool::Mask {
-            let mut done = false;
+            let (mut done, mut mask_step) = (false, None);
             egui::ScrollArea::vertical().id_salt("develop_masks").auto_shrink([false, false]).show(ui, |ui| {
                 egui::Frame::new().inner_margin(egui::Margin::symmetric(16, 12)).show(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -6041,26 +5734,19 @@ impl App {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| done = ui.button("Done").clicked());
                     });
                     ui.add_space(6.0);
-                    masks::masks_panel(ui, mask_ui, p);
+                    mask_step = masks::masks_panel(ui, mask_ui, p).1;
                 });
             });
             if done {
                 self.tool = Tool::None;
             }
+            if let Some(name) = mask_step {
+                self.name_step(name);
+            }
             return;
         }
-        // Which sections hold edits (compared as saved, so every field type counts the same way). The lists that can
-        // grow large (masks with thousands of brush dabs, snapshots holding whole settings) are set aside while the
-        // rest is serialised, since this runs every frame; spots and masks are compared by count instead.
-        let (spots, masks) = (std::mem::take(&mut p.spots), std::mem::take(&mut p.masks));
-        let (snaps, brushes) = (std::mem::take(&mut p.snapshots), std::mem::take(&mut p.brushes));
-        let pj = serde_json::to_value(&*p).unwrap_or_default();
-        (p.spots, p.masks, p.snapshots, p.brushes) = (spots, masks, snaps, brushes);
-        let dj = serde_json::to_value(&d).unwrap_or_default();
-        let (has_spots, has_masks) = (!p.spots.is_empty(), !p.masks.is_empty() || !p.brushes.is_empty() || !p.grads.is_empty());
-        let changed = |keys: &[&str]| keys.iter().any(|k| match *k { "spots" => has_spots, "masks" => has_masks, _ => pj.get(k) != dj.get(k) });
         egui::ScrollArea::vertical().id_salt("develop_right").auto_shrink([false, false]).show(ui, |ui| {
-            section(ui, "Basic", o_basic, changed(&["temp","tint","exposure","contrast","highlights","shadows","whites","blacks","texture","clarity","dehaze","vibrance","saturation","bw","agx"]), |ui| {
+            heads.show(ui, sections::BASIC, "Basic", |ui, ch| {
                 // Where Lightroom users look for black and white: the same switch as in the mixer below.
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Treatment").size(12.0).color(LABEL));
@@ -6075,13 +5761,15 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label(caps("White balance"));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if small_action(ui, "As shot", false).clicked() {
+                        if small_action(ui, "As shot", false).on_hover_text("Back to the white balance the camera set").clicked() {
                             (p.temp, p.tint) = (d.temp, d.tint);
+                            step = Some("White balance as shot");
                         }
                         if small_action(ui, "Auto", false).on_hover_text("Find white balance from the photo's neutral areas").clicked()
                             && let Some(ph) = photo
                         {
                             (p.temp, p.tint) = develop::auto_wb(&ph.preview);
+                            step = Some("Auto white balance");
                         }
                         pick_wb = small_action(ui, if picking_wb { "Cancel" } else { "Pick neutral" }, picking_wb)
                             .on_hover_text("Eyedropper (W). Click something that should be grey or white").clicked();
@@ -6089,10 +5777,16 @@ impl App {
                 });
                 slider(ui, "Temp", &mut p.temp, 2000.0, 12000.0, d.temp, Some(&temp_g));
                 slider(ui, "Tint", &mut p.tint, -150.0, 150.0, d.tint, Some(&tint_g));
-                if group(ui, "Tone", Some("Auto"))
-                    && let Some(ph) = photo
-                {
-                    *p = develop::auto_tone(&ph.preview, p); // only on click: it costs a full analysis
+                match group_row(ui, "Tone", &[("Auto", "Set the tone sliders from the photo itself")], ch.any(&["exposure", "contrast", "highlights", "shadows", "whites", "blacks", "agx"])) {
+                    Some(0) => if let Some(ph) = photo {
+                        *p = develop::auto_tone(&ph.preview, p); // only on click: it costs a full analysis
+                        step = Some("Auto tone");
+                    },
+                    Some(_) => {
+                        (p.exposure, p.contrast, p.highlights, p.shadows, p.whites, p.blacks, p.agx) = (d.exposure, d.contrast, d.highlights, d.shadows, d.whites, d.blacks, d.agx);
+                        step = Some("Reset tone");
+                    }
+                    None => {}
                 }
                 slider(ui, "Exposure", &mut p.exposure, -5.0, 5.0, 0.0, Some(&expo_g));
                 slider(ui, "Contrast", &mut p.contrast, -100.0, 100.0, 0.0, None);
@@ -6111,18 +5805,23 @@ impl App {
                         p.agx = t == 0;
                     });
                 });
-                group(ui, "Presence", None);
+                if group_row(ui, "Presence", &[], ch.any(&["texture", "clarity", "dehaze", "vibrance", "saturation"])).is_some() {
+                    (p.texture, p.clarity, p.dehaze, p.vibrance, p.saturation) = (0.0, 0.0, 0.0, 0.0, 0.0);
+                    step = Some("Reset presence");
+                }
                 slider(ui, "Texture", &mut p.texture, -100.0, 100.0, 0.0, None);
                 slider(ui, "Clarity", &mut p.clarity, -100.0, 100.0, 0.0, None);
                 slider(ui, "Dehaze", &mut p.dehaze, -100.0, 100.0, 0.0, Some(&dehaze_g));
-                slider(ui, "Vibrance", &mut p.vibrance, -100.0, 100.0, 0.0, Some(&vib_g));
-                slider(ui, "Saturation", &mut p.saturation, -100.0, 100.0, 0.0, Some(&sat_g));
+                gated(ui, !p.bw, "The photo is black and white, so there is no colour to change", |ui| {
+                    slider(ui, "Vibrance", &mut p.vibrance, -100.0, 100.0, 0.0, Some(&vib_g));
+                    slider(ui, "Saturation", &mut p.saturation, -100.0, 100.0, 0.0, Some(&sat_g));
+                });
             });
-            section(ui, "Tone curve", o_curve, changed(&["c_hi","c_li","c_da","c_sh","curves","curve_lum"]), |ui| {
+            heads.show(ui, sections::CURVE, "Tone curve", |ui, ch| {
                 ui.horizontal(|ui| {
-                    segmented(ui, curve_chan, &["RGB", "Red", "Green", "Blue"]);
+                    curve_channels(ui, p, curve_chan);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ghost(ui, "⛶", *curve_big).on_hover_text("Open the curve in a large window").clicked() {
+                        if curve::enlarge(ui, *curve_big).on_hover_text("Open the curve in a large window").clicked() {
                             *curve_big = !*curve_big;
                         }
                     });
@@ -6132,15 +5831,17 @@ impl App {
                 } else {
                     ui.label(RichText::new("The curve is open in its own window.").size(11.5).color(TEXT2));
                 }
-                switch_row(ui, "Brightness only", &mut p.curve_lum).on_hover_text("In luminosity mode the RGB curve changes brightness without shifting colours or saturation");
-                ui.label(RichText::new("Click to add a point, drag to move it, double-click to remove it.").size(11.5).color(TEXT2));
-                group(ui, "Regions", None);
+                switch_row(ui, "Brightness only", &mut p.curve_lum).on_hover_text("The RGB curve changes brightness without shifting colours or saturation. The Red, Green and Blue curves are not affected");
+                if group_row(ui, "Regions", &[], ch.any(&["c_hi", "c_li", "c_da", "c_sh"])).is_some() {
+                    (p.c_hi, p.c_li, p.c_da, p.c_sh) = (0.0, 0.0, 0.0, 0.0);
+                    step = Some("Reset curve regions");
+                }
                 slider(ui, "Highlights", &mut p.c_hi, -100.0, 100.0, 0.0, None);
                 slider(ui, "Lights", &mut p.c_li, -100.0, 100.0, 0.0, None);
                 slider(ui, "Darks", &mut p.c_da, -100.0, 100.0, 0.0, None);
                 slider(ui, "Shadows", &mut p.c_sh, -100.0, 100.0, 0.0, None);
             });
-            section(ui, if p.bw { "B&W mixer" } else { "Colour mixer" }, o_mixer, changed(&["hsl", "bw", "bw_mix", "bw_sens"]), |ui| {
+            heads.show(ui, sections::MIXER, if p.bw { "B&W mixer" } else { "Colour mixer" }, |ui, _| {
                 switch_row(ui, "Black & white", &mut p.bw).on_hover_text("Turn the photo grey. The mixer below then sets how light each colour becomes, like a coloured filter on black-and-white film");
                 if p.bw {
                     ui.horizontal(|ui| {
@@ -6190,7 +5891,15 @@ impl App {
                     });
                     return;
                 }
-                ui.horizontal(|ui| segmented(ui, mixer_tab, &["Hue", "Saturation", "Luminance"]));
+                ui.horizontal(|ui| {
+                    let moved = |k: usize| p.hsl.iter().any(|b| b[k] != 0.0);
+                    let names: [String; 3] = std::array::from_fn(|k| format!("{}{}", ["Hue", "Saturation", "Luminance"][k], if moved(k) { " •" } else { "" }));
+                    segmented(ui, mixer_tab, &names.each_ref().map(|s| s.as_str()));
+                    if moved(*mixer_tab) && small_action(ui, "Reset", false).clicked() {
+                        p.hsl.iter_mut().for_each(|b| b[*mixer_tab] = 0.0);
+                        step = Some(["Reset mixer hue", "Reset mixer saturation", "Reset mixer luminance"][*mixer_tab]);
+                    }
+                });
                 for (b, name) in ["Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple", "Magenta"].into_iter().enumerate() {
                     let h = HUE_CENTERS[b];
                     // Same mappings as the mixer in develop.rs: ±100 hue = ±30°, saturation ×(1±1), luminance ×(1±0.4·s).
@@ -6202,28 +5911,48 @@ impl App {
                     slider_ex(ui, name, Some(hsv(h, 0.7, 0.9)), &mut p.hsl[b][*mixer_tab], -100.0, 100.0, 0.0, Some(&*g));
                 }
             });
-            section(ui, "Colour grading", o_grade, changed(&["grade","g_blend","g_bal"]), |ui| {
-                grading_wheels(ui, p);
-                for (z, name) in ["Shadows", "Midtones", "Highlights", "Global"].into_iter().enumerate() {
-                    group(ui, name, None);
-                    let h = p.grade[z][0];
-                    slider_ex(ui, "Hue", Some(hsv(h, (p.grade[z][1] / 100.0).max(0.15), 0.9)), &mut p.grade[z][0], 0.0, 360.0, 0.0, Some(&rainbow));
-                    slider(ui, "Saturation", &mut p.grade[z][1], 0.0, 100.0, 0.0, Some(&move |t: f32| hsv(h, t / 100.0, 0.85)));
-                    slider(ui, "Luminance", &mut p.grade[z][2], -100.0, 100.0, 0.0, Some(&grey_ramp(0.03, 0.75)));
+            heads.show(ui, sections::GRADE, "Colour grading", |ui, ch| {
+                grading_wheels(ui, p, grade_zone);
+                // One zone's sliders at a time, the wheel you touched last: twelve in a row hid which was which.
+                let z = *grade_zone;
+                if group_row(ui, ZONES[z], &[], p.grade[z] != [0.0; 3]).is_some() {
+                    p.grade[z] = [0.0; 3];
+                    step = Some(["Reset shadows grading", "Reset midtones grading", "Reset highlights grading", "Reset global grading"][z]);
                 }
-                group(ui, "Blend", None);
-                slider(ui, "Blending", &mut p.g_blend, 0.0, 100.0, d.g_blend, None);
-                slider(ui, "Balance", &mut p.g_bal, -100.0, 100.0, 0.0, None);
+                let h = p.grade[z][0];
+                slider_ex(ui, "Hue", Some(hsv(h, (p.grade[z][1] / 100.0).max(0.15), 0.9)), &mut p.grade[z][0], 0.0, 360.0, 0.0, Some(&rainbow));
+                slider(ui, "Saturation", &mut p.grade[z][1], 0.0, 100.0, 0.0, Some(&move |t: f32| hsv(h, t / 100.0, 0.85)));
+                slider(ui, "Luminance", &mut p.grade[z][2], -100.0, 100.0, 0.0, Some(&grey_ramp(0.03, 0.75)));
+                if group_row(ui, "Blend", &[], ch.any(&["g_blend", "g_bal"])).is_some() {
+                    (p.g_blend, p.g_bal) = (d.g_blend, d.g_bal);
+                    step = Some("Reset grading blend");
+                }
+                let graded = p.grade[..3].iter().any(|z| z[1] != 0.0 || z[2] != 0.0);
+                gated(ui, graded, "Tint the shadows, midtones or highlights first. These set how they meet", |ui| {
+                    slider(ui, "Blending", &mut p.g_blend, 0.0, 100.0, d.g_blend, None);
+                    slider(ui, "Balance", &mut p.g_bal, -100.0, 100.0, 0.0, None);
+                });
             });
-            section(ui, "Detail", o_detail, changed(&["sh_amt","sh_rad","sh_det","sh_mask","nr_lum","nr_det","nr_col","ai_nr"]), |ui| {
-                group(ui, "Sharpening", None);
+            heads.show(ui, sections::DETAIL, "Detail", |ui, ch| {
+                if !zoomed {
+                    ui.label(RichText::new(format!("Judge these at 100%: press {zoom_key} or double-click the photo.")).size(11.5).color(TEXT2));
+                }
+                if group_row(ui, "Sharpening", &[], ch.any(&["sh_amt", "sh_rad", "sh_det", "sh_mask"])).is_some() {
+                    (p.sh_amt, p.sh_rad, p.sh_det, p.sh_mask) = (d.sh_amt, d.sh_rad, d.sh_det, d.sh_mask);
+                    step = Some("Reset sharpening");
+                }
                 slider(ui, "Amount", &mut p.sh_amt, 0.0, 150.0, d.sh_amt, None);
-                slider(ui, "Radius", &mut p.sh_rad, 0.5, 3.0, d.sh_rad, None);
-                slider(ui, "Detail", &mut p.sh_det, 0.0, 100.0, d.sh_det, None);
-                slider(ui, "Masking", &mut p.sh_mask, 0.0, 100.0, d.sh_mask, None);
-                group(ui, "Noise reduction", None);
+                gated(ui, p.sh_amt > 0.0, "Raise Amount first", |ui| {
+                    slider_step(ui, "Radius", None, &mut p.sh_rad, 0.5, 3.0, d.sh_rad, None, Some(0.1));
+                    slider(ui, "Detail", &mut p.sh_det, 0.0, 100.0, d.sh_det, None);
+                    slider(ui, "Masking", &mut p.sh_mask, 0.0, 100.0, d.sh_mask, None);
+                });
+                if group_row(ui, "Noise reduction", &[], ch.any(&["nr_lum", "nr_det", "nr_col"])).is_some() {
+                    (p.nr_lum, p.nr_det, p.nr_col) = (d.nr_lum, d.nr_det, d.nr_col);
+                    step = Some("Reset noise reduction");
+                }
                 slider(ui, "Luminance", &mut p.nr_lum, 0.0, 100.0, 0.0, None);
-                slider(ui, "Detail", &mut p.nr_det, 0.0, 100.0, d.nr_det, None);
+                gated(ui, p.nr_lum > 0.0, "Raise Luminance first. Detail keeps fine texture from being smoothed away with the noise", |ui| slider(ui, "Detail", &mut p.nr_det, 0.0, 100.0, d.nr_det, None));
                 slider(ui, "Colour", &mut p.nr_col, 0.0, 100.0, d.nr_col, None);
                 group(ui, "AI denoise", None);
                 if denoise::installed() {
@@ -6234,7 +5963,7 @@ impl App {
                     ui.label(RichText::new("Optional. Downloads ONNX Runtime and the RawNIND and SCUNet models once, so ferrotype itself stays small.").size(11.5).color(TEXT2));
                 }
             });
-            section(ui, "Lens corrections", o_lens, changed(&["o_dist","o_vig","o_fringe","lens","lens_dist","lens_vig"]), |ui| {
+            heads.show(ui, sections::LENS, "Lens corrections", |ui, ch| {
                 group(ui, "Profile", None);
                 if p.lens.is_empty() {
                     lens_auto = ui.add(egui::Button::new("Enable profile corrections").min_size(vec2(ui.available_width(), 28.0)))
@@ -6243,7 +5972,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.add(egui::Label::new(RichText::new(&p.lens).size(12.0).color(TEXT)).truncate());
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.small_button("Off").clicked() {
+                            if small_action(ui, "Off", false).on_hover_text("Stop correcting for this lens").clicked() {
                                 p.lens.clear();
                             }
                         });
@@ -6278,59 +6007,18 @@ impl App {
                         ui.label(RichText::new("No lens with that name").size(11.5).color(TEXT3));
                     }
                 }
-                group(ui, "Manual", None);
+                if group_row(ui, "Manual", &[], ch.any(&["o_dist", "o_vig", "o_fringe"])).is_some() {
+                    (p.o_dist, p.o_vig, p.o_fringe) = (0.0, 0.0, 0.0);
+                    step = Some("Reset manual lens corrections");
+                }
                 slider(ui, "Distortion", &mut p.o_dist, -100.0, 100.0, 0.0, None);
                 slider(ui, "Vignetting", &mut p.o_vig, -100.0, 100.0, 0.0, Some(&grey_ramp(0.05, 0.6)));
-                slider(ui, "Defringe", &mut p.o_fringe, 0.0, 20.0, 0.0, None);
+                slider_step(ui, "Defringe", None, &mut p.o_fringe, 0.0, 20.0, 0.0, None, Some(0.1));
             });
-            section(ui, "Crop & transform", o_geo, changed(&["t_vert","t_hor","t_rot","t_scale","flip_h","crop","rot90"]), |ui| {
-                // Upright: found from the photo's straight lines, then written into the three sliders below, so
-                // the result stays adjustable by hand.
-                // "Off" is the group's action, like Crop's Reset, so the five ways to straighten fit on one row.
-                if group(ui, "Upright", Some("Off")) {
-                    (p.t_rot, p.t_vert, p.t_hor, p.t_scale) = (0.0, 0.0, 0.0, 100.0);
-                }
-                ui.horizontal(|ui| {
-                    for (m, name) in crate::upright::Mode::ALL.iter() {
-                        let tip = match m {
-                            crate::upright::Mode::Auto => "Level, plus a gentle fix for leaning verticals when the photo clearly has them",
-                            crate::upright::Mode::Level => "Level the horizon from the photo's straight lines",
-                            crate::upright::Mode::Vertical => "Level and make converging verticals parallel (buildings)",
-                            crate::upright::Mode::Full => "Level and straighten verticals and horizontals",
-                        };
-                        if small_action(ui, name, false).on_hover_text(tip).clicked()
-                            && let Some(ph) = photo
-                        {
-                            *p = crate::upright::apply(&ph.preview, p, *m);
-                        }
-                    }
-                    if small_action(ui, "Guided", *guided).on_hover_text("Draw two to four lines along edges that should be upright or level").clicked() {
-                        *guided = !*guided;
-                        crop_tool_on = *guided;
-                        guides_clear = true;
-                    }
-                });
-                if *guided {
-                    ui.label(RichText::new("Drag along edges that should be upright (blue) or level (amber). From two guides on, the photo straightens to match. Right-click a guide to remove it.").size(11.5).color(TEXT2));
-                }
-                slider(ui, "Vertical", &mut p.t_vert, -100.0, 100.0, 0.0, None);
-                slider(ui, "Horizontal", &mut p.t_hor, -100.0, 100.0, 0.0, None);
-                slider(ui, "Rotate", &mut p.t_rot, -45.0, 45.0, 0.0, None);
-                slider(ui, "Scale", &mut p.t_scale, 50.0, 150.0, 100.0, None);
-                ui.columns(2, |c| {
-                    if c[0].add(egui::Button::new("Rotate left").min_size(vec2(c[0].available_width(), 26.0))).on_hover_text("[").clicked() {
-                        p.rotate(false);
-                    }
-                    if c[1].add(egui::Button::new("Rotate right").min_size(vec2(c[1].available_width(), 26.0))).on_hover_text("]").clicked() {
-                        p.rotate(true);
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Flip horizontal").size(12.0).color(LABEL));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| switch(ui, &mut p.flip_h));
-                });
-                if group(ui, "Crop", Some("Reset")) {
+            heads.show(ui, sections::GEO, "Crop & transform", |ui, ch| {
+                if group_row(ui, "Crop", &[], ch.any(&["crop"])).is_some() {
                     p.crop = [0.0; 4];
+                    step = Some("Reset crop");
                 }
                 let mut a = *crop_aspect;
                 segmented(ui, &mut a, &ASPECTS[..ASPECTS.len() - 1].iter().map(|x| x.0).collect::<Vec<_>>());
@@ -6363,8 +6051,8 @@ impl App {
                     set_aspect = Some(0.0);
                 }
                 let c = p.crop;
-                let (cw, ch) = (1.0 - c[0] - c[2], 1.0 - c[1] - c[3]);
-                ui.label(RichText::new(format!("Ratio {:.2} · {:.0}% of the frame. Use Crop in the toolbar to drag the corners.", cw * frame_aspect / ch.max(1e-3), cw * ch * 100.0)).size(11.5).color(TEXT2));
+                let (wide, high) = (1.0 - c[0] - c[2], 1.0 - c[1] - c[3]);
+                ui.label(RichText::new(format!("Ratio {:.2} · {:.0}% of the frame. Use Crop in the toolbar to drag the corners.", wide * frame_aspect / high.max(1e-3), wide * high * 100.0)).size(11.5).color(TEXT2));
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Guide").size(12.0).color(LABEL));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -6385,11 +6073,67 @@ impl App {
                         crop_tool_on = *straighten;
                     }
                 });
+                ui.columns(2, |c| {
+                    if c[0].add(egui::Button::new("Rotate left").min_size(vec2(c[0].available_width(), 26.0))).on_hover_text("[").clicked() {
+                        p.rotate(false);
+                    }
+                    if c[1].add(egui::Button::new("Rotate right").min_size(vec2(c[1].available_width(), 26.0))).on_hover_text("]").clicked() {
+                        p.rotate(true);
+                    }
+                });
+                ui.columns(2, |c| {
+                    if c[0].add(egui::Button::new("Flip horizontal").min_size(vec2(c[0].available_width(), 26.0))).on_hover_text("Mirror left to right").clicked() {
+                        flip = Some(false);
+                    }
+                    if c[1].add(egui::Button::new("Flip vertical").min_size(vec2(c[1].available_width(), 26.0))).on_hover_text("Mirror top to bottom").clicked() {
+                        flip = Some(true);
+                    }
+                });
+                // Upright: found from the photo's straight lines, then written into the three sliders below, so
+                // the result stays adjustable by hand.
+                if group_row(ui, "Upright", &[], ch.any(&["t_rot", "t_vert", "t_hor", "t_scale"])).is_some() {
+                    (p.t_rot, p.t_vert, p.t_hor, p.t_scale) = (0.0, 0.0, 0.0, 100.0);
+                    step = Some("Reset upright");
+                }
+                ui.horizontal(|ui| {
+                    for (m, name) in crate::upright::Mode::ALL.iter() {
+                        let tip = match m {
+                            crate::upright::Mode::Auto => "Level, plus a gentle fix for leaning verticals when the photo clearly has them",
+                            crate::upright::Mode::Level => "Level the horizon from the photo's straight lines",
+                            crate::upright::Mode::Vertical => "Level and make converging verticals parallel (buildings)",
+                            crate::upright::Mode::Full => "Level and straighten verticals and horizontals",
+                        };
+                        if small_action(ui, name, false).on_hover_text(tip).clicked()
+                            && let Some(ph) = photo
+                        {
+                            *p = crate::upright::apply(&ph.preview, p, *m);
+                            step = Some(match m {
+                                crate::upright::Mode::Auto => "Upright auto",
+                                crate::upright::Mode::Level => "Upright level",
+                                crate::upright::Mode::Vertical => "Upright vertical",
+                                crate::upright::Mode::Full => "Upright full",
+                            });
+                        }
+                    }
+                    if small_action(ui, "Guided", *guided).on_hover_text("Draw two to four lines along edges that should be upright or level").clicked() {
+                        *guided = !*guided;
+                        crop_tool_on = *guided;
+                        guides_clear = true;
+                    }
+                });
+                if *guided {
+                    ui.label(RichText::new("Drag along edges that should be upright (blue) or level (amber). From two guides on, the photo straightens to match. Right-click a guide to remove it.").size(11.5).color(TEXT2));
+                }
+                slider(ui, "Vertical", &mut p.t_vert, -100.0, 100.0, 0.0, None);
+                slider(ui, "Horizontal", &mut p.t_hor, -100.0, 100.0, 0.0, None);
+                // Tenths: a horizon half a degree off is plain to see.
+                slider_step(ui, "Rotate", None, &mut p.t_rot, -45.0, 45.0, 0.0, None, Some(0.1));
+                slider(ui, "Scale", &mut p.t_scale, 50.0, 150.0, 100.0, None);
             });
-            section(ui, "Heal", o_spot, changed(&["spots"]), |ui| {
+            heads.show(ui, sections::HEAL, "Heal", |ui, _| {
                 group(ui, "New marks", None);
                 segmented(ui, heal_mode, &["Heal", "Clone", "Fill", "Red eye", "Avoid"]);
-                slider(ui, "Size", spot_size, 0.5, 10.0, 2.0, None);
+                slider_step(ui, "Size", None, spot_size, 0.5, 10.0, 2.0, None, Some(0.1));
                 ui.label(RichText::new(match *heal_mode {
                     0 => "Heal copies texture from nearby and blends it into the colour around the spot.",
                     1 => "Clone copies the source exactly, colour and all.",
@@ -6411,7 +6155,7 @@ impl App {
                     }
                 }
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("{} spots", p.spots.len())).size(12.0).color(LABEL));
+                    ui.label(RichText::new(match p.spots.len() { 0 => "No spots yet".into(), 1 => "1 spot".into(), n => format!("{n} spots") }).size(12.0).color(LABEL));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.add_enabled(!p.spots.is_empty(), egui::Button::new("Remove all")).clicked() {
                             p.spots.clear();
@@ -6421,10 +6165,12 @@ impl App {
                 });
                 ui.label(RichText::new("Choose Heal in the toolbar, then click a spot or paint over a larger area. Drag the thin source circle to take texture from somewhere else, and right-click a spot to remove it.").size(11.5).color(TEXT2));
             });
-            section(ui, "Masks", o_masks, changed(&["masks"]), |ui| {
-                mask_tool_on = masks::masks_panel(ui, mask_ui, p);
+            heads.show(ui, sections::MASKS, "Masks", |ui, _| {
+                let said;
+                (mask_tool_on, said) = masks::masks_panel(ui, mask_ui, p);
+                mask_step = said;
             });
-            section(ui, "Film stock", o_stock, changed(&["fs_stock","fs_print","fs_dir","fs_scatter"]), |ui| {
+            heads.show(ui, sections::STOCK, "Film stock", |ui, _| {
                 let name = |id: &str| crate::spectral::profile(id).map_or("None".to_string(), |f| f.name.clone());
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Stock").size(12.0).color(LABEL)).on_hover_text("Develop the photo as this film would: its spectral sensitivities, characteristic curves and dyes, from the manufacturer's datasheets");
@@ -6478,7 +6224,18 @@ impl App {
                 }
                 ui.label(RichText::new("Film data: spektrafilm by Andrea Volpato, CC BY-SA 4.0.").size(11.0).color(TEXT2));
             });
-            section(ui, "Effects", o_fx, changed(&["vig","vig_mid","vig_round","vig_fea","vig_hi","gr_amt","gr_size","gr_rough","gr_hi","gr_type","gr_color","hal_amt","hal_size","hal_thr","hal_film","hal_remjet","format"]), |ui| {
+            heads.show(ui, sections::FX, "Effects", |ui, ch| {
+                if group_row(ui, "Vignette", &[], ch.any(&["vig", "vig_mid", "vig_round", "vig_fea", "vig_hi"])).is_some() {
+                    (p.vig, p.vig_mid, p.vig_round, p.vig_fea, p.vig_hi) = (d.vig, d.vig_mid, d.vig_round, d.vig_fea, d.vig_hi);
+                    step = Some("Reset vignette");
+                }
+                slider(ui, "Amount", &mut p.vig, -100.0, 100.0, 0.0, Some(&grey_ramp(0.0, 0.85)));
+                gated(ui, p.vig != 0.0, "Set Amount first: below 0 darkens the corners, above 0 lightens them", |ui| {
+                    slider(ui, "Midpoint", &mut p.vig_mid, 0.0, 100.0, d.vig_mid, None);
+                    slider(ui, "Roundness", &mut p.vig_round, -100.0, 100.0, 0.0, None);
+                    slider(ui, "Feather", &mut p.vig_fea, 0.0, 100.0, d.vig_fea, None);
+                });
+                gated(ui, p.vig < 0.0, "Keeps bright corners bright under a dark vignette: set Amount below 0 first", |ui| slider(ui, "Highlights", &mut p.vig_hi, 0.0, 100.0, 0.0, None));
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Film format").size(12.0).color(LABEL)).on_hover_text("The film the picture is taken to be on. Grain, halation, emulsion scatter and DIR edges have a fixed size on the film, so they are finer on a bigger negative");
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -6491,13 +6248,10 @@ impl App {
                         });
                     });
                 });
-                group(ui, "Vignette", None);
-                slider(ui, "Amount", &mut p.vig, -100.0, 100.0, 0.0, Some(&grey_ramp(0.0, 0.85)));
-                slider(ui, "Midpoint", &mut p.vig_mid, 0.0, 100.0, d.vig_mid, None);
-                slider(ui, "Roundness", &mut p.vig_round, -100.0, 100.0, 0.0, None);
-                slider(ui, "Feather", &mut p.vig_fea, 0.0, 100.0, d.vig_fea, None);
-                slider(ui, "Highlights", &mut p.vig_hi, 0.0, 100.0, 0.0, None);
-                group(ui, "Halation", None);
+                if group_row(ui, "Halation", &[], ch.any(&["hal_amt", "hal_size", "hal_thr", "hal_film", "hal_remjet"])).is_some() {
+                    (p.hal_amt, p.hal_size, p.hal_thr, p.hal_film, p.hal_remjet) = (d.hal_amt, d.hal_size, d.hal_thr, d.hal_film, d.hal_remjet);
+                    step = Some("Reset halation");
+                }
                 // Classic: a red glow around highlights. Film layers: light reflected off the back of the base
                 // into the red and green layers, held back by the remjet (anti-halation) backing.
                 let mut hm = p.hal_film as usize;
@@ -6510,8 +6264,10 @@ impl App {
                     });
                 }
                 slider(ui, "Amount", &mut p.hal_amt, 0.0, 100.0, 0.0, Some(&|t: f32| lin([0.05 + t / 100.0 * 0.7, 0.03 + t / 100.0 * 0.15, 0.03])));
-                slider(ui, "Size", &mut p.hal_size, 0.0, 100.0, d.hal_size, None);
-                slider(ui, "Threshold", &mut p.hal_thr, 0.0, 100.0, d.hal_thr, Some(&grey_ramp(0.15, 1.0)));
+                gated(ui, p.hal_amt > 0.0, "Raise Amount first", |ui| {
+                    slider(ui, "Size", &mut p.hal_size, 0.0, 100.0, d.hal_size, None);
+                    slider(ui, "Threshold", &mut p.hal_thr, 0.0, 100.0, d.hal_thr, Some(&grey_ramp(0.15, 1.0)));
+                });
                 egui::ComboBox::from_id_salt("match_stock").width(ui.available_width()).selected_text("Match a film stock's grain and halation…").show_ui(ui, |ui| {
                     for st in STOCKS {
                         if picked(ui, false, format!("{} {}", st.brand, st.name)).clicked() {
@@ -6519,7 +6275,10 @@ impl App {
                         }
                     }
                 });
-                group(ui, "Grain", None);
+                if group_row(ui, "Grain", &[], ch.any(&["gr_amt", "gr_size", "gr_rough", "gr_hi", "gr_type", "gr_color"])).is_some() {
+                    (p.gr_amt, p.gr_size, p.gr_rough, p.gr_hi, p.gr_type, p.gr_color) = (d.gr_amt, d.gr_size, d.gr_rough, d.gr_hi, d.gr_type, d.gr_color);
+                    step = Some("Reset grain");
+                }
                 egui::ComboBox::from_id_salt("grain_type").width(ui.available_width()).selected_text(p.gr_type.label()).show_ui(ui, |ui| {
                     for t in crate::film::GrainType::ALL {
                         if picked(ui, p.gr_type == t, t.label()).clicked() {
@@ -6528,14 +6287,16 @@ impl App {
                     }
                 }).response.on_hover_text("Film types simulate the emulsion layer by layer: each colour layer has a coarse fast and a fine slow sublayer, so grain changes size and colour with exposure");
                 slider(ui, "Amount", &mut p.gr_amt, 0.0, 100.0, 0.0, None);
-                slider(ui, "Size", &mut p.gr_size, 0.0, 100.0, d.gr_size, None);
-                slider(ui, "Roughness", &mut p.gr_rough, 0.0, 100.0, d.gr_rough, None);
-                slider(ui, "Highlight grain", &mut p.gr_hi, 0.0, 100.0, d.gr_hi, None);
-                if p.gr_type.colour() {
-                    slider(ui, "Colour", &mut p.gr_color, 0.0, 100.0, d.gr_color, None);
-                }
+                gated(ui, p.gr_amt > 0.0, "Raise Amount first", |ui| {
+                    slider(ui, "Size", &mut p.gr_size, 0.0, 100.0, d.gr_size, None);
+                    slider(ui, "Roughness", &mut p.gr_rough, 0.0, 100.0, d.gr_rough, None);
+                    slider(ui, "Highlights", &mut p.gr_hi, 0.0, 100.0, d.gr_hi, None);
+                    if p.gr_type.colour() {
+                        slider(ui, "Colour", &mut p.gr_color, 0.0, 100.0, d.gr_color, None);
+                    }
+                });
             });
-            section(ui, "Border", o_border, changed(&["border"]), |ui| {
+            heads.show(ui, sections::BORDERS, "Border", |ui, _| {
                 group(ui, "Colour", None);
                 let mut c = p.border.white as usize;
                 segmented(ui, &mut c, &["Black", "White"]);
@@ -6550,7 +6311,7 @@ impl App {
                 ui.add(egui::TextEdit::singleline(&mut p.border.caption).id(egui::Id::NULL.with("caption")).hint_text("Optional, for example Portra 400 · Lisbon").desired_width(f32::INFINITY).margin(vec2(8.0, 5.0)));
                 ui.label(RichText::new("Width is a share of the long side. Canvas pads the frame out to a fixed shape, such as 4:5 for Instagram posts. A caption adds a band under the photo.").size(11.5).color(TEXT2));
             });
-            section(ui, "Colour look (LUT)", o_lut, changed(&["lut","lut_amt"]), |ui| {
+            heads.show(ui, sections::LUT, "Colour look (LUT)", |ui, _| {
                 let name = std::path::Path::new(&p.lut).file_name().map(|n| n.to_string_lossy().to_string());
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(name.as_deref().unwrap_or("None")).size(12.0).color(LABEL));
@@ -6573,9 +6334,9 @@ impl App {
                 }
                 ui.label(RichText::new("Applied after the tone and colour settings, on display-ready colours (Rec.709 / sRGB LUTs).").size(11.5).color(TEXT2));
             });
-            section(ui, "Calibration", o_cal, changed(&["cal_sh","cal","profile","dcp","dcp_tone"]), |ui| {
+            heads.show(ui, sections::CAL, "Calibration", |ui, _| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Profile").size(12.0));
+                    ui.label(RichText::new("Profile").size(12.0)).on_hover_text("One you built yourself, for a camera or a scanner, from a photo of a colour chart");
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if small_action(ui, "From chart…", false).on_hover_text("Build a camera or scanner profile from a photo of a ColorChecker or IT8 chart").clicked() {
                             chart_on = true;
@@ -6640,11 +6401,31 @@ impl App {
                     // Same as calibration_matrix: hue rotates the primary around the grey axis by t·0.3°.
                     let hue_g = move |t: f32| { let c = hue_rotate(e, t * 0.3).map(|v| v.max(0.0)); let m = c[0].max(c[1]).max(c[2]).max(1e-3); lin(c.map(|v| v / m * 0.75)) };
                     let sat_g = move |t: f32| { let y = luma(e); lin(e.map(|v| (y + (v - y) * (1.0 + t / 100.0)).clamp(0.0, 1.0) * 0.75)) };
-                    slider_ex(ui, &format!("{name} primary hue"), Some(lin(e.map(|v| v * 0.8))), &mut p.cal[j][0], -100.0, 100.0, 0.0, Some(&hue_g));
+                    if group_row(ui, &format!("{name} primary"), &[], p.cal[j] != [0.0; 2]).is_some() {
+                        p.cal[j] = [0.0; 2];
+                    }
+                    slider(ui, "Hue", &mut p.cal[j][0], -100.0, 100.0, 0.0, Some(&hue_g));
                     slider(ui, "Saturation", &mut p.cal[j][1], -100.0, 100.0, 0.0, Some(&sat_g));
                 }
             });
+            heads.foot(ui);
         });
+        if !ui.input(|i| i.pointer.any_down()) {
+            heads.remember();
+        }
+        let (reset, without) = (heads.reset, heads.without);
+        if let Some(name) = mask_step.or(step.map(String::from)) {
+            self.name_step(name);
+        }
+        if let Some(vertical) = flip {
+            self.flip(vertical);
+        }
+        if let Some(i) = without {
+            self.peek.want = Some(develop_left::Peek::Without(i));
+        }
+        if let Some(i) = reset {
+            self.reset_section(i);
+        }
         if set_aspect.is_some() {
             if let Some(a) = self.crop_ratio() {
                 self.set_crop_aspect(a);
@@ -6870,43 +6651,6 @@ impl App {
             });
             let _ = tx.send(Msg::AiInstalled(r));
             ctx2.request_repaint();
-        });
-    }
-
-    fn develop_footer(&mut self, ui: &mut Ui) {
-        // Everything that moves settings between frames in one place, Reset last and quiet: it throws work away.
-        // One button style for the whole footer (outlined, like Paste previous and Sync settings below).
-        let btn = |t: &str| egui::Button::new(t).min_size(vec2(0.0, 28.0));
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            if ui.add(btn("Copy")).on_hover_text("Copy these settings (Ctrl/Cmd+C)").clicked() {
-                self.copied = Some(self.params.clone());
-            }
-            if ui.add_enabled(self.copied.is_some(), btn("Paste"))
-                .on_hover_text("Paste the copied settings (Ctrl/Cmd+V), the groups chosen under Paste some…").clicked() {
-                self.params = self.params.with_parts_of(self.copied.as_ref().unwrap(), &self.paste_groups);
-            }
-            if ui.add_enabled(self.copied.is_some(), btn("Paste some…"))
-                .on_hover_text("Choose which settings to paste (Ctrl/Cmd+Shift+V)").clicked() {
-                self.paste_dlg = Some(false);
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.add(btn("Reset")).on_hover_text("Clear this photo's Develop settings (undo brings them back)").clicked() {
-                    // The conversion and the profile it was measured with stay together.
-                    let start = self.current.as_deref().map_or_else(Params::default, Params::for_file);
-                    self.params = Params { neg: self.params.neg.clone(), profile: self.params.profile.clone(), ..start };
-                }
-            });
-        });
-        ui.add_space(6.0);
-        ui.columns(2, |c| {
-            if c[0].add_enabled(self.prev_params.is_some(), egui::Button::new("Paste previous").min_size(vec2(c[0].available_width(), 32.0))).on_hover_text("Apply the settings of the frame you edited before this one").clicked() {
-                let prev = self.prev_params.clone().unwrap();
-                self.params = self.params.with_look_of(&prev);
-            }
-            if c[1].add(egui::Button::new("Sync settings…").min_size(vec2(c[1].available_width(), 32.0))).on_hover_text("Choose which of these settings to copy to every photo in the folder").clicked() {
-                self.paste_dlg = Some(true);
-            }
         });
     }
 
@@ -7467,21 +7211,6 @@ impl App {
         }
     }
 
-    /// Paste the copied settings (the chosen groups): onto the Library or Cull selection while browsing, or the
-    /// open photo. (Browsing, it used to change the photo last open in Develop, out of sight.)
-    fn paste_settings(&mut self, browsing: bool) {
-        let Some(c) = self.copied.clone() else { return };
-        let groups = self.paste_groups.clone();
-        if browsing {
-            let files = if self.lib_multi.is_empty() { self.lib_sel.iter().cloned().collect() } else { self.lib_multi.clone() };
-            if !files.is_empty() {
-                self.sync_files(files, move |p| p.with_parts_of(&c, &groups));
-            }
-        } else {
-            self.params = self.params.with_parts_of(&c, &self.paste_groups);
-        }
-    }
-
     /// The pointer is over the photo in Develop or Negative, not over a side panel.
     fn pointer_over_canvas(&self, ctx: &egui::Context) -> bool {
         let r = ctx.content_rect();
@@ -7529,9 +7258,11 @@ impl App {
         if self.current.is_none() {
             return;
         }
-        let name = format!("Snapshot {}", self.params.snapshots.len() + 1);
-        let params = Params { snapshots: vec![], ..self.params.clone() };
-        self.params.snapshots.push(develop::Snapshot { name: name.clone(), params });
+        let mut all = self.params.snapshots.clone();
+        // The first number free: after deleting Snapshot 1 of three, the next isn't a second "Snapshot 3".
+        let name = (1..).map(|k| format!("Snapshot {k}")).find(|n| all.iter().all(|s| s.name != *n)).unwrap();
+        all.push(develop::Snapshot { name: name.clone(), params: Params { snapshots: vec![], ..self.params.clone() } });
+        self.set_snapshots(all);
         self.status = format!("Saved {name}");
     }
 
@@ -7794,104 +7525,6 @@ fn list_row(ui: &mut Ui, text: &str, count: &str, on: bool) -> egui::Response {
     ui.painter().text(pos2(r.left() + 8.0, r.center().y), Align2::LEFT_CENTER, text, FontId::proportional(13.0), if on { INK } else { TEXT });
     ui.painter().text(pos2(r.right() - 8.0, r.center().y), Align2::RIGHT_CENTER, count, FontId::monospace(11.5), if on { ON_BONE } else { TEXT3 });
     resp
-}
-
-/// Point curve editor for one channel (0 = RGB, 1–3 = R, G, B). The parametric curve shows faintly under RGB.
-/// Point-curve editor over the photo's histogram; `size` overrides the default (panel width, 4:5).
-fn curve_editor(ui: &mut Ui, p: &mut Params, chan: usize, grab: &mut Option<usize>, size: Option<egui::Vec2>, bins: &[[f32; 128]; 3]) {
-    let w = ui.available_width();
-    let (r, resp) = ui.allocate_exact_size(size.unwrap_or(vec2(w, w * 0.8)), Sense::click_and_drag());
-    let pt = ui.painter_at(r.expand(4.0));
-    pt.rect_filled(r, 4.0, BG);
-    // Histogram of the channel being edited (all three for RGB), faint, behind the grid.
-    let hist: Vec<f32> = (0..128).map(|i| if chan == 0 { (bins[0][i] + bins[1][i] + bins[2][i]) / 3.0 } else { bins[chan - 1][i] }).collect();
-    let top = hist.iter().cloned().fold(1e-6, f32::max);
-    for (i, v) in hist.iter().enumerate() {
-        let x = r.left() + r.width() * i as f32 / 127.0;
-        pt.vline(x, (r.bottom() - r.height() * 0.9 * (v / top).sqrt())..=r.bottom(), Stroke::new(r.width() / 127.0 + 0.5, Color32::from_white_alpha(14)));
-    }
-    for i in 1..4 {
-        let f = i as f32 / 4.0;
-        pt.vline(r.left() + r.width() * f, r.y_range(), Stroke::new(1.0, DIVIDER));
-        pt.hline(r.x_range(), r.top() + r.height() * f, Stroke::new(1.0, DIVIDER));
-    }
-    pt.line_segment([r.left_bottom(), r.right_top()], Stroke::new(1.0, hex(0x3A3A40)));
-    let to_s = |q: [f32; 2]| pos2(r.left() + r.width() * q[0], r.bottom() - r.height() * q[1]);
-    let to_q = |s: egui::Pos2| [((s.x - r.left()) / r.width()).clamp(0.0, 1.0), ((r.bottom() - s.y) / r.height()).clamp(0.0, 1.0)];
-    let col = [TEXT, hex(0xE0605A), hex(0x5DBB6E), hex(0x5C8DE0)][chan];
-    if chan == 0 {
-        let q = Params { c_hi: p.c_hi, c_li: p.c_li, c_da: p.c_da, c_sh: p.c_sh, ..Default::default() };
-        let pts: Vec<_> = (0..=64).map(|i| { let x = i as f32 / 64.0; to_s([x, develop::tone_curve(x, &q).clamp(0.0, 1.0)]) }).collect();
-        pt.add(egui::Shape::line(pts, Stroke::new(1.0, hex(0x55555C))));
-    }
-    // Interaction.
-    let pts = &mut p.curves[chan];
-    let near = |pts: &Vec<[f32; 2]>, s: egui::Pos2| pts.iter().position(|q| to_s(*q).distance(s) < 10.0);
-    if resp.double_clicked()
-        && let Some(s) = resp.interact_pointer_pos()
-        && let Some(i) = near(pts, s)
-        && pts.len() > 2
-    {
-        pts.remove(i);
-    } else if resp.drag_started() || resp.clicked() {
-        if let Some(s) = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos()) {
-            if pts.len() < 2 {
-                *pts = vec![[0.0, 0.0], [1.0, 1.0]];
-            }
-            *grab = near(pts, s).or_else(|| {
-                pts.push(to_q(s));
-                pts.sort_by(|a, b| a[0].total_cmp(&b[0]));
-                pts.iter().position(|q| *q == to_q(s))
-            });
-        }
-    }
-    if resp.dragged()
-        && let (Some(i), Some(s)) = (*grab, resp.interact_pointer_pos())
-        && i < pts.len()
-    {
-        let mut q = to_q(s);
-        // Points keep their order; end points stay at the edges.
-        let lo = if i == 0 { 0.0 } else { pts[i - 1][0] + 0.01 };
-        let hi = if i + 1 == pts.len() { 1.0 } else { pts[i + 1][0] - 0.01 };
-        q[0] = if i == 0 { 0.0 } else if i + 1 == pts.len() { 1.0 } else { q[0].clamp(lo, hi) };
-        pts[i] = q;
-    }
-    if resp.drag_stopped() {
-        *grab = None;
-    }
-    let t = develop::curve_table(pts);
-    let line: Vec<_> = (0..=128).map(|i| { let x = i as f32 / 128.0; to_s([x, develop::table(&t, x)]) }).collect();
-    pt.add(egui::Shape::line(line, Stroke::new(2.0, col)));
-    for q in pts.iter() {
-        pt.circle(to_s(*q), 4.5, BG, Stroke::new(1.5, col));
-    }
-}
-
-/// Three colour-grading wheels showing hue and saturation of shadows, midtones and highlights. Drag a wheel to set both.
-fn grading_wheels(ui: &mut Ui, p: &mut Params) {
-    let w = ui.available_width();
-    let size = ((w - 16.0) / 3.0).min(84.0);
-    let (area, _) = ui.allocate_exact_size(vec2(w, size + 20.0), Sense::hover());
-    let gap = (w - size * 3.0) / 2.0;
-    for (z, name) in ["Shadows", "Midtones", "Highlights"].into_iter().enumerate() {
-        let r = Rect::from_min_size(pos2(area.left() + z as f32 * (size + gap), area.top()), vec2(size, size));
-        let resp = ui.interact(r, ui.scope_id().with(("wheel", z)), Sense::click_and_drag());
-        let c = r.center();
-        let rad = size / 2.0;
-        paint_color_wheel(ui, r);
-        if resp.double_clicked() {
-            p.grade[z][0] = 0.0;
-            p.grade[z][1] = 0.0;
-        } else if let Some(pos) = resp.interact_pointer_pos().filter(|_| resp.dragged() || resp.clicked()) {
-            let v = pos - c;
-            p.grade[z][0] = (-v.y).atan2(v.x).to_degrees().rem_euclid(360.0);
-            p.grade[z][1] = (v.length() / rad * 100.0).clamp(0.0, 100.0).round();
-        }
-        let (sin, cos) = p.grade[z][0].to_radians().sin_cos();
-        let k = p.grade[z][1] / 100.0 * rad;
-        ui.painter().circle_stroke(pos2(c.x + cos * k, c.y - sin * k), 4.0, Stroke::new(2.0, Color32::WHITE));
-        ui.painter().text(pos2(c.x, r.bottom() + 11.0), Align2::CENTER_CENTER, name, FontId::proportional(11.0), TEXT2);
-    }
 }
 
 impl eframe::App for App {

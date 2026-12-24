@@ -2,6 +2,7 @@
 //! one leaves every slider where you can see and change it. All are Ferrotype's own: none is copied from, or
 //! named after, a preset pack, a print stock or a film.
 use crate::develop::{self, Params};
+use serde_json::Value;
 
 /// The groups in list order, with how many looks each has. Your own saved presets follow the last group.
 pub const GROUPS: [(&str, usize); 4] = [("Basic", 7), ("Cinematic", 13), ("Film", 2), ("Black & white", 7)];
@@ -39,6 +40,93 @@ fn mixer(bands: &[(usize, [f32; 3])]) -> [[f32; 3]; 8] {
 }
 
 const NONE: [f32; 2] = [0.0, 0.0];
+
+/// `base` with the settings named in `keys` taken from `other` (the names they have in a sidecar).
+pub fn with_keys(base: &Params, other: &Params, keys: &[impl AsRef<str>]) -> Params {
+    let (Ok(Value::Object(mut me)), Ok(Value::Object(them))) = (serde_json::to_value(base), serde_json::to_value(other)) else { return base.clone() };
+    for k in keys {
+        match them.get(k.as_ref()) {
+            Some(v) => { me.insert(k.as_ref().into(), v.clone()); }
+            None => { me.remove(k.as_ref()); }
+        }
+    }
+    serde_json::from_value(Value::Object(me)).unwrap_or_else(|_| base.clone())
+}
+
+/// The settings a preset may hold: everything Paste can copy, but not what is one frame's own (its crop and
+/// straightening, its healing, its film conversion).
+pub fn look_keys() -> impl Iterator<Item = &'static str> {
+    const OWN: [&str; 7] = ["t_vert", "neg", "crop", "spots", "dcp", "ir_clean", "flip_h"];
+    develop::PASTE_GROUPS.iter().filter(|g| !g.1.iter().any(|k| OWN.contains(k))).flat_map(|g| g.1.iter().copied())
+}
+
+/// Which of the look settings differ between two sets.
+pub fn changed_keys(a: &Params, b: &Params) -> Vec<&'static str> {
+    let (Ok(a), Ok(b)) = (serde_json::to_value(a), serde_json::to_value(b)) else { return vec![] };
+    look_keys().filter(|k| a.get(*k) != b.get(*k)).collect()
+}
+
+/// A preset in Develop's list.
+#[derive(Clone)]
+pub struct Preset {
+    pub name: String,
+    pub params: Params,
+    /// The settings it sets; the rest of the photo stays as it is. None = the whole look.
+    pub keys: Option<Vec<String>>,
+}
+
+impl Preset {
+    /// The built-in looks: each sets only what it moves from the defaults. One that moves nothing ("Ferro Natural")
+    /// puts the whole look back to the defaults.
+    pub fn builtins() -> Vec<Preset> {
+        builtin().into_iter().map(|(name, p)| Preset::of_changes(name, p)).collect()
+    }
+
+    /// A preset of the settings in `params` that differ from the defaults.
+    pub fn of_changes(name: String, params: Params) -> Preset {
+        let keys: Vec<String> = changed_keys(&Params::default(), &params).into_iter().map(String::from).collect();
+        Preset { name, params, keys: (!keys.is_empty()).then_some(keys) }
+    }
+
+    /// `base` with this preset on it. Only a preset that sets the border changes the border.
+    pub fn on(&self, base: &Params) -> Params {
+        match &self.keys {
+            Some(k) => with_keys(base, &self.params, k),
+            None => Params { border: base.border.clone(), ..base.with_look_of(&self.params) },
+        }
+    }
+
+    /// Both set some of the same settings, so one replaces the other. Presets that set different things (a tone
+    /// look, then your own grain) add up instead.
+    pub fn overlaps(&self, other: &Preset) -> bool {
+        match (&self.keys, &other.keys) {
+            (Some(a), Some(b)) => a.iter().any(|k| b.contains(k)),
+            _ => true,
+        }
+    }
+
+    /// The file it is saved as: a sidecar holding only the settings it sets. (A version from before presets could
+    /// leave settings out reads it too, and fills in the defaults.)
+    pub fn to_json(&self) -> Result<String, String> {
+        let mut v = serde_json::to_value(&self.params).map_err(|e| e.to_string())?;
+        if let (Value::Object(m), Some(keys)) = (&mut v, &self.keys) {
+            m.retain(|k, _| keys.iter().any(|x| x == k));
+        }
+        serde_json::to_string_pretty(&v).map_err(|e| e.to_string())
+    }
+
+    /// Read a saved preset. One that holds a crop or a conversion (which a preset never sets) is a whole photo's
+    /// settings, from before presets could leave any out: it sets the whole look, as it always did.
+    pub fn from_json(name: String, text: &str) -> Option<Preset> {
+        let v: Value = serde_json::from_str(text).ok()?;
+        let keys = v.as_object().filter(|m| !m.contains_key("crop") && !m.contains_key("neg"))
+            .map(|m| look_keys().filter(|k| m.contains_key(*k)).map(String::from).collect::<Vec<_>>());
+        let mut params: Params = serde_json::from_value(v).ok()?;
+        params.migrate();
+        params.sanitize();
+        Some(Preset { name, params, keys: keys.filter(|k| !k.is_empty()) })
+    }
+}
 
 pub fn builtin() -> Vec<(String, Params)> {
     let d = Params::default();
@@ -211,6 +299,42 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    #[test]
+    fn a_preset_changes_only_what_it_holds() {
+        let photo = Params { exposure: 1.5, temp: 6000.0, sh_amt: 70.0, gr_amt: 30.0, rating: 4, ..Default::default() };
+        let all = Preset::builtins();
+        let find = |n: &str| all.iter().find(|p| p.name == n).unwrap();
+        let p = find("Punchy").on(&photo);
+        assert_eq!((p.exposure, p.temp, p.sh_amt, p.gr_amt, p.contrast), (1.5, 6000.0, 70.0, 30.0, 25.0));
+        // The one that sets nothing clears the look, and keeps the photo's own things.
+        let n = find("Ferro Natural").on(&photo);
+        assert_eq!((n.exposure, n.gr_amt, n.rating), (0.0, 0.0, 4));
+        // Your own: just the grain, although the photo it was saved from had more on it.
+        let mine = Preset { name: "Grain".into(), params: Params { gr_amt: 50.0, contrast: 80.0, ..Default::default() }, keys: Some(vec!["gr_amt".into(), "gr_size".into()]) };
+        assert_eq!((mine.on(&photo).gr_amt, mine.on(&photo).contrast), (50.0, 0.0));
+        assert!(!mine.overlaps(find("Punchy")) && mine.overlaps(find("Soft film")) && mine.overlaps(find("Ferro Natural")));
+    }
+
+    #[test]
+    fn preset_files_hold_only_their_settings_and_old_ones_still_set_everything() {
+        let mine = Preset { name: "Grain".into(), params: Params { gr_amt: 50.0, contrast: 80.0, ..Default::default() }, keys: Some(vec!["gr_amt".into(), "sh_amt".into()]) };
+        let text = mine.to_json().unwrap();
+        assert!(!text.contains("contrast") && !text.contains("rating"), "{text}");
+        let back = Preset::from_json("Grain".into(), &text).unwrap();
+        // In the order of the groups, and a setting saved at its default is still one it sets.
+        assert_eq!(back.keys.as_deref(), Some(&["sh_amt".to_string(), "gr_amt".to_string()][..]));
+        assert_eq!(back.on(&Params { sh_amt: 0.0, contrast: 5.0, ..Default::default() }).sh_amt, 40.0);
+        // Saved before presets could leave settings out: every setting is in the file.
+        let old = serde_json::to_string_pretty(&Params { contrast: 12.0, ..Default::default() }).unwrap();
+        let old = Preset::from_json("Old".into(), &old).unwrap();
+        assert!(old.keys.is_none());
+        assert_eq!(old.on(&Params { exposure: 2.0, ..Default::default() }).exposure, 0.0);
+        assert!(Preset::from_json("x".into(), "not json").is_none());
+        // Nothing a preset can hold belongs to one frame.
+        assert!(look_keys().all(|k| !["crop", "t_rot", "spots", "neg", "rating"].contains(&k)));
+        assert!(look_keys().any(|k| k == "masks") && look_keys().any(|k| k == "exposure"));
     }
 
     /// A contact sheet of every look, for looking at: `FERROTYPE_PRESET_SHEET=out.jpg cargo test --release
