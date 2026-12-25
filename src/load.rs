@@ -646,6 +646,48 @@ fn shrink_rows(w: u32, h: u32, nw: u32, nh: u32, rows: &impl Rows) -> Rgb32FImag
     across.par_chunks_mut(nw * 3).enumerate().for_each_init(|| vec![0f32; w as usize * 3], |room, (y, row)| {
         let line = rows.row(y, room);
         for (px, (left, ws)) in row.chunks_exact_mut(3).zip(&tx) {
+            // Red, green and blue together, with the value after them along for the ride (it is the next pixel's
+            // red, and is thrown away): four at a time is one step for the processor, three are three. The last
+            // pixel of a row has no value after it, so what reaches it goes one at a time.
+            let span = &line[left * 3..];
+            let mut acc = [0f32; 4];
+            if span.len() > ws.len() * 3 {
+                for (p, wt) in span.windows(4).step_by(3).zip(ws) {
+                    for c in 0..4 {
+                        acc[c] += p[c] * wt;
+                    }
+                }
+            } else {
+                for (p, wt) in span.chunks_exact(3).zip(ws) {
+                    for c in 0..3 {
+                        acc[c] += p[c] * wt;
+                    }
+                }
+            }
+            px.copy_from_slice(&acc[..3]);
+        }
+    });
+    let mut out = vec![0f32; nw * nh as usize * 3];
+    out.par_chunks_mut(nw * 3).zip(&ty).for_each(|(row, (top, ws))| {
+        for (k, wt) in ws.iter().enumerate() {
+            let line = &across[(top + k) * nw * 3..][..nw * 3];
+            row.iter_mut().zip(line).for_each(|(o, v)| *o += v * wt);
+        }
+    });
+    Rgb32FImage::from_raw(nw as u32, nh, out).expect("size matches")
+}
+
+/// `shrink_rows` as it was, with a pixel's three values added up one after the other: what the tests hold the new
+/// one to.
+#[cfg(test)]
+fn shrink_rows_plain(w: u32, h: u32, nw: u32, nh: u32, rows: &impl Rows) -> Rgb32FImage {
+    use rayon::prelude::*;
+    let (tx, ty) = (taps(w, nw), taps(h, nh));
+    let nw = nw as usize;
+    let mut across = vec![0f32; nw * h as usize * 3];
+    across.par_chunks_mut(nw * 3).enumerate().for_each_init(|| vec![0f32; w as usize * 3], |room, (y, row)| {
+        let line = rows.row(y, room);
+        for (px, (left, ws)) in row.chunks_exact_mut(3).zip(&tx) {
             let mut acc = [0f32; 3];
             for (k, wt) in ws.iter().enumerate() {
                 let p = &line[(left + k) * 3..][..3];
@@ -957,6 +999,34 @@ mod tests {
         assert_eq!(a.as_raw(), b.as_raw());
         assert_eq!(load_quick(&dir.join("strip.png.copy3"), 120).unwrap().width(), 120);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_picture_is_made_narrower_to_the_values_it_got_one_at_a_time() {
+        let v = |x: u32, y: u32, c: u32| x.wrapping_mul(2654435761).wrapping_add(y.wrapping_mul(40503)).wrapping_add(c * 977) >> 7;
+        let bits = |i: &Rgb32FImage| i.as_raw().iter().map(|v| v.to_bits()).collect::<Vec<u32>>();
+        let mut differ = 0;
+        // Wide and narrow, down to one pixel either way, shrunk a little and a lot, and not at all.
+        for (w, h) in [(997u32, 61u32), (64, 64), (33, 101), (2, 90), (91, 3), (1, 1), (5, 5)] {
+            for (nw, nh) in [(w, h), ((w / 2).max(1), (h / 2).max(1)), ((w / 7).max(1), (h / 3).max(1)), (1, 1), (w, 1), (1, h), ((w * 3 / 4).max(1), h)] {
+                // Floats with values below 0 and above 1, zeros of both signs.
+                let floats: Vec<f32> = (0..w * h * 3).map(|i| match v(i % (w * 3), i / (w * 3), 5) % 9 { 0 => 0.0, 1 => -0.0, k => (v(i, k, 1) % 4096) as f32 / 2048.0 - 0.4 }).collect();
+                let rows = Floats(&floats, w as usize * 3);
+                let (new, old) = (shrink_rows(w, h, nw, nh, &rows), shrink_rows_plain(w, h, nw, nh, &rows));
+                assert!(bits(&new) == bits(&old), "floats {w}x{h} to {nw}x{nh}");
+                differ += new.as_raw().windows(2).filter(|p| p[0] != p[1]).count();
+                // 8 and 16 bits, with and without a fourth value to a pixel.
+                for ch in [3usize, 4] {
+                    let bytes: Vec<u8> = (0..w * h * ch as u32).map(|i| v(i, 3, ch as u32) as u8).collect();
+                    let rows = Looked { src: &bytes[..], ch, row: w as usize * ch, t: &table8(true) };
+                    assert!(bits(&shrink_rows(w, h, nw, nh, &rows)) == bits(&shrink_rows_plain(w, h, nw, nh, &rows)), "8 bits, {ch} to a pixel, {w}x{h} to {nw}x{nh}");
+                    let words: Vec<u16> = (0..w * h * ch as u32).map(|i| v(i, 9, ch as u32) as u16).collect();
+                    let rows = Looked { src: &words[..], ch, row: w as usize * ch, t: table16() };
+                    assert!(bits(&shrink_rows(w, h, nw, nh, &rows)) == bits(&shrink_rows_plain(w, h, nw, nh, &rows)), "16 bits, {ch} to a pixel, {w}x{h} to {nw}x{nh}");
+                }
+            }
+        }
+        assert!(differ > 10_000);
     }
 
     #[test]
