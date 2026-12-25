@@ -5230,14 +5230,8 @@ impl App {
     /// Copy this frame's conversion to the rest of the roll, and take that back.
     fn apply_to_roll(&mut self, ui: &mut Ui) {
         let cur = self.current.clone();
-        let (mut others, mut converted) = (0, 0);
-        for f in self.files.iter().filter(|f| Some(*f) != cur.as_ref()) {
-            let m = self.meta.get(f).copied().unwrap_or_default();
-            if m.flag >= 0 {
-                others += 1;
-                converted += m.neg as usize;
-            }
-        }
+        // Counted when the folder, the marks or the open photo change, not for every frame drawn.
+        let (others, converted) = self.roll_others();
         let label = if others == 0 { "Apply to roll".to_string() } else { format!("Apply to {others} other frame{}", if others == 1 { "" } else { "s" }) };
         let on = self.params.neg.enabled;
         if ui.add_enabled(others > 0 && on, egui::Button::new(label).min_size(vec2(ui.available_width(), 28.0)))

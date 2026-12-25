@@ -264,6 +264,8 @@ pub(super) struct Lists {
     /// How many of Cull's frames have each sharpness score.
     sharp: Memo<(u64, u64), [u32; 256]>,
     counts: Memo<u64, Counts>,
+    roll: Memo<(u64, u64), Vec<PathBuf>>,
+    others: Memo<(u64, u64, Option<PathBuf>), (usize, usize)>,
     /// RAW, JPEG, TIFF or other, for each of `files`.
     kinds: Memo<u64, Vec<u8>>,
     shown: Memo<Filters, Shown>,
@@ -462,6 +464,28 @@ impl App {
         })
     }
 
+    /// The folder's frames that aren't rejects (`roll_frames`), kept while the folder and the marks stay as they are.
+    pub(super) fn roll_kept(&self) -> Rc<Vec<PathBuf>> {
+        self.lists.roll.get((self.files_stamp(), self.meta.stamp()), || self.files.iter().filter(|f| self.meta.get(*f).is_none_or(|m| m.flag >= 0)).cloned().collect())
+    }
+
+    /// Beside the open photo: how many of the folder's frames aren't rejects, and how many of those are converted
+    /// negatives. The Negative tab's "Apply to 35 other frames" says so in every frame it draws.
+    pub(super) fn roll_others(&self) -> (usize, usize) {
+        *self.lists.others.get((self.files_stamp(), self.meta.stamp(), self.current.clone()), || {
+            let cur = self.current.as_ref();
+            let (mut others, mut converted) = (0, 0);
+            for f in self.files.iter().filter(|f| Some(*f) != cur) {
+                let m = self.meta.get(f).copied().unwrap_or_default();
+                if m.flag >= 0 {
+                    others += 1;
+                    converted += m.neg as usize;
+                }
+            }
+            (others, converted)
+        })
+    }
+
     /// How many of Cull's frames have each sharpness score.
     pub(super) fn sharp_counts(&self) -> Rc<[u32; 256]> {
         self.lists.sharp.get((self.cull_stamp(), self.cull.sharp.stamp()), || {
@@ -654,6 +678,10 @@ mod tests {
         }
         assert_eq!(shown.place(Path::new("/not/here.jpg")), None);
         assert_eq!(a.print_count(), a.print_frames().len(), "{what}: print count");
+        let kept: Vec<PathBuf> = a.files.iter().filter(|f| a.meta.get(*f).is_none_or(|m| m.flag >= 0)).cloned().collect();
+        assert!(same(&a.roll_kept(), &kept) && same(&a.roll_frames(), &kept), "{what}: the roll's frames");
+        let others: Vec<&PathBuf> = kept.iter().filter(|f| Some(*f) != a.current.as_ref()).collect();
+        assert_eq!(a.roll_others(), (others.len(), others.iter().filter(|f| a.meta.get(**f).is_some_and(|m| m.neg)).count()), "{what}: the other frames of the roll");
         let count = |f: fn(&Meta) -> bool| a.meta.values().filter(|m| f(m)).count();
         let plain = Counts { marked: count(|m| m.flag != 0 || m.rating > 0), picks: count(|m| m.flag > 0), rejects: count(|m| m.flag < 0), edited: count(|m| m.edited), scans: count(|m| m.neg) };
         assert_eq!(a.counts(), plain, "{what}: counts");
@@ -693,8 +721,8 @@ mod tests {
             for step in 0..60 {
                 let i = r.below(a.files.len());
                 let f = a.files[i].clone();
-                let what = match r.below(16) {
-                    0 => { a.meta.insert(f, Meta { rating: r.below(6) as u8, flag: r.below(3) as i8 - 1, label: r.below(6) as u8, ..Default::default() }); "marked" }
+                let what = match r.below(17) {
+                    0 => { a.meta.insert(f, Meta { rating: r.below(6) as u8, flag: r.below(3) as i8 - 1, label: r.below(6) as u8, neg: r.below(2) == 0, ..Default::default() }); "marked" }
                     1 => { a.meta.remove(&f); "marks gone" }
                     2 => { if let Some(m) = a.meta.get_mut(&f) { m.flag = -m.flag; m.edited = !m.edited; } "flag turned" }
                     3 => { a.files.swap(i, 0); "order" }
@@ -709,6 +737,7 @@ mod tests {
                     12 => { a.lib_multi = a.files.iter().filter(|_| r.below(2) == 0).cloned().collect(); "selection" }
                     13 => { a.export_sel = a.files.iter().filter(|_| r.below(4) == 0).cloned().collect(); "picked for export" }
                     14 => { a.module = [Module::Library, Module::Cull, Module::Develop][r.below(3)]; "tab" }
+                    15 => { a.current = [Some(f), None, Some("/not/in/the/folder.jpg".into())][r.below(3)].clone(); "the open photo" }
                     _ => { set_filters(&mut a, &mut r); "filters" }
                 };
                 check(&a, &format!("seed {seed} step {step}: {what}"));

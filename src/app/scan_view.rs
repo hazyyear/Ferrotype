@@ -476,7 +476,7 @@ impl App {
 
     /// Frames of the roll in order, not counting rejected (skipped) ones.
     pub(super) fn roll_frames(&self) -> Vec<PathBuf> {
-        self.files.iter().filter(|f| self.meta.get(*f).is_none_or(|m| m.flag >= 0)).cloned().collect()
+        self.roll_kept().to_vec()
     }
 
     /// The Scan view's panels.
@@ -653,7 +653,7 @@ impl App {
             }
             1 => {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let next = self.roll_frames().len() + 1;
+                    let next = self.roll_kept().len() + 1;
                     let (text, col) = if self.watch { (format!("Waiting for frame {next}. Shoot it and it opens here"), TEXT2) } else { ("Folder watch is off".to_string(), WARN) };
                     ui.add(egui::Label::new(RichText::new(text).monospace().size(11.5).color(col)).truncate());
                 });
@@ -1741,7 +1741,7 @@ impl App {
 
     /// One slot per frame of the roll: shot ones show their picture, the next one is outlined.
     fn roll_counter(&mut self, ui: &mut Ui) {
-        let frames = self.roll_frames();
+        let frames = self.roll_kept();
         let len = ROLL_LENGTHS[self.scan.roll_len].max(frames.len() + 1);
         ui.horizontal(|ui| {
             ui.label(caps(&format!("Roll · {} of {}", frames.len(), ROLL_LENGTHS[self.scan.roll_len])));
@@ -1979,7 +1979,7 @@ impl App {
     }
 
     fn roll_right(&mut self, ui: &mut Ui) {
-        let kept = self.roll_frames().len();
+        let kept = self.roll_kept().len();
         let skipped = self.files.len() - kept;
         let dust: usize = self.files.iter().filter_map(|f| self.scan.info.get(f)).map(|i| i.dust).sum();
         ui.columns(3, |c| {
