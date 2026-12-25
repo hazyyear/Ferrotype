@@ -657,4 +657,34 @@ mod tests {
         assert!((d.apply(0.01) - 0.01).abs() < 1e-4);
         assert!(d.apply(1.5) < 1.5); // barrel lens: the corner is pulled in, so the correction samples nearer the centre
     }
+
+    #[test]
+    fn nothing_is_kept_of_a_file_changed_a_moment_ago() {
+        let dir = std::env::temp_dir().join(format!("ferrotype-shot-fresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let shot_in = Shot { make: "Nikon".into(), model: "Z 6".into(), iso: 400.0, ..Default::default() };
+        let mut jpeg = vec![];
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg).encode_image(&image::RgbImage::from_pixel(8, 8, image::Rgb([90, 120, 150]))).unwrap();
+        let mut bytes = jpeg[..2].to_vec();
+        bytes.extend(crate::output::exif_segment(&shot_in, ""));
+        bytes.extend(&jpeg[2..]);
+        let reads = || READS.with(|r| r.get());
+        let f = dir.join("fresh.jpg");
+        // Written this moment and not touched again: every ask reads the file, since its next change could carry
+        // the very same time and size.
+        std::fs::write(&f, &bytes).unwrap();
+        let before = reads();
+        for _ in 0..3 {
+            assert_eq!(shot(&f).unwrap().model, "Z 6");
+        }
+        assert_eq!(reads() - before, 3);
+        // The same file once it has been left alone for a minute: read once more, then kept.
+        std::fs::File::options().append(true).open(&f).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60)).unwrap();
+        for _ in 0..3 {
+            assert_eq!(shot(&f).unwrap().model, "Z 6");
+        }
+        assert_eq!(reads() - before, 4);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

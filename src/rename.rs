@@ -663,4 +663,35 @@ mod tests {
         assert!(!can_undo(&a) && !can_undo(&b));
         std::fs::remove_dir_all(&root).unwrap();
     }
+
+    #[test]
+    fn the_names_that_begin_alike_are_found_as_by_going_through_them_all() {
+        let mut r = {
+            let mut s = 0x2545_F491_4F6C_DD1Du64;
+            move |n: usize| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                (s % n as u64) as usize
+            }
+        };
+        // Names that are the whole of a beginning asked for ("A.NEF." when "A.NEF" is the photo), that stop just
+        // short of it, and that come right before and after it in the order of the letters.
+        let parts = ["A", "a", "A.NEF", "A.NEF.", "A.NEF.x", "A.NEF-", "A.NEF/", "A.NEFx", ".ferrotype.json", "B", "", ".", "A.", "é", "jpg"];
+        for _ in 0..300 {
+            let all: Listing = (0..r(14)).map(|k| {
+                let n = format!("{}{}", parts[r(parts.len())], parts[r(parts.len())]);
+                (n.clone(), PathBuf::from(format!("{k}/{n}")))
+            }).collect();
+            let named = Named::new(all.clone());
+            for p in parts {
+                let plain: Vec<usize> = (0..all.len()).filter(|i| all[*i].0.starts_with(p)).collect();
+                assert_eq!(named.beginning(p), plain, "{p:?} among {all:?}");
+            }
+            for a in ["A", "A.NEF", "a", "B", "A.NEF.jpg"] {
+                let (a, b) = (Path::new("roll").join(a), Path::new("roll").join("new.NEF"));
+                assert_eq!(companions(&named, &a, &b), companions_plain(&all, &a, &b), "{a:?} among {all:?}");
+            }
+        }
+    }
 }

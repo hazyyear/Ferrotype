@@ -1589,4 +1589,25 @@ mod tests {
         assert_eq!(key(Some(rated)), key(None));
         assert_ne!(key(Some(Params { exposure: 1.0, ..base })), key(None));
     }
+
+    #[test]
+    fn the_queue_wants_what_is_on_screen_and_as_many_more_as_there_is_room_for() {
+        let files: Vec<PathBuf> = (0..10).map(|i| PathBuf::from(format!("{i}.jpg"))).collect();
+        let on_screen = [files[7].clone()];
+        let order: Vec<PathBuf> = [7, 0, 1, 2, 3, 4, 5, 6, 8, 9].iter().map(|i| files[*i].clone()).collect();
+        // No room said: every picture is wanted, the one on screen first and the rest in the folder's order.
+        let mut q = ThumbQueue::new(files.clone());
+        let got: Vec<(PathBuf, bool)> = std::iter::from_fn(|| q.next_wanted(&on_screen)).collect();
+        assert_eq!(got, order.iter().map(|f| (f.clone(), true)).collect::<Vec<_>>());
+        // Room for three: the one on screen, the next three, and no more. Every photo is still handed out, once.
+        let mut q = ThumbQueue::with_room(files.clone(), 3);
+        let got: Vec<(PathBuf, bool)> = std::iter::from_fn(|| q.next_wanted(&on_screen)).collect();
+        assert_eq!(got.iter().map(|g| g.0.clone()).collect::<Vec<_>>(), order);
+        assert_eq!(got.iter().map(|g| g.1).collect::<Vec<_>>(), [true, true, true, true, false, false, false, false, false, false]);
+        // No room at all: nothing is wanted but what comes on screen, whenever it does.
+        let mut q = ThumbQueue::with_room(files.clone(), 0);
+        assert_eq!(q.next_wanted(&[]), Some((files[0].clone(), false)));
+        assert_eq!(q.next_wanted(&[files[5].clone()]), Some((files[5].clone(), true)));
+        assert_eq!(q.next_wanted(&[files[5].clone()]), Some((files[1].clone(), false)));
+    }
 }
