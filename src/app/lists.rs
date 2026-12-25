@@ -62,23 +62,37 @@ pub(super) fn same(a: &[PathBuf], b: &[PathBuf]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.as_os_str().as_encoded_bytes() == y.as_os_str().as_encoded_bytes())
 }
 
-/// A list of photos as it was when last looked at, with a stamp that changes when the list does.
+/// A list of photos as it was when last looked at, with a stamp that changes when the list does. The names are
+/// kept end to end in one buffer, so holding the list against them reads one of the two sides straight through.
 #[derive(Default)]
 pub(super) struct Seen {
-    was: Vec<PathBuf>,
+    bytes: Vec<u8>,
+    /// Where each name ends in `bytes`.
+    ends: Vec<usize>,
     stamp: u64,
 }
 
 impl Seen {
+    fn same(&self, now: &[PathBuf]) -> bool {
+        if self.ends.len() != now.len() {
+            return false;
+        }
+        let mut from = 0;
+        now.iter().zip(&self.ends).all(|(f, end)| {
+            let was = &self.bytes[from..*end];
+            from = *end;
+            was == f.as_os_str().as_encoded_bytes()
+        })
+    }
+
     pub(super) fn look(&mut self, now: &[PathBuf]) -> u64 {
-        if self.stamp == 0 || !same(&self.was, now) {
-            // The copy keeps its buffers: a folder sorted again is copied without asking for memory.
-            self.was.truncate(now.len());
-            let n = self.was.len();
-            for (a, b) in self.was.iter_mut().zip(now) {
-                a.clone_from(b);
+        if self.stamp == 0 || !self.same(now) {
+            self.bytes.clear();
+            self.ends.clear();
+            for f in now {
+                self.bytes.extend_from_slice(f.as_os_str().as_encoded_bytes());
+                self.ends.push(self.bytes.len());
             }
-            self.was.extend_from_slice(&now[n..]);
             self.stamp = stamp();
         }
         self.stamp
@@ -274,6 +288,10 @@ pub(super) struct Lists {
     marks: Memo<(u64, u64), Marked>,
     /// The list and the selection as they were when the selection was last held against the list.
     pub(super) kept: Option<(u64, u64)>,
+    /// How many `still` calls are running, and the stamps of `files` and the selection looked at since the
+    /// first of them began (0: not yet).
+    still: Cell<u32>,
+    looked: Cell<[u64; 2]>,
 }
 
 /// 0 RAW, 1 JPEG, 2 TIFF, 3 other: the Library's file type filter. A virtual copy counts as its original.
@@ -306,9 +324,44 @@ fn kinds_of(files: &[PathBuf]) -> Vec<u8> {
 }
 
 impl App {
+    /// Run `f` with each list of photos looked at once, however often `f` asks about it. Nothing can change a
+    /// list meanwhile: this call holds the app by `&self` for as long as `f` runs, and the lists are plain
+    /// fields, which only `&mut self` can change.
+    pub(super) fn still<R>(&self, f: impl FnOnce() -> R) -> R {
+        struct Out<'a>(&'a Lists);
+        impl Drop for Out<'_> {
+            fn drop(&mut self) {
+                let n = self.0.still.get() - 1;
+                self.0.still.set(n);
+                if n == 0 {
+                    self.0.looked.set([0; 2]);
+                }
+            }
+        }
+        self.lists.still.set(self.lists.still.get() + 1);
+        let _out = Out(&self.lists);
+        f()
+    }
+
+    /// The stamp of one of the lists `still` knows: looked at, unless a `still` call running has looked already.
+    fn looked(&self, k: usize, seen: &RefCell<Seen>, now: &[PathBuf]) -> u64 {
+        let l = &self.lists;
+        let still = l.still.get() > 0;
+        if still && l.looked.get()[k] != 0 {
+            return l.looked.get()[k];
+        }
+        let at = seen.borrow_mut().look(now);
+        if still {
+            let mut all = l.looked.get();
+            all[k] = at;
+            l.looked.set(all);
+        }
+        at
+    }
+
     /// The stamp of `files` as they are now.
     fn files_stamp(&self) -> u64 {
-        self.lists.files.borrow_mut().look(&self.files)
+        self.looked(0, &self.lists.files, &self.files)
     }
 
     /// The photos the Library shows. Kept from call to call while the folder, the marks and the filters stay as
@@ -403,7 +456,7 @@ impl App {
 
     /// The stamp of the photos selected together as they are now.
     pub(super) fn multi_stamp(&self) -> u64 {
-        self.lists.multi.borrow_mut().look(&self.lib_multi)
+        self.looked(1, &self.lists.multi, &self.lib_multi)
     }
 
     /// What the first of these photos is marked with, and for the stars, the flag and the label whether all of
@@ -427,6 +480,10 @@ impl App {
 
     /// How many frames `print_frames` holds, without making the list: the Print button asks for every frame drawn.
     pub(super) fn print_count(&self) -> usize {
+        self.still(|| self.print_count_now())
+    }
+
+    fn print_count_now(&self) -> usize {
         let (files, meta) = (self.files_stamp(), self.meta.stamp());
         if !self.export_sel.is_empty() {
             let list = self.lists.export.borrow_mut().look(&self.export_sel);
@@ -589,6 +646,63 @@ mod tests {
         let mut none = Seen::default();
         let e = none.look(&[]);
         assert!(e != 0 && none.look(&[]) == e);
+    }
+
+    #[test]
+    fn names_that_join_to_the_same_letters_are_still_other_lists() {
+        // The names are kept end to end: where one ends is part of what is compared.
+        let list = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let mut seen = Seen::default();
+        let mut stamps = vec![];
+        for names in [&["ab", "c"][..], &["a", "bc"], &["abc"], &["abc", ""], &["", "abc"], &["a", "b", "c"], &["ab", "c"]] {
+            let s = seen.look(&list(names));
+            assert_eq!(seen.look(&list(names)), s);
+            assert_ne!(stamps.last(), Some(&s), "{names:?}");
+            stamps.push(s);
+        }
+        stamps.sort();
+        stamps.dedup();
+        assert_eq!(stamps.len(), 7);
+    }
+
+    #[test]
+    fn a_stretch_that_only_reads_looks_once_and_sees_what_changed_before_and_after_it() {
+        let (mut a, mut r) = app(4, 50);
+        let before = (a.files_stamp(), a.multi_stamp());
+        // The same answers inside as outside, also one stretch inside another.
+        let inside = a.still(|| {
+            let once = (a.files_stamp(), a.multi_stamp());
+            let again = a.still(|| (a.files_stamp(), a.multi_stamp()));
+            assert_eq!(once, again);
+            assert_eq!(a.print_count(), a.print_frames().len());
+            (a.files_stamp(), a.multi_stamp())
+        });
+        assert_eq!(inside, before);
+        assert_eq!(a.lists.still.get(), 0);
+        assert_eq!(a.lists.looked.get(), [0; 2], "nothing is remembered once the stretch is over");
+        // A change between two stretches is seen by the second, whichever list it is in.
+        for round in 0..40 {
+            let i = r.below(a.files.len());
+            let which = round % 4;
+            match which {
+                0 => a.files.swap(i, 0),
+                1 => a.lib_multi = a.files.iter().take(1 + r.below(30)).cloned().collect(),
+                2 => a.files[i] = name(3000 + round, &mut r),
+                _ => {}
+            }
+            let was = (a.files_stamp(), a.multi_stamp());
+            let now = a.still(|| (a.files_stamp(), a.multi_stamp(), a.shown().files.clone(), a.print_count()));
+            assert_eq!((now.0, now.1), was, "round {round}");
+            assert!(same(&now.2, &a.lib_visible_plain()), "round {round}");
+            assert_eq!(now.3, a.print_frames().len(), "round {round}");
+            if which == 0 && i != 0 || which == 2 {
+                assert_ne!(was.0, before.0, "round {round}: the folder changed");
+            }
+        }
+        // A panic inside ends the stretch too.
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| a.still(|| { a.files_stamp(); panic!("stop") })));
+        assert!(caught.is_err());
+        assert_eq!((a.lists.still.get(), a.lists.looked.get()), (0, [0; 2]));
     }
 
     #[test]

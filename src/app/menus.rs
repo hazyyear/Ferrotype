@@ -1047,10 +1047,14 @@ impl App {
             ui.spacing_mut().item_spacing.x = 10.0;
             // Every tab keeps the same slots (Print, Open roll, Import, search), so nothing moves when you switch.
             let browse = self.browsing();
-            let (label, can) = if browse { let n = self.print_count(); (format!("Print {n}…"), n > 0) } else { ("Print…".into(), self.photo.is_some()) };
+            // The count and the reason are asked for together, so the lists they come from are looked at once.
+            let ((label, can), why) = self.still(|| {
+                let button = if browse { let n = self.print_count(); (format!("Print {n}…"), n > 0) } else { ("Print…".into(), self.photo.is_some()) };
+                (button, self.why(Cmd::Print, &[]).unwrap_or_default())
+            });
             let tip = if browse { "Print the selected frames, or every frame shown, to files (JPEG, TIFF or PNG). Rejects are left out" } else { "Print this frame to a file (JPEG, TIFF or PNG). It doesn't send anything to a printer" };
             let mut run = None;
-            if primary(ui, &label, can).on_hover_text(format!("{tip} ({})", self.key_text(Cmd::Print, &[]))).on_disabled_hover_text(self.why(Cmd::Print, &[]).unwrap_or_default()).clicked() {
+            if primary(ui, &label, can).on_hover_text(format!("{tip} ({})", self.key_text(Cmd::Print, &[]))).on_disabled_hover_text(why).clicked() {
                 run = Some(Cmd::Print);
             }
             // In every view, so a new roll is always one click away.
