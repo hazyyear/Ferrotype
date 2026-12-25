@@ -48,6 +48,51 @@ pub(super) fn run_with(src: &Rgb32FImage, m: &Mapper, at: &Place, out: &mut Rgb3
     true
 }
 
+/// `cubic` at each of a row of places (`xs[i]`, `ys[i]`, inside the picture as `cubic` wants them): a pixel for
+/// each in `out`. The same arithmetic a block of places at a time, as `run` does it. False, with nothing done, for
+/// a picture too large for the 32-bit positions used here.
+pub(super) fn cubic_row(src: &Rgb32FImage, xs: &[f32], ys: &[f32], out: &mut [f32], build: Build) -> bool {
+    let (w, h) = (src.width() as usize, src.height() as usize);
+    if w == 0 || h == 0 || w as u64 * h as u64 * 3 + 4 > i32::MAX as u64 - B as u64 {
+        return false;
+    }
+    assert!(xs.len() == ys.len() && out.len() == xs.len() * 3);
+    match build {
+        Build::Plain => places_plain(src.as_raw(), (w, h), xs, ys, out),
+        // SAFETY: `Build::Avx2` is only made where the processor has AVX2.
+        #[cfg(target_arch = "x86_64")]
+        Build::Avx2 => unsafe { places_avx2(src.as_raw(), (w, h), xs, ys, out) },
+    }
+    true
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn places_avx2(raw: &[f32], size: (usize, usize), xs: &[f32], ys: &[f32], out: &mut [f32]) {
+    places_body(raw, size, xs, ys, out)
+}
+
+fn places_plain(raw: &[f32], size: (usize, usize), xs: &[f32], ys: &[f32], out: &mut [f32]) {
+    places_body(raw, size, xs, ys, out)
+}
+
+#[inline(always)]
+fn places_body(raw: &[f32], (w, h): (usize, usize), xs: &[f32], ys: &[f32], out: &mut [f32]) {
+    let (mut p, mut v) = (Places::new(), [[0f32; 4]; B]);
+    for ((xs, ys), out) in xs.chunks(B).zip(ys.chunks(B)).zip(out.chunks_mut(B * 3)) {
+        // (What is left over of the last block samples the first pixel, and is not kept.)
+        let (mut x, mut y) = ([0f32; B], [0f32; B]);
+        x[..xs.len()].copy_from_slice(xs);
+        y[..ys.len()].copy_from_slice(ys);
+        // Nothing is ever outside: `cubic` is asked for places in the picture only.
+        place(w, h, f32::INFINITY, &x, &y, &mut p);
+        blend(raw, (w, h), &p, &mut v);
+        for (l, px) in out.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            *px = [v[l][0], v[l][1], v[l][2]];
+        }
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 fn row_avx2(raw: &[f32], size: (usize, usize), m: &Mapper, at: &Place, oy: usize, row: &mut [f32]) {
@@ -330,6 +375,41 @@ fn blend(raw: &[f32], (w, h): (usize, usize), p: &Places, out: &mut Quads) {
 mod tests {
     use super::super::{Mapper, Params, crop_of, output_size, resample_plain};
     use super::*;
+
+    #[test]
+    fn a_row_of_places_is_sampled_as_each_place_on_its_own() {
+        let mut builds = vec![Build::Plain];
+        if Build::best() != Build::Plain {
+            builds.push(Build::best());
+        }
+        let mut r = Rng(77);
+        let mut differ = 0;
+        for (n, (w, h)) in [(1u32, 1u32), (2, 3), (3, 2), (4, 4), (5, 9), (40, 31), (131, 67)].into_iter().enumerate() {
+            let img = picture(w, h, 300 + n as u32, n % 2 == 1);
+            let (wmax, hmax) = ((w - 1) as f32, (h - 1) as f32);
+            // Rows shorter than a block, a block, and longer, with a rest.
+            for len in [0usize, 1, 5, 63, 64, 65, 200] {
+                let mut xs: Vec<f32> = (0..len).map(|_| r.next() * wmax).collect();
+                let mut ys: Vec<f32> = (0..len).map(|_| r.next() * hmax).collect();
+                // On pixels exactly, on the picture's edges and corners, and a hair inside them.
+                for (i, (x, y)) in [(0.0, 0.0), (wmax, hmax), (0.0, hmax), (wmax, 0.0), (wmax * 0.5, 0.0), (0.0, hmax * 0.5), ((wmax - 1e-4).max(0.0), (hmax - 1e-4).max(0.0)), (1.0f32.min(wmax), 1.0f32.min(hmax)), (-0.0, -0.0)].into_iter().enumerate() {
+                    if i * 7 < len {
+                        (xs[i * 7], ys[i * 7]) = (x, y);
+                    }
+                }
+                let each: Vec<u32> = xs.iter().zip(&ys).flat_map(|(x, y)| super::super::cubic(&img, *x, *y)).map(f32::to_bits).collect();
+                for build in &builds {
+                    let mut row = vec![7f32; len * 3];
+                    assert!(cubic_row(&img, &xs, &ys, &mut row, *build));
+                    assert!(row.iter().map(|v| v.to_bits()).eq(each.iter().copied()), "{w}x{h}, {len} places");
+                }
+                differ += each.windows(2).filter(|p| p[0] != p[1]).count();
+            }
+        }
+        assert!(differ > 1000);
+        // No picture: nothing done.
+        assert!(!cubic_row(&Rgb32FImage::new(0, 0), &[], &[], &mut [], Build::Plain));
+    }
 
     struct Rng(u32);
     impl Rng {

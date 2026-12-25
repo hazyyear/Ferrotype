@@ -565,6 +565,14 @@ fn from_uv(p: Projection, u: f64, v: f64) -> V3 {
 /// it reaches the sides. `mask` is where the panorama has picture, at a lower resolution (`lw`×`lh`). The outline
 /// is smoothed first, so straight lines bend gently instead of following every step of the edge.
 pub fn boundary_warp(img: &Rgb32FImage, mask: &[bool], lw: usize, lh: usize) -> Rgb32FImage {
+    boundary_warp_how(img, mask, lw, lh, true)
+}
+
+/// `boundary_warp`. The tests ask for the picture sampled a pixel at a time too (`rows` false), as it was, and
+/// hold the two to each other.
+fn boundary_warp_how(img: &Rgb32FImage, mask: &[bool], lw: usize, lh: usize, rows: bool) -> Rgb32FImage {
+    #[cfg(not(test))]
+    let _ = rows;
     let (w, h) = (img.width() as usize, img.height() as usize);
     if w < 2 || h < 2 || lw < 2 || lh < 2 {
         return img.clone();
@@ -607,17 +615,30 @@ pub fn boundary_warp(img: &Rgb32FImage, mask: &[bool], lw: usize, lh: usize) -> 
     }).collect();
     let (left, right) = span(lh, lw, &|y, x| vmask[y * lw + x]);
     let mut out = Rgb32FImage::new(w as u32, h as u32);
-    out.par_chunks_mut(w * 3).enumerate().for_each(|(y, row)| {
+    out.par_chunks_mut(w * 3).enumerate().for_each_init(|| (vec![0f32; w], vec![0f32; w]), |(xs, ys), (y, row)| {
         let fy = (y as f32 + 0.5) / h as f32;
         let (l, r) = (sample(&left, fy), sample(&right, fy));
+        #[cfg(test)]
+        if !rows {
+            for x in 0..w {
+                // Row stretch first (in the vertically stretched picture), then back through the column stretch.
+                let fx = l + (r - l) * (x as f32 + 0.5) / w as f32;
+                let (t, b) = (sample(&top, fx), sample(&bot, fx));
+                let sy = (t + (b - t) * fy) * h as f32 - 0.5;
+                let c = crate::develop::cubic(img, (fx * w as f32 - 0.5).clamp(0.0, (w - 1) as f32), sy.clamp(0.0, (h - 1) as f32));
+                row[x * 3..x * 3 + 3].copy_from_slice(&c);
+            }
+            return;
+        }
+        // Where the row's pixels come from, then the row sampled in one go.
         for x in 0..w {
             // Row stretch first (in the vertically stretched picture), then back through the column stretch.
             let fx = l + (r - l) * (x as f32 + 0.5) / w as f32;
             let (t, b) = (sample(&top, fx), sample(&bot, fx));
             let sy = (t + (b - t) * fy) * h as f32 - 0.5;
-            let c = crate::develop::cubic(img, (fx * w as f32 - 0.5).clamp(0.0, (w - 1) as f32), sy.clamp(0.0, (h - 1) as f32));
-            row[x * 3..x * 3 + 3].copy_from_slice(&c);
+            (xs[x], ys[x]) = ((fx * w as f32 - 0.5).clamp(0.0, (w - 1) as f32), sy.clamp(0.0, (h - 1) as f32));
         }
+        crate::develop::cubic_row(img, xs, ys, row);
     });
     out
 }
@@ -655,6 +676,14 @@ fn largest_rect(mask: &[bool], w: usize, h: usize) -> (usize, usize, usize, usiz
 /// With `warp`, the empty edges are not cropped away but filled by stretching the panorama out to the frame
 /// (Lightroom's Boundary Warp): see `boundary_warp`.
 pub fn stitch(imgs: &[Rgb32FImage], focal_hint: Option<f64>, proj: Projection, max_mp: f64, warp: bool, progress: &dyn Fn(&str)) -> Result<(Rgb32FImage, [f32; 4]), String> {
+    stitch_how(imgs, focal_hint, proj, max_mp, warp, progress, true)
+}
+
+/// `stitch`. The tests ask for the photos sampled a pixel at a time too (`rows` false), as they were, and hold
+/// the two to each other.
+fn stitch_how(imgs: &[Rgb32FImage], focal_hint: Option<f64>, proj: Projection, max_mp: f64, warp: bool, progress: &dyn Fn(&str), rows: bool) -> Result<(Rgb32FImage, [f32; 4]), String> {
+    #[cfg(not(test))]
+    let _ = rows;
     if imgs.len() < 2 {
         return Err("pick at least two photos".into());
     }
@@ -776,29 +805,67 @@ pub fn stitch(imgs: &[Rgb32FImage], focal_hint: Option<f64>, proj: Projection, m
     out.par_chunks_mut(ow * 3).enumerate().for_each(|(y, row)| {
         let v = all[1] + (y as f64 + 0.5) / scale;
         let live: Vec<usize> = (0..n).filter(|k| v >= bb[*k][1] && v <= bb[*k][3]).collect();
-        for x in 0..ow {
-            let u = all[0] + (x as f64 + 0.5) / scale;
-            let d = from_uv(proj, u, v);
-            let (mut acc, mut wsum) = ([0f32; 3], 0f32);
-            for &k in &live {
-                if u < bb[k][0] || u > bb[k][2] {
-                    continue;
+        #[cfg(test)]
+        if !rows {
+            for x in 0..ow {
+                let u = all[0] + (x as f64 + 0.5) / scale;
+                let d = from_uv(proj, u, v);
+                let (mut acc, mut wsum) = ([0f32; 3], 0f32);
+                for &k in &live {
+                    if u < bb[k][0] || u > bb[k][2] {
+                        continue;
+                    }
+                    if let Some((px, py)) = to_img(k, d) {
+                        let wgt = feather(k, px, py);
+                        let c = crate::develop::cubic(&imgs[k], px, py);
+                        (0..3).for_each(|ch| acc[ch] += c[ch] * gains[k] * wgt);
+                        wsum += wgt;
+                    }
                 }
-                if let Some((px, py)) = to_img(k, d) {
-                    let wgt = feather(k, px, py);
-                    let c = crate::develop::cubic(&imgs[k], px, py);
-                    (0..3).for_each(|ch| acc[ch] += c[ch] * gains[k] * wgt);
-                    wsum += wgt;
+                if wsum > 0.0 {
+                    row[x * 3..x * 3 + 3].copy_from_slice(&acc.map(|c| c / wsum));
                 }
             }
-            if wsum > 0.0 {
-                row[x * 3..x * 3 + 3].copy_from_slice(&acc.map(|c| c / wsum));
+            return;
+        }
+        // Photo by photo: where the row's pixels fall in it, those places sampled in one go, then added to the
+        // pixels. Each pixel gets its photos in the order it got them a pixel at a time.
+        let rays: Vec<(f64, V3)> = (0..ow).map(|x| {
+            let u = all[0] + (x as f64 + 0.5) / scale;
+            (u, from_uv(proj, u, v))
+        }).collect();
+        let (mut acc, mut wsum) = (vec![[0f32; 3]; ow], vec![0f32; ow]);
+        let (mut at, mut xs, mut ys, mut weights, mut colours) = (vec![], vec![], vec![], vec![], vec![]);
+        for &k in &live {
+            (at.clear(), xs.clear(), ys.clear(), weights.clear());
+            for (x, (u, d)) in rays.iter().enumerate() {
+                if *u < bb[k][0] || *u > bb[k][2] {
+                    continue;
+                }
+                if let Some((px, py)) = to_img(k, *d) {
+                    at.push(x);
+                    xs.push(px);
+                    ys.push(py);
+                    weights.push(feather(k, px, py));
+                }
+            }
+            colours.clear();
+            colours.resize(at.len() * 3, 0f32);
+            crate::develop::cubic_row(&imgs[k], &xs, &ys, &mut colours);
+            for ((x, wgt), c) in at.iter().zip(&weights).zip(colours.chunks_exact(3)) {
+                (0..3).for_each(|ch| acc[*x][ch] += c[ch] * gains[k] * *wgt);
+                wsum[*x] += *wgt;
+            }
+        }
+        for x in 0..ow {
+            if wsum[x] > 0.0 {
+                row[x * 3..x * 3 + 3].copy_from_slice(&acc[x].map(|c| c / wsum[x]));
             }
         }
     });
     if warp {
         progress("Filling the edges");
-        let out = boundary_warp(&out, &mask, lw, lh);
+        let out = boundary_warp_how(&out, &mask, lw, lh, rows);
         // A hair off each side hides the softness the low-resolution outline leaves at the very edge.
         return Ok((out, [0.004; 4]));
     }
@@ -854,6 +921,58 @@ mod tests {
         let same: Vec<Rgb32FImage> = [0.5f32, 1.0, 1.6].iter().map(|g| { let mut v = views[1].clone(); v.iter_mut().for_each(|c| *c *= g); v }).collect();
         let err = stitch(&same, None, Projection::Auto, 50.0, false, &|_| {}).unwrap_err();
         assert!(err.contains("the same view"), "{err}");
+    }
+
+    #[test]
+    fn a_panorama_sampled_a_row_at_a_time_is_the_one_sampled_a_pixel_at_a_time() {
+        // Three views of a noisy scene, 26 degrees apart.
+        let hash = |x: i64, y: i64| {
+            let mut n = (x as u64).wrapping_mul(0x9E3779B97F4A7C15) ^ (y as u64).wrapping_mul(0xC2B2AE3D27D4EB4F);
+            n ^= n >> 29;
+            n = n.wrapping_mul(0xBF58476D1CE4E5B9);
+            ((n >> 40) & 0xffff) as f64 / 65535.0
+        };
+        let noise = |u: f64, v: f64| {
+            let (xi, yi) = (u.floor() as i64, v.floor() as i64);
+            let (fx, fy) = (u - xi as f64, v - yi as f64);
+            let a = hash(xi, yi) * (1.0 - fx) + hash(xi + 1, yi) * fx;
+            let b = hash(xi, yi + 1) * (1.0 - fx) + hash(xi + 1, yi + 1) * fx;
+            a * (1.0 - fy) + b * fy
+        };
+        let scene = |d: V3| {
+            let (u, v) = (d[0].atan2(d[2]), (d[1] / (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()).asin());
+            let a = noise(u * 40.0, v * 40.0) * 0.6 + noise(u * 90.0 + 7.0, v * 90.0) * 0.4;
+            [0.03 + 0.5 * a as f32, 0.03 + 0.4 * a as f32, 0.05 + 0.3 * a as f32]
+        };
+        let (w, h, f) = (480u32, 320u32, 450.0);
+        let views: Vec<Rgb32FImage> = [-0.45f64, 0.0, 0.45].iter().map(|yaw| {
+            let r = rodrigues([0.0, *yaw, 0.0]);
+            Rgb32FImage::from_fn(w, h, |x, y| image::Rgb(scene(mv(&r, [x as f64 - w as f64 / 2.0, y as f64 - h as f64 / 2.0, f]))))
+        }).collect();
+        let bits = |i: &Rgb32FImage| i.as_raw().iter().map(|v| v.to_bits()).collect::<Vec<u32>>();
+        let mut made = 0;
+        // Every projection, with and without the edges filled, at full size and held to a size.
+        for (proj, warp, most) in [(Projection::Cylindrical, false, 50.0), (Projection::Spherical, true, 50.0), (Projection::Auto, false, 50.0), (Projection::Perspective, true, 50.0), (Projection::Cylindrical, true, 0.08)] {
+            let rows = stitch_how(&views, None, proj, most, warp, &|_| {}, true);
+            let each = stitch_how(&views, None, proj, most, warp, &|_| {}, false);
+            match (rows, each) {
+                (Ok((a, crop_a)), Ok((b, crop_b))) => {
+                    assert!(a.dimensions() == b.dimensions() && bits(&a) == bits(&b), "{proj:?}, edges filled {warp}");
+                    assert_eq!(crop_a, crop_b);
+                    assert!(a.pixels().filter(|p| p.0[0] > 0.05).count() > 10_000);
+                    made += 1;
+                }
+                (Err(a), Err(b)) => assert_eq!(a, b),
+                (a, b) => panic!("{proj:?}: one made a panorama and the other did not ({} {})", a.is_ok(), b.is_ok()),
+            }
+        }
+        assert!(made >= 3, "{made}");
+        // Filling the edges on its own, with an outline that slants.
+        let (w, h) = (203usize, 101usize);
+        let inside = |x: usize, y: usize| { let t = 10 + x / 10; y >= t && y < 80 + x / 20 };
+        let img = Rgb32FImage::from_fn(w as u32, h as u32, |x, y| image::Rgb(if inside(x as usize, y as usize) { [0.2 + x as f32 * 0.003, 0.5, 1.3 - y as f32 * 0.01] } else { [0.0; 3] }));
+        let mask: Vec<bool> = (0..w * h).map(|i| inside(i % w, i / w)).collect();
+        assert!(bits(&boundary_warp_how(&img, &mask, w, h, true)) == bits(&boundary_warp_how(&img, &mask, w, h, false)));
     }
 
     /// A picture covering a slanted band of the frame is stretched out to fill all of it.

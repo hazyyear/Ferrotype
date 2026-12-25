@@ -217,6 +217,31 @@ pub(crate) fn warp(img: &Rgb32FImage, hm: &[[f64; 3]; 3]) -> Rgb32FImage {
     ];
     let (w, h) = img.dimensions();
     let mut out = Rgb32FImage::new(w, h);
+    // Where a row's pixels come from, then the row sampled in one go.
+    out.par_chunks_mut(w as usize * 3).enumerate().for_each_init(|| (vec![0f32; w as usize], vec![0f32; w as usize]), |(xs, ys), (y, row)| {
+        for (x, (px, py)) in xs.iter_mut().zip(ys.iter_mut()).enumerate() {
+            let (xf, yf) = (x as f64, y as f64);
+            let z = inv[2][0] * xf + inv[2][1] * yf + inv[2][2];
+            let (sx, sy) = ((inv[0][0] * xf + inv[0][1] * yf + inv[0][2]) / z, (inv[1][0] * xf + inv[1][1] * yf + inv[1][2]) / z);
+            (*px, *py) = ((sx as f32).clamp(0.0, (w - 1) as f32), (sy as f32).clamp(0.0, (h - 1) as f32));
+        }
+        crate::develop::cubic_row(img, xs, ys, row);
+    });
+    out
+}
+
+/// `warp` as it was, a pixel at a time: what the tests hold the new one to.
+#[cfg(test)]
+fn warp_plain(img: &Rgb32FImage, hm: &[[f64; 3]; 3]) -> Rgb32FImage {
+    let m = hm;
+    let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+    let inv = [
+        [(m[1][1] * m[2][2] - m[1][2] * m[2][1]) / det, (m[0][2] * m[2][1] - m[0][1] * m[2][2]) / det, (m[0][1] * m[1][2] - m[0][2] * m[1][1]) / det],
+        [(m[1][2] * m[2][0] - m[1][0] * m[2][2]) / det, (m[0][0] * m[2][2] - m[0][2] * m[2][0]) / det, (m[0][2] * m[1][0] - m[0][0] * m[1][2]) / det],
+        [(m[1][0] * m[2][1] - m[1][1] * m[2][0]) / det, (m[0][1] * m[2][0] - m[0][0] * m[2][1]) / det, (m[0][0] * m[1][1] - m[0][1] * m[1][0]) / det],
+    ];
+    let (w, h) = img.dimensions();
+    let mut out = Rgb32FImage::new(w, h);
     out.par_chunks_mut(w as usize * 3).enumerate().for_each(|(y, row)| {
         for (x, px) in crate::develop::px3_mut(row).iter_mut().enumerate() {
             let (xf, yf) = (x as f64, y as f64);
@@ -301,6 +326,38 @@ pub fn merge_files(files: &[PathBuf], progress: &dyn Fn(&str)) -> Result<PathBuf
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_photo_is_warped_to_the_pixels_it_got_one_at_a_time() {
+        let mut seed = 0x1234_5678_9ABC_DEF1u64;
+        let mut r = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 40) as f32 / (1u64 << 24) as f32
+        };
+        let mut moved = 0;
+        for (w, h) in [(97u32, 61u32), (64, 64), (5, 3), (1, 1), (200, 7)] {
+            let img = Rgb32FImage::from_fn(w, h, |x, y| image::Rgb([r() * 1.4 - 0.1, if (x + y) % 5 == 0 { 0.0 } else { r() }, r() * r()]));
+            let maps: [[[f64; 3]; 3]; 7] = [
+                [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                // A bracket's small shift and turn, a zoom, a tilt.
+                [[0.9998, -0.02, 1.7], [0.02, 0.9998, -2.3], [0.0, 0.0, 1.0]],
+                [[1.03, 0.0, -1.2], [0.0, 1.03, 0.4], [0.0, 0.0, 1.0]],
+                [[1.0, 0.01, 0.5], [-0.01, 1.0, 0.25], [1e-4, -2e-4, 1.0]],
+                // Half a pixel, mirrored, and so far off that every pixel comes from the edge.
+                [[1.0, 0.0, 0.5], [0.0, 1.0, 0.5], [0.0, 0.0, 1.0]],
+                [[-1.0, 0.0, (w - 1) as f64], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                [[1.0, 0.0, 5000.0], [0.0, 1.0, -5000.0], [0.0, 0.0, 1.0]],
+            ];
+            for (n, hm) in maps.iter().enumerate() {
+                let (rows, each) = (warp(&img, hm), warp_plain(&img, hm));
+                assert!(rows.as_raw().iter().map(|v| v.to_bits()).eq(each.as_raw().iter().map(|v| v.to_bits())), "{w}x{h}, map {n}");
+                moved += (rows != img) as usize;
+            }
+        }
+        assert!(moved > 20);
+    }
 
     #[test]
     fn brackets_are_grouped_by_time_and_exposure() {

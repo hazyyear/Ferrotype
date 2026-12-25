@@ -1615,6 +1615,17 @@ pub fn cubic(img: &Rgb32FImage, x: f32, y: f32) -> [f32; 3] {
     })
 }
 
+/// `cubic` at each of a row of places, a pixel for each in `out`: the same pixels, a block of places at a time
+/// (`resample::cubic_row`). The tools that turn or bend whole photos (HDR, focus stacks, panoramas) ask for
+/// every pixel of every photo.
+pub fn cubic_row(img: &Rgb32FImage, xs: &[f32], ys: &[f32], out: &mut [f32]) {
+    if !resample::cubic_row(img, xs, ys, out, tone_block::Build::best()) {
+        for ((x, y), px) in xs.iter().zip(ys).zip(px3_mut(out)) {
+            *px = cubic(img, *x, *y);
+        }
+    }
+}
+
 /// A part of the output to render, for 1:1 zoom: x, y, width, height in output pixels.
 pub type Window = [u32; 4];
 
