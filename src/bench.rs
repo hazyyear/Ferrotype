@@ -392,3 +392,6 @@ fn develop_on_cpu() {
     // SAFETY: set before any other thread reads the environment in this test.
     unsafe { std::env::set_var("FERROTYPE_GPU", "off") };
 }
+
+/// The parts `bench_all` leaves out (`bench_parts`).
+mod parts;
