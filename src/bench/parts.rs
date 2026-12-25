@@ -52,7 +52,7 @@ fn bench_parts() {
         }
         [f, twin]
     };
-    if on("small copy of a JPEG small copy of a 16-bit TIFF small copy of a PNG sharpness score of a JPEG burst details of a JPEG") {
+    if on("small copy of a JPEG small copy of a 16-bit TIFF small copy of a PNG sharpness score of a JPEG burst details of a JPEG floor: decode the JPEG, TIFF, PNG and nothing else") {
         let (jpg, tif, png) = (made("big.jpg"), made("big.tif"), made("big.png"));
         let turn = std::cell::Cell::new(0usize);
         let next = |pair: &[PathBuf; 2]| {
@@ -64,6 +64,11 @@ fn bench_parts() {
         b.case("small copy of a PNG (320 px)", || crate::load::load_quick_toned(&next(&png), 320).unwrap().0, px);
         b.case("sharpness score of a JPEG", || crate::sharp::score_file(&next(&jpg)).unwrap(), |v| vec![*v as f32]);
         b.case("burst details of a JPEG", || crate::bursts::info(&next(&jpg)).unwrap().hash, |v| vec![(*v & 0xFFFF) as f32, (*v >> 48) as f32]);
+        // What the decoders take on their own (one core each): no small copy, score or thumbnail of the same
+        // pixels can be had for less.
+        b.case("floor: decode the JPEG and nothing else", || image::open(next(&jpg)).unwrap().width(), |v| vec![*v as f32]);
+        b.case("floor: decode the TIFF and nothing else", || image::open(next(&tif)).unwrap().width(), |v| vec![*v as f32]);
+        b.case("floor: decode the PNG and nothing else", || image::open(next(&png)).unwrap().width(), |v| vec![*v as f32]);
     }
     b.case("small copy of a RAW (320 px)", || crate::load::load_quick_toned(&file, 320).unwrap().0, px);
     let thumb = crate::load::fit(&full, 320);
@@ -169,6 +174,8 @@ fn bench_parts() {
     // ---------- the other ways out ----------
     let done = develop::render(&full, &p0, 1.0);
     let o = crate::ExportOpts::default();
+    // The next cases start from a copy of the photo (they change it in place, or take it for their own).
+    b.case("floor: copy the whole photo in memory", || done.clone(), |i| vec![i.width() as f32]);
     for ext in ["png", "tif"] {
         let out = tmp.join(format!("out.{ext}"));
         b.case(&format!("write a {} file, whole photo", ext.to_uppercase()), || crate::save_output(done.clone(), &out, 92).unwrap(), |_| bytes(&out));

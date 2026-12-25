@@ -216,6 +216,19 @@ fn bench_screens() {
     app.select(&sc.ctx, files[1].clone());
     let t = sc.until(&mut app, 60.0, |a| a.photo.is_some() && !a.render_busy && a.tex.is_some());
     line("open a photo: until its picture shows", t, "");
+    // More photos, far from each other (so none is one read ahead for its neighbour), for an average.
+    let opens: usize = std::env::var("BENCH_OPENS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    if opens > 0 && files.len() > 40 {
+        let mut times = vec![];
+        for k in 0..opens {
+            app.select(&sc.ctx, files[(20 + k * 37) % files.len()].clone());
+            times.push(sc.until(&mut app, 60.0, |a| a.photo.is_some() && !a.loading && !a.render_busy && a.tex.is_some()));
+        }
+        let least = times.iter().copied().fold(f64::MAX, f64::min);
+        line("open a photo: others, far apart", times.iter().sum::<f64>() / opens as f64, &format!("(min {least:8.3})"));
+        app.select(&sc.ctx, files[1].clone());
+        sc.until(&mut app, 60.0, |a| a.photo.is_some() && !a.loading && !a.render_busy && a.tex.is_some());
+    }
     for (name, module) in [("Develop", Module::Develop), ("Negative", Module::Negative), ("Cull", Module::Cull), ("Scan", Module::Scan), ("Library", Module::Library)] {
         if !want(name) {
             continue;
