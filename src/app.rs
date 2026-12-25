@@ -9,6 +9,7 @@ mod develop_left;
 mod disk;
 mod film_view;
 mod history;
+mod lists;
 mod masks;
 mod menus;
 mod organise;
@@ -20,6 +21,8 @@ mod scanner_view;
 mod sections;
 mod settings;
 mod strip_boxes;
+#[cfg(test)]
+mod bench_ui;
 use canvas::{Zoom, drag_crop, marked, proofed, turn_between};
 use masks::{Draw, MaskUi};
 use organise_dialogs::{GeoDlg, ImportDlg};
@@ -410,7 +413,7 @@ pub struct App {
     shown_module: Module,
     /// Search details per photo (built in the background the first time a search is typed in a folder), the
     /// folder generation they belong to, and whether a build is running.
-    search: std::collections::HashMap<PathBuf, crate::library::Entry>,
+    search: lists::Counted<std::collections::HashMap<PathBuf, crate::library::Entry>>,
     search_gen: usize,
     search_busy: bool,
     /// Collections, the one open (shown instead of a folder), a new one being named (with its files), and the
@@ -449,7 +452,7 @@ pub struct App {
     /// Why the open frame could not be opened, shown in place of the photo.
     open_error: Option<String>,
     /// Edited / film scan / rating / flag of each photo with a sidecar. Read once per folder, not every frame.
-    meta: std::collections::HashMap<PathBuf, Meta>,
+    meta: lists::Counted<std::collections::HashMap<PathBuf, Meta>>,
     /// Only photos with this many stars or more (0 all). Rejects are hidden while it is on.
     lib_rating: usize,
     subdirs: Vec<PathBuf>,
@@ -462,9 +465,9 @@ pub struct App {
     /// Library: show bursts and duplicates as one thumbnail. `bursts` are the groups found for `bursts_key`
     /// (folder generation, photo count), `burst_open` the groups shown expanded (by their first photo).
     stack_bursts: bool,
-    bursts: Vec<Vec<PathBuf>>,
-    burst_of: std::collections::HashMap<PathBuf, usize>,
-    burst_open: std::collections::HashSet<PathBuf>,
+    bursts: lists::Counted<Vec<Vec<PathBuf>>>,
+    burst_of: lists::Counted<std::collections::HashMap<PathBuf, usize>>,
+    burst_open: lists::Counted<std::collections::HashSet<PathBuf>>,
     bursts_key: Option<(usize, usize)>,
     current: Option<PathBuf>,
     photo: Option<Photo>,
@@ -668,6 +671,8 @@ pub struct App {
     marks_hidden: bool,
     /// The Library's order, selection, info panel and undo (see `organise`).
     lib: organise::Lib,
+    /// What the Library shows and what is selected, kept from frame to frame (see `lists`).
+    lists: lists::Lists,
 }
 
 pub fn run(start: Option<PathBuf>) -> eframe::Result {
@@ -1011,7 +1016,7 @@ impl App {
         Self {
             module: Module::Library, shown_module: Module::Library, folder: None, files: vec![], thumbs: Default::default(), thumb_used: Default::default(), thumb_want: Default::default(), thumb_pending: Default::default(), thumb_asked: 0, thumb_ready: Default::default(), frame: 0, thumb_gen: Default::default(), load_gen: Default::default(), kept: Default::default(), ahead_of: None, stepped_back: false, looks_gen: 0, looks_busy: false, open_error: None, meta: Default::default(), lib_rating: 0,
             subdirs: vec![], tex_scale: 1.0, thumb_size: 190.0, lib_sel: None, lib_query: String::new(),
-            lib_filter: [true; 4], lib_status: 0, stack_bursts: false, bursts: vec![], burst_of: Default::default(), burst_open: Default::default(), bursts_key: None, current: None, photo: None, loading: false, params: Params::default(), prev_params: None,
+            lib_filter: [true; 4], lib_status: 0, stack_bursts: false, bursts: Default::default(), burst_of: Default::default(), burst_open: Default::default(), bursts_key: None, current: None, photo: None, loading: false, params: Params::default(), prev_params: None,
             rendered: None, caches: Default::default(), render_busy: false, photo_gen: 0, tex: None, before_tex: None, last_rgb: None, hover_rgb: None, bins: [[0.0; 128]; 3], scope: 0, scopes: Default::default(), scope_tex: None, scope_dirty: false, scope_tall: false, darkroom: 0, clip_view: false,
             history: vec![Params::default()], hist_pos: 0, copied: None, view: View::After, holding_before: false, picking_base: false, picking_greys: false,
             status: String::new(), presets, info_shot: None, builtin_presets, preset_tex: vec![], stock_query: String::new(), my_stocks: negative::custom_stocks(), my_stock_name: String::new(), proof: 0,
@@ -1031,6 +1036,7 @@ impl App {
             grade_zone: 0, sync_all: false,
             canvas_at: (Rect::NOTHING, Rect::NOTHING), canvas_fit: 1.0, wipe_grab: false, before_busy: false, clip_ends: [true; 2], clipped: [0.0; 2], crop_was: None, crop_keep: None, spot_over: None, marks_hidden: false,
             lib: Default::default(),
+            lists: Default::default(),
         }
     }
 
@@ -1554,10 +1560,10 @@ impl App {
                 },
                 Msg::Bursts(key, groups) => {
                     if self.bursts_key == Some(key) {
-                        self.burst_of = groups.iter().enumerate().flat_map(|(k, g)| g.iter().map(move |f| (f.clone(), k))).collect();
+                        *self.burst_of = groups.iter().enumerate().flat_map(|(k, g)| g.iter().map(move |f| (f.clone(), k))).collect();
                         let n: usize = groups.iter().map(|g| g.len() - 1).sum();
                         self.status = if groups.is_empty() { "No bursts or duplicates found".into() } else { format!("{} stack{}, {n} photo{} tucked away", groups.len(), if groups.len() == 1 { "" } else { "s" }, if n == 1 { "" } else { "s" }) };
-                        self.bursts = groups;
+                        *self.bursts = groups;
                     }
                 }
                 Msg::ChartFit(generation, name, fit) => {
@@ -3456,7 +3462,14 @@ impl App {
         frames
     }
 
+    /// The photos the Library shows (see `lists::Shown`, which callers that draw every frame use directly).
     fn lib_visible(&self) -> Vec<PathBuf> {
+        self.shown().files.clone()
+    }
+
+    /// The photos the Library shows, worked out from nothing: what `shown` is held against in the tests.
+    #[cfg(test)]
+    fn lib_visible_plain(&self) -> Vec<PathBuf> {
         let q = self.lib_query.to_lowercase();
         let mut v: Vec<PathBuf> = self.files.iter().filter(|f| {
             let real = load::copy_of(f).unwrap_or(f.to_path_buf());
@@ -3601,8 +3614,11 @@ impl App {
 
     fn library_grid(&mut self, ui: &mut Ui) {
         self.want_bursts(&ui.ctx().clone());
-        let visible = self.lib_visible();
-        self.keep_selection_shown(&visible);
+        // The list is kept from frame to frame (`lists`): only a change to the folder, the marks or the filters
+        // makes it again.
+        let shown = self.shown();
+        let visible: &[PathBuf] = &shown.files;
+        self.keep_selection_shown(&shown);
         let area = ui.max_rect();
         if visible.is_empty() {
             self.library_empty(ui);
@@ -3615,14 +3631,17 @@ impl App {
         let cols = ((ui.available_width() + gap) / (self.thumb_size + gap)).floor().max(1.0) as usize;
         let cell = (ui.available_width() - gap * (cols - 1) as f32) / cols as f32 - 0.5;
         let rows: Vec<&[PathBuf]> = visible.chunks(cols).collect();
-        self.grid_keys(&ui.ctx().clone(), &visible, cols);
+        self.grid_keys(&ui.ctx().clone(), &shown, cols);
         // Set out here, where `show_rows` reads it: with another gap inside, every row jumped 6 px as it scrolled by.
         ui.spacing_mut().item_spacing = vec2(gap, gap);
         let (row_h, pitch) = (cell / 1.5 + 26.0, cell / 1.5 + 26.0 + gap);
         let mut scroll = egui::ScrollArea::vertical().auto_shrink([false, false]);
-        if let Some(y) = self.grid_scroll(&visible, cols, pitch) {
+        if let Some(y) = self.grid_scroll(&shown, cols, pitch) {
             scroll = scroll.vertical_scroll_offset(y);
         }
+        // Asked once for all the frames drawn: nothing below changes the selection before the rows are done
+        // (the clicks are acted on after them).
+        let multi = self.multi_set();
         // Only the rows on screen are laid out, so folders of thousands of photos scroll smoothly.
         let drawn = scroll.show_rows(ui, row_h, rows.len(), |ui, range| {
             // The selection's outline is drawn just outside the thumbnail: the first row's was cut off at the top.
@@ -3694,7 +3713,10 @@ impl App {
                             if in_open {
                                 ui.painter().hline(r.x_range(), r.bottom() + 2.0, Stroke::new(2.0, TEXT2));
                             }
-                            let in_multi = self.lib_multi.contains(f);
+                            let in_multi = match &multi {
+                                Some(set) => set.contains(f),
+                                None => self.lib_multi.contains(f),
+                            };
                             let sel = self.lib_sel.as_ref() == Some(f) || in_multi;
                             // Among several selected, the one the panel on the right shows is inverted.
                             let main = in_multi && self.lib_sel.as_ref() == Some(f);
@@ -3726,14 +3748,14 @@ impl App {
         self.drop_hint(ui, area);
         if let Some(f) = select {
             // Ctrl/Cmd-click adds or removes one photo; Shift-click selects everything up to it.
-            self.click_photo(&visible, &f, cmd, shift);
+            self.click_photo(visible, &f, cmd, shift);
         }
         if let Some(f) = right {
             // The menu is for the frame under the pointer: it becomes the selection, unless it is part of it.
             if self.lib_multi.contains(&f) {
                 self.lib_sel = Some(f);
             } else {
-                self.click_photo(&visible, &f, false, false);
+                self.click_photo(visible, &f, false, false);
             }
         }
         if let Some(f) = open {

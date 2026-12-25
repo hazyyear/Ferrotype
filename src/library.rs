@@ -149,6 +149,15 @@ pub fn matches(e: &Entry, q: &str) -> bool {
     })
 }
 
+/// `matches` for one search and many photos: the search is read once, not once for each photo.
+pub fn matcher(q: &str) -> impl Fn(&Entry) -> bool {
+    let terms = parse(q);
+    move |e| terms.iter().all(|t| match t {
+        Term::Word(w, want) => e.text.contains(w.as_str()) == *want,
+        Term::Cmp(f, op, v, want) => compares(e, f, op, v).is_some_and(|m| m == *want),
+    })
+}
+
 /// Whether a comparison holds; None when the photo doesn't say, or the value isn't one.
 fn compares(e: &Entry, f: &str, op: &str, v: &str) -> Option<bool> {
     if f == "date" {

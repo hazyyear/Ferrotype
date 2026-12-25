@@ -506,7 +506,7 @@ impl App {
             Cmd::Recent(i) => self.lib.prefs.recent.get(i).map_or(String::new(), |d| d.file_name().map_or_else(|| d.display().to_string(), |n| n.to_string_lossy().to_string())),
             Cmd::ForgetRecent => "Clear this list".into(),
             Cmd::Import => "Import from a card…".into(),
-            Cmd::Print if self.browsing() => format!("Print {}…", frames(self.print_frames().len())),
+            Cmd::Print if self.browsing() => format!("Print {}…", frames(self.print_count())),
             Cmd::Print => "Print…".into(),
             Cmd::PrintAgain => "Print with last settings".into(),
             // Rejects aren't printed, so they aren't counted.
@@ -623,7 +623,7 @@ impl App {
         match c {
             Cmd::ForgetRecent => no(self.lib.prefs.recent.is_empty(), "No rolls opened yet"),
             Cmd::Import => no(self.import_busy, "An import is still running"),
-            Cmd::Print | Cmd::PrintAgain if browsing => no(self.files.is_empty(), FIRST).or_else(|| no(self.print_frames().is_empty(), "Every frame shown is a reject, and rejects aren't printed")),
+            Cmd::Print | Cmd::PrintAgain if browsing => no(self.files.is_empty(), FIRST).or_else(|| no(self.print_count() == 0, "Every frame shown is a reject, and rejects aren't printed")),
             Cmd::Print | Cmd::PrintAgain => no(self.photo.is_none(), "Open a frame first"),
             Cmd::PrintThese if browsing && !on.is_empty() => no(self.not_rejects(on) == 0, if on.len() > 1 { "Every one of these is a reject, and rejects aren't printed" } else { "This frame is a reject, and rejects aren't printed" }),
             Cmd::ContactSheet | Cmd::Gallery | Cmd::Geotag | Cmd::PickSharpest | Cmd::StackBursts => no(self.files.is_empty(), FIRST),
@@ -1047,7 +1047,7 @@ impl App {
             ui.spacing_mut().item_spacing.x = 10.0;
             // Every tab keeps the same slots (Print, Open roll, Import, search), so nothing moves when you switch.
             let browse = self.browsing();
-            let (label, can) = if browse { let n = self.print_frames().len(); (format!("Print {n}…"), n > 0) } else { ("Print…".into(), self.photo.is_some()) };
+            let (label, can) = if browse { let n = self.print_count(); (format!("Print {n}…"), n > 0) } else { ("Print…".into(), self.photo.is_some()) };
             let tip = if browse { "Print the selected frames, or every frame shown, to files (JPEG, TIFF or PNG). Rejects are left out" } else { "Print this frame to a file (JPEG, TIFF or PNG). It doesn't send anything to a printer" };
             let mut run = None;
             if primary(ui, &label, can).on_hover_text(format!("{tip} ({})", self.key_text(Cmd::Print, &[]))).on_disabled_hover_text(self.why(Cmd::Print, &[]).unwrap_or_default()).clicked() {
@@ -1141,7 +1141,7 @@ impl App {
     }
 
     fn reject_count(&self) -> usize {
-        self.meta.values().filter(|m| m.flag < 0).count()
+        self.counts().rejects
     }
 
     /// The collection shown, when it is one filled by hand.
