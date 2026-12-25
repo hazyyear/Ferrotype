@@ -1,6 +1,7 @@
 //! Culling: going through a roll one frame at a time, or two side by side, and marking what to keep.
 use super::canvas::{Eye, Gesture, Sheet, badge};
 use super::*;
+use super::lists::{Counted, Finder};
 use egui::{Key, Modifiers, PointerButton};
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -73,8 +74,10 @@ pub(super) struct CullState {
     pub frames: Arc<Vec<PathBuf>>,
     /// 0 all, 1 not rated or flagged yet, 2 picks, 3 rejects.
     only: usize,
+    /// Where the selected frame was last found in `frames`.
+    found: super::lists::Placed,
     /// Frames marked since the list was made. They stay in it, or the photo would vanish as you rate it.
-    touched: HashSet<PathBuf>,
+    touched: Counted<HashSet<PathBuf>>,
     /// Picked, rejected, rated without a flag, and neither; and frames the Library's filters hide.
     count: [usize; 4],
     hidden: usize,
@@ -106,7 +109,7 @@ pub(super) struct CullState {
     /// Frames that could not be read: shown as such, never retried every frame.
     pub failed: HashSet<PathBuf>,
     /// Sharpness scores (0–100) found so far, from culling or a background scan of the folder.
-    pub sharp: HashMap<PathBuf, u8>,
+    pub sharp: Counted<HashMap<PathBuf, u8>>,
     /// Frames being scored in the background, and frames that couldn't be.
     pub scoring: HashSet<PathBuf>,
     pub unscored: HashSet<PathBuf>,
@@ -119,6 +122,16 @@ pub(super) struct CullState {
     pub groups: Vec<Vec<PathBuf>>,
     /// The undo step of the last Pick the sharpest, while nothing has changed since: the panel then offers to undo it.
     pub burst_undo: Option<usize>,
+}
+
+/// The frames Cull goes through and how many are marked each way, as `cull_frames` works them out. Kept
+/// (`lists::Lists::culled`) while what the Library shows, the frames marked here and the list chosen stay as
+/// they are: it was worked out for every frame drawn, from every photo of the folder.
+pub(super) struct Listed {
+    frames: Arc<Vec<PathBuf>>,
+    count: [usize; 4],
+    hidden: usize,
+    found: Finder,
 }
 
 /// The soft-frame threshold until you set one.
@@ -279,6 +292,16 @@ impl App {
         (self.module == Module::Cull && self.cull.only > 0).then(|| self.cull.frames.to_vec())
     }
 
+    /// Where `f` is among the frames Cull goes through (`position`, with the place kept for the next frame drawn).
+    fn cull_place(&self, f: &Path) -> Option<usize> {
+        self.cull.found.place(self.cull_stamp(), &self.cull.frames, f)
+    }
+
+    /// `cull_listed` without a copy of the list.
+    pub(super) fn cull_list(&self) -> Option<&[PathBuf]> {
+        (self.module == Module::Cull && self.cull.only > 0).then(|| self.cull.frames.as_slice())
+    }
+
     /// Work out the frames Cull goes through and the one it is on, before its panel, strip and picture are drawn.
     fn cull_frames(&mut self) {
         let generation = self.thumb_gen.load(std::sync::atomic::Ordering::Relaxed);
@@ -301,12 +324,35 @@ impl App {
             });
         }
         self.cull.here = true;
-        let shown: HashSet<PathBuf> = self.lib_visible().into_iter().collect();
+        let shown = self.shown();
+        let listed = self.lists.culled.get((shown.stamp, self.cull.touched.stamp(), self.cull.only), || self.cull_listed_now(&shown));
+        // The selected frame left the list: go to the next one that is in it, not back to the first.
+        if self.lib_sel.as_ref().is_none_or(|s| listed.found.place(&listed.frames, s).is_none()) {
+            let here = self.lib_sel.as_ref().and_then(|s| super::lists::position(&self.files, s)).unwrap_or(0);
+            let set: HashSet<&PathBuf> = listed.frames.iter().collect();
+            self.lib_sel = self.files[here.min(self.files.len())..].iter().find(|f| set.contains(f)).or(listed.frames.last()).cloned();
+        }
+        let c = &mut self.cull;
+        (c.count, c.hidden) = (listed.count, listed.hidden);
+        // The same names are the same list already (`cull_listed_now`); a list of other names takes its place.
+        if !Arc::ptr_eq(&c.frames, &listed.frames) {
+            c.frames = listed.frames.clone();
+        }
+        self.cull_pair();
+    }
+
+    /// The frames Cull goes through, from every photo of the folder.
+    fn cull_listed_now(&self, shown: &super::lists::Shown) -> Listed {
+        // What the Library shows is some of `files`, in the same order: walked along with them, each photo is
+        // the next one shown or isn't shown. (A photo that isn't shown can't have the name of one that is.)
+        let mut next = shown.files.iter().peekable();
+        let any_touched = !self.cull.touched.is_empty();
         let (mut count, mut hidden) = ([0; 4], 0);
         let mut frames = vec![];
         for f in &self.files {
-            let touched = self.cull.touched.contains(f);
-            if !touched && !shown.contains(f) {
+            let is_shown = next.next_if(|g| g.as_os_str().as_encoded_bytes() == f.as_os_str().as_encoded_bytes()).is_some();
+            let touched = any_touched && self.cull.touched.contains(f);
+            if !touched && !is_shown {
                 hidden += 1;
                 continue;
             }
@@ -316,18 +362,9 @@ impl App {
                 frames.push(f.clone());
             }
         }
-        // The selected frame left the list: go to the next one that is in it, not back to the first.
-        if self.lib_sel.as_ref().is_none_or(|s| !frames.contains(s)) {
-            let here = self.lib_sel.as_ref().and_then(|s| self.files.iter().position(|f| f == s)).unwrap_or(0);
-            let listed: HashSet<&PathBuf> = frames.iter().collect();
-            self.lib_sel = self.files[here.min(self.files.len())..].iter().find(|f| listed.contains(f)).or(frames.last()).cloned();
-        }
-        let c = &mut self.cull;
-        (c.count, c.hidden) = (count, hidden);
-        if c.frames.as_slice() != frames.as_slice() {
-            c.frames = Arc::new(frames);
-        }
-        self.cull_pair();
+        // The list Cull has stays the one it has while the names are the same.
+        let frames = if self.cull.frames.as_slice() == frames.as_slice() { self.cull.frames.clone() } else { Arc::new(frames) };
+        Listed { frames, count, hidden, found: Finder::default() }
     }
 
     /// Keep the two frames being compared in step with the list and the selection.
@@ -647,14 +684,16 @@ impl App {
                 return Some(if rank == 1 { format!("Sharpest of {} in burst", scored.len()) } else { format!("{} of {} in burst", ordinal(rank), scored.len()) });
             }
         }
-        let scored: Vec<u8> = self.cull.frames.iter().filter_map(|x| self.cull.sharp.get(x).copied()).collect();
-        if scored.len() < 3 {
+        // How many frames have each score, kept while the frames and the scores stay as they are.
+        let scored = self.sharp_counts();
+        let count = |r: &[u32]| r.iter().map(|k| *k as usize).sum::<usize>();
+        let (n, below, above) = (count(&scored[..]), count(&scored[..v as usize]), count(&scored[v as usize + 1..]));
+        if n < 3 {
             return None;
         }
-        let (n, below) = (scored.len(), scored.iter().filter(|s| **s < v).count());
         // Frames are measured as they are reached.
         let of = if n == self.cull.frames.len() { format!("of the {n} shown") } else { format!("of {n} measured") };
-        Some(if below + 1 == n { format!("Sharpest {of}") } else if below == 0 { format!("{} {of}", if scored.iter().any(|s| *s > v) { "Softest" } else { "As sharp as the rest" }) } else { format!("Sharper than {}% {of}", below * 100 / (n - 1)) })
+        Some(if below + 1 == n { format!("Sharpest {of}") } else if below == 0 { format!("{} {of}", if above > 0 { "Softest" } else { "As sharp as the rest" }) } else { format!("Sharper than {}% {of}", below * 100 / (n - 1)) })
     }
 
     // ---------- the view ----------
@@ -861,7 +900,7 @@ impl App {
         } else {
             // One photo: its stars are in the panel, so here is how far through the roll you are.
             let frames = &self.cull.frames;
-            let i = frames.iter().position(|v| v == sel).unwrap_or(0);
+            let i = self.cull_place(sel).unwrap_or(0);
             let t = p.text(pos2(x, y), Align2::RIGHT_CENTER, format!("{} of {}", i + 1, frames.len()), FontId::monospace(11.5), TEXT2);
             x = t.left() - 14.0;
         }
@@ -1224,7 +1263,7 @@ impl App {
         ui.add_space(14.0);
         self.sharpness_block(ui);
         ui.label(RichText::new(hint).size(11.0).color(TEXT3));
-        let rejects = self.meta.values().filter(|m| m.flag < 0).count();
+        let rejects = self.counts().rejects;
         // Only offered when there is something to move. It moves files on disk, so it gets its own section
         // at the foot of the panel, away from the flag-only actions.
         if rejects > 0 {
@@ -1238,6 +1277,80 @@ impl App {
                 self.choose(menus::Cmd::MoveRejects);
             }
         }
+    }
+}
+
+/// The plain ways `cull_frames` and `sharp_rank` worked before their answers were kept, word for word, for the
+/// tests to hold the kept answers against.
+#[cfg(test)]
+impl App {
+    /// As if Cull had been opened on this roll already, with this list chosen and these frames marked since.
+    pub(super) fn cull_set(&mut self, only: usize, touched: &[PathBuf]) {
+        self.cull.roll = Some(self.thumb_gen.load(std::sync::atomic::Ordering::Relaxed));
+        self.cull.only = only;
+        if self.cull.touched.len() != touched.len() || touched.iter().any(|f| !self.cull.touched.contains(f)) {
+            *self.cull.touched = touched.iter().cloned().collect();
+        }
+    }
+
+    /// What `cull_frames` leaves: the counts, the hidden frames, the list and the frame selected.
+    pub(super) fn cull_frames_kept(&mut self) -> ([usize; 4], usize, Vec<PathBuf>, Option<PathBuf>) {
+        self.cull_frames();
+        (self.cull.count, self.cull.hidden, self.cull.frames.to_vec(), self.lib_sel.clone())
+    }
+
+    pub(super) fn cull_frames_plain(&self) -> ([usize; 4], usize, Vec<PathBuf>, Option<PathBuf>) {
+        let shown: HashSet<PathBuf> = self.lib_visible_plain().into_iter().collect();
+        let (mut count, mut hidden) = ([0; 4], 0);
+        let mut frames = vec![];
+        for f in &self.files {
+            let touched = self.cull.touched.contains(f);
+            if !touched && !shown.contains(f) {
+                hidden += 1;
+                continue;
+            }
+            let m = self.meta.get(f).copied().unwrap_or_default();
+            count[if m.flag > 0 { 0 } else if m.flag < 0 { 1 } else if m.rating > 0 { 2 } else { 3 }] += 1;
+            if touched || wanted(self.cull.only, m) {
+                frames.push(f.clone());
+            }
+        }
+        let mut sel = self.lib_sel.clone();
+        if self.lib_sel.as_ref().is_none_or(|s| !frames.contains(s)) {
+            let here = self.lib_sel.as_ref().and_then(|s| self.files.iter().position(|f| f == s)).unwrap_or(0);
+            let listed: HashSet<&PathBuf> = frames.iter().collect();
+            sel = self.files[here.min(self.files.len())..].iter().find(|f| listed.contains(f)).or(frames.last()).cloned();
+        }
+        (count, hidden, frames, sel)
+    }
+
+    pub(super) fn sharp_rank_kept(&self, f: &PathBuf) -> Option<String> {
+        self.sharp_rank(f)
+    }
+
+    pub(super) fn sharp_rank_plain(&self, f: &PathBuf) -> Option<String> {
+        let v = *self.cull.sharp.get(f)?;
+        let burst = self.burst_of.get(f).and_then(|k| self.bursts.get(*k)).or_else(|| self.cull.groups.iter().find(|g| g.contains(f)));
+        if let Some(g) = burst {
+            let scored: Vec<u8> = g.iter().filter_map(|x| self.cull.sharp.get(x).copied()).collect();
+            if scored.len() >= 2 {
+                let rank = scored.iter().filter(|s| **s > v).count() + 1;
+                return Some(if rank == 1 { format!("Sharpest of {} in burst", scored.len()) } else { format!("{} of {} in burst", ordinal(rank), scored.len()) });
+            }
+        }
+        let scored: Vec<u8> = self.cull.frames.iter().filter_map(|x| self.cull.sharp.get(x).copied()).collect();
+        if scored.len() < 3 {
+            return None;
+        }
+        let (n, below) = (scored.len(), scored.iter().filter(|s| **s < v).count());
+        // Frames are measured as they are reached.
+        let of = if n == self.cull.frames.len() { format!("of the {n} shown") } else { format!("of {n} measured") };
+        Some(if below + 1 == n { format!("Sharpest {of}") } else if below == 0 { format!("{} {of}", if scored.iter().any(|s| *s > v) { "Softest" } else { "As sharp as the rest" }) } else { format!("Sharper than {}% {of}", below * 100 / (n - 1)) })
+    }
+
+    /// The frame's place in Cull's list, as the strip's "3 of 40" has it.
+    pub(super) fn cull_place_kept(&self, f: &Path) -> Option<usize> {
+        self.cull_place(f)
     }
 }
 

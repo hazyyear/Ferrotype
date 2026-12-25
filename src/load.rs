@@ -48,14 +48,24 @@ pub const MAX_DECODE_BYTES: u64 = 6 << 30;
 
 /// Full-quality decode, linear light.
 pub fn load(path: &Path) -> Result<Rgb32FImage, String> {
+    load_fitted(path, None)
+}
+
+/// `load`, or with a size `fit(&load(path)?, size)`: the same picture, value for value, without holding the whole
+/// photo as floats on the way when the file is an ordinary 8- or 16-bit one (`small_rgb`).
+fn load_fitted(path: &Path, size: Option<u32>) -> Result<Rgb32FImage, String> {
     let real = copy_of(path);
     let path = real.as_deref().unwrap_or(path);
     if std::fs::metadata(path).map_err(unreadable)?.len() == 0 {
         return Err("the file is empty".into());
     }
     // Some decoders give up on a damaged file by panicking.
-    let img = crate::app::caught(|| if is_raw(path) { load_raw(path) } else { load_other(path, true) })?;
-    if img.is_empty() { Err(damaged("the picture has no size")) } else { Ok(img) }
+    let img = crate::app::caught(|| if is_raw(path) { load_raw(path) } else { load_other_fitted(path, true, size) })?;
+    if img.is_empty() {
+        return Err(damaged("the picture has no size"));
+    }
+    // (Small already where `load_other_fitted` could do it on the way: then this changes nothing.)
+    Ok(match size { Some(s) if img.width().max(img.height()) > s => fit(&img, s), _ => img })
 }
 
 fn unreadable(e: std::io::Error) -> String {
@@ -193,7 +203,9 @@ fn load_raw(path: &Path) -> Result<Rgb32FImage, String> {
     Ok(img.into_rgb32f())
 }
 
-fn load_other(path: &Path, linearize: bool) -> Result<Rgb32FImage, String> {
+/// A photo that isn't a RAW. With a size, an ordinary 8- or 16-bit file comes back made small already
+/// (`small_rgb`); the others at full size, as without one.
+fn load_other_fitted(path: &Path, linearize: bool, size: Option<u32>) -> Result<Rgb32FImage, String> {
     if crate::heif::is(path) {
         return crate::heif::load(path).map(|r| r.0).map_err(|e| if e.starts_with("Invalid input") { damaged(e) } else { e });
     }
@@ -218,7 +230,7 @@ fn load_other(path: &Path, linearize: bool) -> Result<Rgb32FImage, String> {
     // The usual case, an 8- or 16-bit sRGB file: straight from the integers to linear through a table, on every
     // core. The same values as converting to float and then linearizing (`linear_rgb` says why).
     if linearize && icc.is_none() && !crate::scanfile::is_linear(path)
-        && let Some(out) = linear_rgb(&img, true)
+        && let Some(out) = size.and_then(|s| small_rgb(&img, s)).or_else(|| linear_rgb(&img, true))
     {
         return Ok(out);
     }
@@ -504,7 +516,7 @@ fn quick_full(path: &Path, size: u32) -> Result<Rgb32FImage, String> {
     if let Some(img) = quick_cached(path, modified, size) {
         return Ok(img);
     }
-    let small = std::sync::Arc::new(fit(&load(path)?, size));
+    let small = std::sync::Arc::new(load_fitted(path, Some(size))?);
     *QUICK.lock().unwrap_or_else(|e| e.into_inner()) = Some((path.to_path_buf(), modified, size, small.clone()));
     Ok(std::sync::Arc::unwrap_or_clone(small))
 }
@@ -573,28 +585,108 @@ pub fn fit(img: &Rgb32FImage, size: u32) -> Rgb32FImage {
 /// Downscale with the same triangle filter as `image::imageops::resize(.., FilterType::Triangle)`, on every core
 /// (that one runs on one: a 12 MP RAW took about 200 ms to make its 1400 px preview).
 fn shrink(img: &Rgb32FImage, nw: u32, nh: u32) -> Rgb32FImage {
-    use rayon::prelude::*;
     let (w, h) = img.dimensions();
-    // For each output pixel along one axis: the first source pixel it reads and the weights from there.
-    let taps = |src: u32, dst: u32| -> Vec<(usize, Vec<f32>)> {
-        let ratio = src as f32 / dst as f32;
-        let sratio = ratio.max(1.0);
-        (0..dst).map(|o| {
-            let centre = (o as f32 + 0.5) * ratio;
-            let left = ((centre - sratio).floor().max(0.0) as usize).min(src as usize - 1);
-            let right = ((centre + sratio).ceil() as usize).clamp(left + 1, src as usize);
-            let ws: Vec<f32> = (left..right).map(|i| (1.0 - ((i as f32 - (centre - 0.5)) / sratio).abs()).max(0.0)).collect();
-            let sum: f32 = ws.iter().sum();
-            (left, ws.into_iter().map(|v| if sum > 0.0 { v / sum } else { 0.0 }).collect())
-        }).collect()
-    };
+    shrink_rows(w, h, nw, nh, &Floats(img.as_raw(), w as usize * 3))
+}
+
+/// The rows of a picture as floats, three to a pixel, for `shrink_rows`: either they are there already, or each
+/// is worked out when it is asked for, into `room` (as long as a row, one for each thread).
+trait Rows: Sync {
+    fn row<'s>(&'s self, y: usize, room: &'s mut [f32]) -> &'s [f32];
+}
+
+struct Floats<'a>(&'a [f32], usize);
+
+impl Rows for Floats<'_> {
+    fn row<'s>(&'s self, y: usize, _: &'s mut [f32]) -> &'s [f32] {
+        &self.0[y * self.1..][..self.1]
+    }
+}
+
+/// Rows of 8- or 16-bit values, `ch` to a pixel, each turned into a float by the table `t`.
+struct Looked<'a, T> {
+    src: &'a [T],
+    ch: usize,
+    row: usize,
+    t: &'a [f32],
+}
+
+impl<T: Copy + Into<u32> + Sync> Rows for Looked<'_, T> {
+    fn row<'s>(&'s self, y: usize, room: &'s mut [f32]) -> &'s [f32] {
+        let t = self.t;
+        for (o, s) in room.chunks_exact_mut(3).zip(self.src[y * self.row..][..self.row].chunks_exact(self.ch)) {
+            (o[0], o[1], o[2]) = (t[s[0].into() as usize], t[s[1].into() as usize], t[s[2].into() as usize]);
+        }
+        room
+    }
+}
+
+/// For each output pixel along one axis of a shrink: the first source pixel it reads and the weights from there.
+fn taps(src: u32, dst: u32) -> Vec<(usize, Vec<f32>)> {
+    let ratio = src as f32 / dst as f32;
+    let sratio = ratio.max(1.0);
+    (0..dst).map(|o| {
+        let centre = (o as f32 + 0.5) * ratio;
+        let left = ((centre - sratio).floor().max(0.0) as usize).min(src as usize - 1);
+        let right = ((centre + sratio).ceil() as usize).clamp(left + 1, src as usize);
+        let ws: Vec<f32> = (left..right).map(|i| (1.0 - ((i as f32 - (centre - 0.5)) / sratio).abs()).max(0.0)).collect();
+        let sum: f32 = ws.iter().sum();
+        (left, ws.into_iter().map(|v| if sum > 0.0 { v / sum } else { 0.0 }).collect())
+    }).collect()
+}
+
+/// `shrink` of a picture `w` × `h` whose rows `rows` hands out one at a time. So a row can be worked out when it
+/// is asked for, and the whole picture never has to exist as floats.
+fn shrink_rows(w: u32, h: u32, nw: u32, nh: u32, rows: &impl Rows) -> Rgb32FImage {
+    use rayon::prelude::*;
     let (tx, ty) = (taps(w, nw), taps(h, nh));
-    let (w, nw) = (w as usize, nw as usize);
-    let src = img.as_raw();
+    let nw = nw as usize;
     // Across first (each row on its own), then down (each output row from a few of those).
     let mut across = vec![0f32; nw * h as usize * 3];
-    across.par_chunks_mut(nw * 3).enumerate().for_each(|(y, row)| {
-        let line = &src[y * w * 3..][..w * 3];
+    across.par_chunks_mut(nw * 3).enumerate().for_each_init(|| vec![0f32; w as usize * 3], |room, (y, row)| {
+        let line = rows.row(y, room);
+        for (px, (left, ws)) in row.chunks_exact_mut(3).zip(&tx) {
+            // Red, green and blue together, with the value after them along for the ride (it is the next pixel's
+            // red, and is thrown away): four at a time is one step for the processor, three are three. The last
+            // pixel of a row has no value after it, so what reaches it goes one at a time.
+            let span = &line[left * 3..];
+            let mut acc = [0f32; 4];
+            if span.len() > ws.len() * 3 {
+                for (p, wt) in span.windows(4).step_by(3).zip(ws) {
+                    for c in 0..4 {
+                        acc[c] += p[c] * wt;
+                    }
+                }
+            } else {
+                for (p, wt) in span.chunks_exact(3).zip(ws) {
+                    for c in 0..3 {
+                        acc[c] += p[c] * wt;
+                    }
+                }
+            }
+            px.copy_from_slice(&acc[..3]);
+        }
+    });
+    let mut out = vec![0f32; nw * nh as usize * 3];
+    out.par_chunks_mut(nw * 3).zip(&ty).for_each(|(row, (top, ws))| {
+        for (k, wt) in ws.iter().enumerate() {
+            let line = &across[(top + k) * nw * 3..][..nw * 3];
+            row.iter_mut().zip(line).for_each(|(o, v)| *o += v * wt);
+        }
+    });
+    Rgb32FImage::from_raw(nw as u32, nh, out).expect("size matches")
+}
+
+/// `shrink_rows` as it was, with a pixel's three values added up one after the other: what the tests hold the new
+/// one to.
+#[cfg(test)]
+fn shrink_rows_plain(w: u32, h: u32, nw: u32, nh: u32, rows: &impl Rows) -> Rgb32FImage {
+    use rayon::prelude::*;
+    let (tx, ty) = (taps(w, nw), taps(h, nh));
+    let nw = nw as usize;
+    let mut across = vec![0f32; nw * h as usize * 3];
+    across.par_chunks_mut(nw * 3).enumerate().for_each_init(|| vec![0f32; w as usize * 3], |room, (y, row)| {
+        let line = rows.row(y, room);
         for (px, (left, ws)) in row.chunks_exact_mut(3).zip(&tx) {
             let mut acc = [0f32; 3];
             for (k, wt) in ws.iter().enumerate() {
@@ -612,6 +704,29 @@ fn shrink(img: &Rgb32FImage, nw: u32, nh: u32) -> Rgb32FImage {
         }
     });
     Rgb32FImage::from_raw(nw as u32, nh, out).expect("size matches")
+}
+
+/// `fit(&linear_rgb(img, true)?, size)` for a picture larger than `size`: the same values, with each row turned
+/// into floats only while it is being made narrower. A 12 MP JPEG was 144 MB of floats, written and read back,
+/// on the way to a thumbnail of 320 px. None for other layouts, and for a picture that is small enough as it is.
+fn small_rgb(img: &DynamicImage, size: u32) -> Option<Rgb32FImage> {
+    fn run<T: Copy + Into<u32> + Sync>(src: &[T], ch: usize, w: u32, h: u32, t: &[f32], size: u32) -> Rgb32FImage {
+        // The size `fit` gives.
+        let s = size as f32 / w.max(h) as f32;
+        let (nw, nh) = (((w as f32 * s) as u32).max(1), ((h as f32 * s) as u32).max(1));
+        shrink_rows(w, h, nw, nh, &Looked { src, ch, row: w as usize * ch, t })
+    }
+    let (w, h) = (img.width(), img.height());
+    if w.max(h) <= size {
+        return None;
+    }
+    match img {
+        DynamicImage::ImageRgb8(i) => Some(run(i.as_raw(), 3, w, h, &table8(true), size)),
+        DynamicImage::ImageRgba8(i) => Some(run(i.as_raw(), 4, w, h, &table8(true), size)),
+        DynamicImage::ImageRgb16(i) => Some(run(i.as_raw(), 3, w, h, table16(), size)),
+        DynamicImage::ImageRgba16(i) => Some(run(i.as_raw(), 4, w, h, table16(), size)),
+        _ => None,
+    }
 }
 
 /// `img.into_rgb32f()` then `linearize_srgb` for 8- and 16-bit RGB(A), in one step. Each integer k becomes the
@@ -884,6 +999,99 @@ mod tests {
         assert_eq!(a.as_raw(), b.as_raw());
         assert_eq!(load_quick(&dir.join("strip.png.copy3"), 120).unwrap().width(), 120);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_picture_is_made_narrower_to_the_values_it_got_one_at_a_time() {
+        let v = |x: u32, y: u32, c: u32| x.wrapping_mul(2654435761).wrapping_add(y.wrapping_mul(40503)).wrapping_add(c * 977) >> 7;
+        let bits = |i: &Rgb32FImage| i.as_raw().iter().map(|v| v.to_bits()).collect::<Vec<u32>>();
+        let mut differ = 0;
+        // Wide and narrow, down to one pixel either way, shrunk a little and a lot, and not at all.
+        for (w, h) in [(997u32, 61u32), (64, 64), (33, 101), (2, 90), (91, 3), (1, 1), (5, 5)] {
+            for (nw, nh) in [(w, h), ((w / 2).max(1), (h / 2).max(1)), ((w / 7).max(1), (h / 3).max(1)), (1, 1), (w, 1), (1, h), ((w * 3 / 4).max(1), h)] {
+                // Floats with values below 0 and above 1, zeros of both signs.
+                let floats: Vec<f32> = (0..w * h * 3).map(|i| match v(i % (w * 3), i / (w * 3), 5) % 9 { 0 => 0.0, 1 => -0.0, k => (v(i, k, 1) % 4096) as f32 / 2048.0 - 0.4 }).collect();
+                let rows = Floats(&floats, w as usize * 3);
+                let (new, old) = (shrink_rows(w, h, nw, nh, &rows), shrink_rows_plain(w, h, nw, nh, &rows));
+                assert!(bits(&new) == bits(&old), "floats {w}x{h} to {nw}x{nh}");
+                differ += new.as_raw().windows(2).filter(|p| p[0] != p[1]).count();
+                // 8 and 16 bits, with and without a fourth value to a pixel.
+                for ch in [3usize, 4] {
+                    let bytes: Vec<u8> = (0..w * h * ch as u32).map(|i| v(i, 3, ch as u32) as u8).collect();
+                    let rows = Looked { src: &bytes[..], ch, row: w as usize * ch, t: &table8(true) };
+                    assert!(bits(&shrink_rows(w, h, nw, nh, &rows)) == bits(&shrink_rows_plain(w, h, nw, nh, &rows)), "8 bits, {ch} to a pixel, {w}x{h} to {nw}x{nh}");
+                    let words: Vec<u16> = (0..w * h * ch as u32).map(|i| v(i, 9, ch as u32) as u16).collect();
+                    let rows = Looked { src: &words[..], ch, row: w as usize * ch, t: table16() };
+                    assert!(bits(&shrink_rows(w, h, nw, nh, &rows)) == bits(&shrink_rows_plain(w, h, nw, nh, &rows)), "16 bits, {ch} to a pixel, {w}x{h} to {nw}x{nh}");
+                }
+            }
+        }
+        assert!(differ > 10_000);
+    }
+
+    #[test]
+    fn a_small_copy_made_on_the_way_is_the_one_made_from_the_whole_photo() {
+        // Values spread over the whole range of each kind, in sizes with and without a remainder.
+        let v = |x: u32, y: u32, c: u32| x.wrapping_mul(2654435761).wrapping_add(y.wrapping_mul(40503)).wrapping_add(c * 977) >> 7;
+        let mut checked = 0;
+        for (w, h) in [(997u32, 613u32), (640, 480), (333, 1001), (2, 900), (901, 3), (64, 64)] {
+            let kinds = [
+                DynamicImage::ImageRgb8(image::RgbImage::from_fn(w, h, |x, y| image::Rgb([0, 1, 2].map(|c| v(x, y, c) as u8)))),
+                DynamicImage::ImageRgba8(image::RgbaImage::from_fn(w, h, |x, y| image::Rgba([0, 1, 2, 3].map(|c| v(x, y, c) as u8)))),
+                DynamicImage::ImageRgb16(image::ImageBuffer::from_fn(w, h, |x, y| image::Rgb([0, 1, 2].map(|c| v(x, y, c) as u16)))),
+                DynamicImage::ImageRgba16(image::ImageBuffer::from_fn(w, h, |x, y| image::Rgba([0, 1, 2, 3].map(|c| v(x, y, c) as u16)))),
+            ];
+            for img in &kinds {
+                let whole = linear_rgb(img, true).unwrap();
+                for size in [1u32, 2, 3, 63, 64, 96, 320, 612, 996, 1000, 1001, 4000] {
+                    let plain = fit(&whole, size);
+                    match small_rgb(img, size) {
+                        Some(small) => {
+                            assert_eq!(small.dimensions(), plain.dimensions(), "{w}x{h} to {size}");
+                            assert!(small.as_raw().iter().zip(plain.as_raw()).all(|(a, b)| a.to_bits() == b.to_bits()), "{w}x{h} to {size}");
+                            checked += 1;
+                        }
+                        // Small enough as it is: nothing to do on the way, and `fit` leaves it alone too.
+                        None => assert!(w.max(h) <= size && plain.as_raw() == whole.as_raw()),
+                    }
+                }
+            }
+            // A layout it doesn't know is left to the plain way.
+            assert!(small_rgb(&DynamicImage::ImageLuma8(image::GrayImage::new(w, h)), 1).is_none());
+        }
+        assert!(checked > 150);
+    }
+
+    #[test]
+    fn a_small_copy_of_a_file_is_the_one_made_from_the_whole_photo() {
+        let dir = std::env::temp_dir().join(format!("ferrotype-small-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = image::RgbImage::from_fn(701, 467, |x, y| image::Rgb([(x * 5 % 256) as u8, (y * 3 % 256) as u8, ((x * y) % 251) as u8]));
+        let deep = image::ImageBuffer::<image::Rgb<u16>, _>::from_fn(467, 701, |x, y| image::Rgb([(x * 131 % 65536) as u16, (y * 97 % 65536) as u16, ((x * y * 7) % 65521) as u16]));
+        let files = [dir.join("a.jpg"), dir.join("a.png"), dir.join("a.tif"), dir.join("deep.png"), dir.join("deep.tif")];
+        for f in &files[..3] {
+            img.save(f).unwrap();
+        }
+        for f in &files[3..] {
+            deep.save(f).unwrap();
+        }
+        for f in &files {
+            let whole = load(f).unwrap();
+            for size in [96, 320, 700, 701, 2000] {
+                // Not `quick_full`: that would hand back the last one it made, for a size as large.
+                let small = load_fitted(f, Some(size)).unwrap();
+                let plain = fit(&whole, size);
+                assert_eq!(small.dimensions(), plain.dimensions(), "{} at {size}", f.display());
+                assert!(small.as_raw().iter().zip(plain.as_raw()).all(|(a, b)| a.to_bits() == b.to_bits()), "{} at {size}", f.display());
+            }
+            assert_eq!(load_fitted(f, None).unwrap().as_raw(), whole.as_raw());
+        }
+        // An empty file and a missing one say the same as before.
+        let empty = dir.join("empty.jpg");
+        std::fs::write(&empty, b"").unwrap();
+        assert_eq!(load_fitted(&empty, Some(320)).err(), load(&empty).err());
+        assert_eq!(load_fitted(&dir.join("none.jpg"), Some(320)).err(), load(&dir.join("none.jpg")).err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

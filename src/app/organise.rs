@@ -3,6 +3,7 @@
 use super::*;
 use crate::library::{Prefs, Rolls, Sort};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::atomic::Ordering::Relaxed;
 
 /// Above this many photos selected, the info panel goes by what was read with the thumbnails.
@@ -78,7 +79,13 @@ struct Grid {
 /// they differ), whether they differ, and the keywords with how many of the photos have each.
 #[derive(Default)]
 struct Info {
-    files: Vec<PathBuf>,
+    /// Shared, not copied: the panel hands them on for every frame it draws.
+    files: Rc<Vec<PathBuf>>,
+    /// A number of its own for this list of photos (`lists::stamp`).
+    list: u64,
+    /// The selection `files` was read from: the photo the panel shows and the stamp of those selected with it.
+    /// While both stay as they were, so do `files`.
+    from: Option<(PathBuf, u64)>,
     was: [String; 2],
     mixed: [bool; 2],
     keywords: Vec<(String, usize)>,
@@ -146,11 +153,36 @@ pub(super) enum LibMsg {
 pub(super) struct ThumbQueue {
     order: std::collections::VecDeque<PathBuf>,
     left: HashSet<PathBuf>,
+    /// How many more pictures the window has room to hold (`THUMB_KEEP`). None: every one is wanted.
+    room: Option<usize>,
 }
 
 impl ThumbQueue {
     pub(super) fn new(files: Vec<PathBuf>) -> Self {
-        ThumbQueue { left: files.iter().cloned().collect(), order: files.into() }
+        ThumbQueue { left: files.iter().cloned().collect(), order: files.into(), room: None }
+    }
+
+    /// For a whole folder: the window holds `room` more pictures, and drops the rest as they arrive unless they
+    /// are on screen. So the rest needn't be read from the cache at all.
+    pub(super) fn with_room(files: Vec<PathBuf>, room: usize) -> Self {
+        ThumbQueue { room: Some(room), ..ThumbQueue::new(files) }
+    }
+
+    /// `next`, and whether the window will want the picture: it is on screen, or there is room for it.
+    pub(super) fn next_wanted(&mut self, first: &[PathBuf]) -> Option<(PathBuf, bool)> {
+        if let Some(f) = first.iter().find(|f| self.left.contains(*f)) {
+            return self.left.take(f).map(|f| (f, true));
+        }
+        let f = self.next(first)?;
+        let wanted = match &mut self.room {
+            None => true,
+            Some(0) => false,
+            Some(n) => {
+                *n -= 1;
+                true
+            }
+        };
+        Some((f, wanted))
     }
 
     pub(super) fn next(&mut self, first: &[PathBuf]) -> Option<PathBuf> {
@@ -505,29 +537,33 @@ impl App {
 
     /// The selection follows what the filters show: a photo that left the grid (rated out of the filter, say)
     /// hands over to the one that took its place, so a rating never goes to a photo out of sight.
-    pub(super) fn keep_selection_shown(&mut self, shown: &[PathBuf]) {
+    pub(super) fn keep_selection_shown(&mut self, list: &super::lists::Shown) {
+        let shown = &list.files;
         self.lib.grid.shown = shown.len();
         // Ratings and search details still being read hide photos for a moment only.
         if self.search_busy || self.previews_left() > 0 {
             return;
         }
-        match self.lib_sel.as_ref().and_then(|s| shown.iter().position(|f| f == s)) {
+        match self.lib_sel.as_ref().and_then(|s| list.place(s)) {
             Some(i) => self.lib.grid.index = i,
             None => self.lib_sel = shown.get(self.lib.grid.index.min(shown.len().saturating_sub(1))).cloned(),
         }
-        if !self.lib_multi.is_empty() {
+        // Held against the list when either changed: with nothing changed, nothing would be taken out again.
+        if !self.lib_multi.is_empty() && self.multi_to_hold(list) {
             let set: HashSet<&PathBuf> = shown.iter().collect();
             self.lib_multi.retain(|f| set.contains(f));
             if self.lib_multi.len() < 2 || self.lib_sel.as_ref().is_none_or(|s| !self.lib_multi.contains(s)) {
                 self.lib_multi.clear();
             }
+            self.multi_held(list);
         }
     }
 
     /// Up, down, Home, End and Page Up and Down in the grid, Shift to select on the way, Esc back to one.
     /// (Left and right are the Next and Previous frame shortcuts.)
-    pub(super) fn grid_keys(&mut self, ctx: &egui::Context, shown: &[PathBuf], cols: usize) {
+    pub(super) fn grid_keys(&mut self, ctx: &egui::Context, list: &super::lists::Shown, cols: usize) {
         use egui::Key;
+        let shown = &list.files;
         if shown.is_empty() || self.lib.typing != [false; 2] || ctx.egui_wants_keyboard_input() || ctx.memory(|m| m.top_modal_layer().is_some()) || egui::Popup::is_any_open(ctx) {
             return;
         }
@@ -539,7 +575,7 @@ impl App {
             _ => None,
         }).collect());
         for (key, m) in keys {
-            let at = self.lib_sel.as_ref().and_then(|s| shown.iter().position(|f| f == s)).unwrap_or(0) as isize;
+            let at = self.lib_sel.as_ref().and_then(|s| list.place(s)).unwrap_or(0) as isize;
             let to = match key {
                 _ if m.command || m.alt => continue,
                 // Down from the row above a short last row goes to its last photo.
@@ -571,8 +607,8 @@ impl App {
 
     /// Where to scroll the grid to this frame, when it has to move: to keep the selected photo in view after the
     /// keys (or another tab) moved it, or to keep the same photos on screen when the thumbnails change size.
-    pub(super) fn grid_scroll(&mut self, shown: &[PathBuf], cols: usize, pitch: f32) -> Option<f32> {
-        let sel = self.lib_sel.as_ref().and_then(|s| shown.iter().position(|f| f == s));
+    pub(super) fn grid_scroll(&mut self, shown: &super::lists::Shown, cols: usize, pitch: f32) -> Option<f32> {
+        let sel = self.lib_sel.as_ref().and_then(|s| shown.place(s));
         let g = &mut self.lib.grid;
         if g.height <= 0.0 {
             return None; // not shown yet
@@ -719,7 +755,9 @@ impl App {
             }
         };
         self.current.iter_mut().chain(&mut self.lib_sel).chain(&mut self.lib.anchor).for_each(follow);
-        self.lib_multi.iter_mut().chain(&mut self.files).chain(&mut self.lib.info.files).for_each(follow);
+        self.lib.info.from = None;
+        self.lib.info.list = super::lists::stamp();
+        self.lib_multi.iter_mut().chain(&mut self.files).chain(Rc::make_mut(&mut self.lib.info.files)).for_each(follow);
         self.names_moved(moved);
         // The roll notes on disk now use the new frame names: read them again.
         self.roll_dir = None;
@@ -794,8 +832,14 @@ impl App {
 
     /// Read what the panel shows for the selected photos, when the selection or what is saved has changed.
     fn load_info(&mut self) {
+        // The same selection gives the same photos: nothing to work out, or to hold against what the panel has.
+        let from = self.lib_sel.clone().map(|s| (s, self.multi_stamp()));
+        let same = |a: &(PathBuf, u64), b: &(PathBuf, u64)| a.1 == b.1 && a.0.as_os_str().as_encoded_bytes() == b.0.as_os_str().as_encoded_bytes();
+        if !self.lib.info.stale && matches!((&from, &self.lib.info.from), (Some(a), Some(b)) if same(a, b)) {
+            return;
+        }
         let files = self.selected_files();
-        let new = self.lib.info.files != files;
+        let new = *self.lib.info.files != files;
         if new {
             self.flush_info();
         } else if !self.lib.info.stale {
@@ -821,7 +865,7 @@ impl App {
             self.info_text.2 = caption.clone();
         }
         self.info_text.0 = files.first().cloned();
-        self.lib.info = Info { files, was: [title.trim().into(), caption.trim().into()], mixed: [a, b], keywords: merge_keywords(&all), stale: false };
+        self.lib.info = Info { files: Rc::new(files), list: super::lists::stamp(), from, was: [title.trim().into(), caption.trim().into()], mixed: [a, b], keywords: merge_keywords(&all), stale: false };
     }
 
     pub(super) fn library_info(&mut self, ui: &mut Ui) {
@@ -883,10 +927,9 @@ impl App {
 
     /// Rating, flag and label of the selected photos, also on the keyboard: 0 to 5, P pick, X reject, U clear.
     fn rating_rows(&mut self, ui: &mut Ui, files: &[PathBuf]) {
-        let marks: Vec<Meta> = files.iter().map(|f| self.meta.get(f).copied().unwrap_or_default()).collect();
-        let m = marks[0];
-        let same = |get: fn(&Meta) -> i16| marks.iter().all(|x| get(x) == get(&m));
-        let (stars, flag, label) = (same(|m| m.rating as i16).then_some(m.rating), same(|m| m.flag as i16).then_some(m.flag), same(|m| m.label as i16).then_some(m.label));
+        // Kept while these photos and their marks stay as they are: with a whole roll selected, every frame drawn
+        // asked for each photo's marks.
+        let super::lists::Marked { stars, flag, label } = self.marks_of(self.lib.info.list, files);
         let head = |ui: &mut Ui, name: &str, detail: Option<&str>| {
             let t = match detail { Some(d) => format!("{name} · {d}"), None => name.to_string() };
             ui.label(RichText::new(t).size(12.0).color(TEXT2));
@@ -1202,15 +1245,15 @@ impl App {
         });
         ui.spacing_mut().item_spacing.y = 2.0;
         // One status at a time; click the chosen one again to show everything.
-        let count = |f: fn(&Meta) -> bool| self.meta.values().filter(|m| f(m)).count();
-        let marked = count(|m| m.flag != 0 || m.rating > 0);
+        // Counted when a mark changes, not for every frame drawn.
+        let count = self.counts();
         for (k, name, n) in [
             (0, "Any status", self.files.len()),
-            (4, "Picks", count(|m| m.flag > 0)),
-            (3, "Rejects", count(|m| m.flag < 0)),
-            (5, "No rating or flag", self.files.len().saturating_sub(marked)),
-            (1, "Edited", count(|m| m.edited)),
-            (2, "Film scans", count(|m| m.neg)),
+            (4, "Picks", count.picks),
+            (3, "Rejects", count.rejects),
+            (5, "No rating or flag", self.files.len().saturating_sub(count.marked)),
+            (1, "Edited", count.edited),
+            (2, "Film scans", count.scans),
         ] {
             if folder_row(ui, name, &n.to_string(), 0.0, self.lib_status == k).clicked() {
                 self.lib_status = if self.lib_status == k { 0 } else { k };
@@ -1545,5 +1588,26 @@ mod tests {
         let rated = Params { rating: 5, flag: 1, label: 2, keywords: vec!["x".into()], caption: "c".into(), ..base.clone() };
         assert_eq!(key(Some(rated)), key(None));
         assert_ne!(key(Some(Params { exposure: 1.0, ..base })), key(None));
+    }
+
+    #[test]
+    fn the_queue_wants_what_is_on_screen_and_as_many_more_as_there_is_room_for() {
+        let files: Vec<PathBuf> = (0..10).map(|i| PathBuf::from(format!("{i}.jpg"))).collect();
+        let on_screen = [files[7].clone()];
+        let order: Vec<PathBuf> = [7, 0, 1, 2, 3, 4, 5, 6, 8, 9].iter().map(|i| files[*i].clone()).collect();
+        // No room said: every picture is wanted, the one on screen first and the rest in the folder's order.
+        let mut q = ThumbQueue::new(files.clone());
+        let got: Vec<(PathBuf, bool)> = std::iter::from_fn(|| q.next_wanted(&on_screen)).collect();
+        assert_eq!(got, order.iter().map(|f| (f.clone(), true)).collect::<Vec<_>>());
+        // Room for three: the one on screen, the next three, and no more. Every photo is still handed out, once.
+        let mut q = ThumbQueue::with_room(files.clone(), 3);
+        let got: Vec<(PathBuf, bool)> = std::iter::from_fn(|| q.next_wanted(&on_screen)).collect();
+        assert_eq!(got.iter().map(|g| g.0.clone()).collect::<Vec<_>>(), order);
+        assert_eq!(got.iter().map(|g| g.1).collect::<Vec<_>>(), [true, true, true, true, false, false, false, false, false, false]);
+        // No room at all: nothing is wanted but what comes on screen, whenever it does.
+        let mut q = ThumbQueue::with_room(files.clone(), 0);
+        assert_eq!(q.next_wanted(&[]), Some((files[0].clone(), false)));
+        assert_eq!(q.next_wanted(&[files[5].clone()]), Some((files[5].clone(), true)));
+        assert_eq!(q.next_wanted(&[files[5].clone()]), Some((files[1].clone(), false)));
     }
 }

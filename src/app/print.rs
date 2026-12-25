@@ -462,7 +462,7 @@ impl App {
     pub(super) fn open_print(&mut self) {
         if matches!(self.module, Module::Library | Module::Cull) {
             self.export_sel.clear();
-            if !self.print_frames().is_empty() {
+            if self.print_count() > 0 {
                 self.export_dialog = Some(true);
             }
         } else if self.photo.is_some() {
@@ -481,7 +481,7 @@ impl App {
             return;
         }
         self.export_sel.clear();
-        let any = if all { !self.print_frames().is_empty() } else { self.photo.is_some() };
+        let any = if all { self.print_count() > 0 } else { self.photo.is_some() };
         if any && let Some(place) = self.print_place() {
             self.start_print(ctx, all, place);
         }
