@@ -94,8 +94,16 @@ pub fn catmull_rom(img: &Rgb32FImage, nw: u32, nh: u32) -> Rgb32FImage {
         let (top, ws) = rows.of(y);
         for (i, k) in ws.iter().enumerate() {
             let from = &src[(top + i) * w * 3..(top + i + 1) * w * 3];
-            for (o, v) in out.iter_mut().zip(from) {
-                *o += *v * *k;
+            if i == 0 {
+                // The sum starts from 0. Written without a look at what is there: fresh memory that is read
+                // before it is written is paid for twice.
+                for (o, v) in out.iter_mut().zip(from) {
+                    *o = 0.0 + *v * *k;
+                }
+            } else {
+                for (o, v) in out.iter_mut().zip(from) {
+                    *o += *v * *k;
+                }
             }
         }
     });

@@ -35,6 +35,8 @@ pub fn plan(files: &[PathBuf], pattern: &str, roll: &str) -> Vec<(PathBuf, PathB
     // Each folder is listed once: listing it again for every photo made big rolls (and network folders) slow.
     // With it go the stems of the photos in it that stay.
     let mut listings: std::collections::HashMap<PathBuf, (Named, HashSet<String>)> = Default::default();
+    // For a folder and a name: the first of its numbers not yet known to be given out.
+    let mut used_up: std::collections::HashMap<(PathBuf, String), usize> = Default::default();
     for (n, (dir, stem, members)) in groups.iter().enumerate() {
         let first = &members[0];
         let (p, shot) = &read[n];
@@ -47,8 +49,17 @@ pub fn plan(files: &[PathBuf], pattern: &str, roll: &str) -> Vec<(PathBuf, PathB
             let staying = all.all.iter().filter(|(_, f)| crate::load::is_supported(f) && !moving.contains(f)).filter_map(|(_, f)| Some(f.file_stem()?.to_string_lossy().into_owned())).collect();
             (all, staying)
         });
-        let mut new_stem = base.clone();
-        for k in 2.. {
+        // The name itself, then -2, -3 and so on. Those given out already in this plan clash for every photo, so
+        // each photo starts after the ones this name is known to have used up: a pattern that gives a whole roll
+        // one name asked every earlier number again for every photo.
+        let stem_at = |k: usize| if k == 1 { base.clone() } else { format!("{base}-{k}") };
+        let from = used_up.entry((dir.clone(), base.clone())).or_insert(1usize);
+        while taken.contains(&dir.join(stem_at(*from))) {
+            *from += 1;
+        }
+        let mut k = *from;
+        let mut new_stem = stem_at(k);
+        loop {
             let clash = taken.contains(&dir.join(&new_stem))
                 || members.iter().any(|m| {
                     let t = dir.join(with_stem(m, &new_stem));
@@ -58,7 +69,8 @@ pub fn plan(files: &[PathBuf], pattern: &str, roll: &str) -> Vec<(PathBuf, PathB
             if !clash {
                 break;
             }
-            new_stem = format!("{base}-{k}");
+            k += 1;
+            new_stem = stem_at(k);
         }
         taken.insert(dir.join(&new_stem));
         if new_stem == *stem {

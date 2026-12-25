@@ -383,14 +383,22 @@ fn gauss(v: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
     // What a sum starts from.
     let nothing: f32 = std::iter::empty::<f32>().sum();
     use rayon::prelude::*;
-    let mut across = vec![nothing; w * h];
+    // (Each sum's first step is written without a look at what is there: fresh memory that is read before it is
+    // written is paid for twice.)
+    let mut across = vec![0f32; w * h];
     across.par_chunks_mut(w.max(1)).zip(v.par_chunks(w.max(1))).for_each(|(out, src)| {
         // Away from the ends no place is past an edge.
         if w > 2 * r {
             let inner = w - 2 * r;
             for (j, kv) in k.iter().enumerate() {
-                for (o, s) in out[r..r + inner].iter_mut().zip(&src[j..j + inner]) {
-                    *o += *s * *kv;
+                if j == 0 {
+                    for (o, s) in out[r..r + inner].iter_mut().zip(&src[j..j + inner]) {
+                        *o = nothing + *s * *kv;
+                    }
+                } else {
+                    for (o, s) in out[r..r + inner].iter_mut().zip(&src[j..j + inner]) {
+                        *o += *s * *kv;
+                    }
                 }
             }
         }
@@ -402,12 +410,18 @@ fn gauss(v: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
             out[x] = t;
         }
     });
-    let mut out = vec![nothing; w * h];
+    let mut out = vec![0f32; w * h];
     out.par_chunks_mut(w.max(1)).enumerate().for_each(|(y, out)| {
         for (j, kv) in k.iter().enumerate() {
             let from = (y + j).saturating_sub(r).min(h - 1) * w;
-            for (o, s) in out.iter_mut().zip(&across[from..from + w]) {
-                *o += *s * *kv;
+            if j == 0 {
+                for (o, s) in out.iter_mut().zip(&across[from..from + w]) {
+                    *o = nothing + *s * *kv;
+                }
+            } else {
+                for (o, s) in out.iter_mut().zip(&across[from..from + w]) {
+                    *o += *s * *kv;
+                }
             }
         }
     });
