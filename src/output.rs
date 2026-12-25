@@ -5,6 +5,7 @@ use crate::lens::Shot;
 use image::Rgb32FImage;
 use std::path::Path;
 
+mod png_rows;
 mod scale;
 
 /// Paper sizes in inches (short side, long side).
@@ -774,6 +775,40 @@ pub fn write_png(img: &image::RgbImage, path: &Path, e: &Embed) -> Result<(), St
         enc.add_itxt_chunk("XML:com.adobe.xmp".into(), e.xmp.clone()).map_err(|e| e.to_string())?;
     }
     let mut w = enc.write_header().map_err(|e| e.to_string())?;
+    // The picture's rows as the crate's own `write_image_data` filters them, compressed on every core
+    // (`png_rows`): the same pixels for a reader, other bytes in the file.
+    let data = png_rows::idat(img.as_raw(), img.width() as usize)?;
+    for part in data.chunks(i32::MAX as usize) {
+        w.write_chunk(png::chunk::IDAT, part).map_err(|e| e.to_string())?;
+    }
+    w.finish().map_err(|e| e.to_string())
+}
+
+/// `write_png` as it was, the picture filtered and compressed by the `png` crate as one stream on one core: what
+/// the tests hold the new one to.
+#[cfg(test)]
+fn write_png_plain(img: &image::RgbImage, path: &Path, e: &Embed) -> Result<(), String> {
+    let f = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    let mut info = png::Info::with_size(img.width(), img.height());
+    info.color_type = png::ColorType::Rgb;
+    info.bit_depth = png::BitDepth::Eight;
+    if e.icc.is_empty() {
+        info.srgb = Some(png::SrgbRenderingIntent::Perceptual);
+    } else {
+        info.icc_profile = Some(std::borrow::Cow::Owned(e.icc.clone()));
+    }
+    if !e.exif.is_empty() {
+        info.exif_metadata = Some(std::borrow::Cow::Owned(e.exif.clone()));
+    }
+    if let Some(dpi) = e.dpi {
+        let ppm = (dpi as f32 / 0.0254).round() as u32;
+        info.pixel_dims = Some(png::PixelDimensions { xppu: ppm, yppu: ppm, unit: png::Unit::Meter });
+    }
+    let mut enc = png::Encoder::with_info(std::io::BufWriter::new(f), info).map_err(|e| e.to_string())?;
+    if !e.xmp.is_empty() {
+        enc.add_itxt_chunk("XML:com.adobe.xmp".into(), e.xmp.clone()).map_err(|e| e.to_string())?;
+    }
+    let mut w = enc.write_header().map_err(|e| e.to_string())?;
     w.write_image_data(img.as_raw()).map_err(|e| e.to_string())?;
     w.finish().map_err(|e| e.to_string())
 }
@@ -1021,5 +1056,61 @@ mod tests {
         let lit = m.pixels().filter(|p| p.0[0] > 0.3).count();
         assert!(lit > 50);
         assert!(m.get_pixel(10, 10).0[0] == 0.0); // only the bottom-right corner
+    }
+
+    /// A PNG file's parts in order: each one's four-letter name and what it holds.
+    fn png_parts(file: &[u8]) -> Vec<(String, Vec<u8>)> {
+        assert_eq!(&file[..8], &[0x89, b'P', b'N', b'G', 13, 10, 26, 10]);
+        let (mut at, mut parts) = (8, vec![]);
+        while at < file.len() {
+            let n = u32::from_be_bytes(file[at..at + 4].try_into().unwrap()) as usize;
+            parts.push((String::from_utf8_lossy(&file[at + 4..at + 8]).to_string(), file[at + 8..at + 8 + n].to_vec()));
+            at += 12 + n;
+        }
+        assert_eq!(at, file.len());
+        parts
+    }
+
+    #[test]
+    fn a_png_made_on_every_core_is_the_same_file_but_for_how_its_picture_is_packed() {
+        use std::io::Read;
+        let dir = std::env::temp_dir().join(format!("ferro-png-rows-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shot = Shot { model: "Leica M6".into(), iso: 400.0, ..Default::default() };
+        let full = Embed { exif: exif_tiff(&shot, "Roll 3"), xmp: xmp_packet(&shot, "Roll 3", &["film".into()]), icc: vec![], dpi: Some(300) };
+        let profiled = Embed { exif: vec![], xmp: String::new(), icc: (0..600u32).map(|i| (i * 7 % 251) as u8).collect(), dpi: None };
+        let bare = Embed { exif: vec![], xmp: String::new(), icc: vec![], dpi: None };
+        let mut r = rng(11);
+        // The last is large enough to be packed in more than one piece.
+        for (k, (w, h)) in [(1, 1), (8, 6), (3, 50), (257, 19), (640, 480), (1300, 900)].into_iter().enumerate() {
+            let noisy = k % 2 == 0;
+            let img = image::RgbImage::from_fn(w, h, |x, y| {
+                let n = if noisy { (r() * 256.0) as u32 } else { (r() * 4.0) as u32 };
+                image::Rgb([(x / 3 + n) as u8, (y / 2 + n) as u8, ((x + y) / 5 + n) as u8])
+            });
+            for (e, name) in [(&full, "full"), (&profiled, "profiled"), (&bare, "bare")] {
+                let (new, old) = (dir.join("new.png"), dir.join("old.png"));
+                write_png(&img, &new, e).unwrap();
+                write_png_plain(&img, &old, e).unwrap();
+                let (new_file, old_file) = (std::fs::read(&new).unwrap(), std::fs::read(&old).unwrap());
+                let (new_parts, old_parts) = (png_parts(&new_file), png_parts(&old_file));
+                // Every part but the picture is the same, in the same place.
+                let around = |parts: &[(String, Vec<u8>)]| parts.iter().map(|(n, d)| (n.clone(), if n == "IDAT" { vec![] } else { d.clone() })).collect::<Vec<_>>();
+                assert_eq!(around(&new_parts), around(&old_parts), "{w} x {h}, {name}");
+                // The picture unpacks to the same rows, and its check at the end holds.
+                let rows = |parts: &[(String, Vec<u8>)]| {
+                    let packed: Vec<u8> = parts.iter().filter(|p| p.0 == "IDAT").flat_map(|p| p.1.clone()).collect();
+                    let mut out = vec![];
+                    flate2::read::ZlibDecoder::new(&packed[..]).read_to_end(&mut out).unwrap();
+                    out
+                };
+                assert_eq!(rows(&new_parts), rows(&old_parts), "{w} x {h}, {name}");
+                // And a reader gets the picture that was written.
+                assert_eq!(image::open(&new).unwrap().to_rgb8(), img, "{w} x {h}, {name}");
+                // No larger than a hundredth more: a piece starts with nothing before it to look back at.
+                assert!(new_file.len() <= old_file.len() + old_file.len() / 100 + 64, "{w} x {h}, {name}: {} against {}", new_file.len(), old_file.len());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
