@@ -10,30 +10,41 @@ const LOG: &str = ".ferrotype-renames.json";
 pub fn plan(files: &[PathBuf], pattern: &str, roll: &str) -> Vec<(PathBuf, PathBuf)> {
     // Group by folder + stem so RAW+JPEG pairs get the same new name; virtual copies travel with their photo.
     let mut groups: Vec<(PathBuf, String, Vec<PathBuf>)> = vec![];
+    // Where each folder + stem is among them: looking through the groups for every photo compared each photo of
+    // a big roll with every other.
+    let mut group_at: std::collections::HashMap<(PathBuf, String), usize> = Default::default();
     for f in files.iter().filter(|f| crate::load::copy_of(f).is_none()) {
         let (dir, stem) = (f.parent().unwrap_or(Path::new("")).to_path_buf(), f.file_stem().unwrap_or_default().to_string_lossy().to_string());
-        match groups.iter_mut().find(|g| g.0 == dir && g.1 == stem) {
-            Some(g) => g.2.push(f.clone()),
-            None => groups.push((dir, stem, vec![f.clone()])),
+        match group_at.get(&(dir.clone(), stem.clone())) {
+            Some(g) => groups[*g].2.push(f.clone()),
+            None => {
+                group_at.insert((dir.clone(), stem.clone()), groups.len());
+                groups.push((dir, stem, vec![f.clone()]));
+            }
         }
     }
+    // What each new name is made from is read from the photos side by side: most of the time went there, one
+    // photo after the other.
+    let read: Vec<(crate::develop::Params, crate::lens::Shot)> = {
+        use rayon::prelude::*;
+        groups.par_iter().map(|g| (crate::params_for(&g.2[0]), crate::lens::shot(&g.2[0]).unwrap_or_default())).collect()
+    };
     let mut taken: HashSet<PathBuf> = HashSet::new();
     let moving: HashSet<PathBuf> = groups.iter().flat_map(|g| g.2.iter().cloned()).collect();
     let mut out = vec![];
     // Each folder is listed once: listing it again for every photo made big rolls (and network folders) slow.
     // With it go the stems of the photos in it that stay.
-    let mut listings: std::collections::HashMap<PathBuf, (Listing, HashSet<String>)> = Default::default();
+    let mut listings: std::collections::HashMap<PathBuf, (Named, HashSet<String>)> = Default::default();
     for (n, (dir, stem, members)) in groups.iter().enumerate() {
         let first = &members[0];
-        let p = crate::params_for(first);
-        let shot = crate::lens::shot(first).unwrap_or_default();
-        let base = crate::output::file_name(pattern, first, n + 1, roll, &p, &shot);
+        let (p, shot) = &read[n];
+        let base = crate::output::file_name(pattern, first, n + 1, roll, p, shot);
         // A free stem: no member's new name may clash with a file that stays, or with another new name. Two photos that
         // only differ in their ending may not get the same stem either: they would pass for a RAW+JPEG pair, and
         // two RAWs would share one Lightroom XMP file.
         let (listing, staying) = listings.entry(dir.clone()).or_insert_with(|| {
-            let all = list(dir);
-            let staying = all.iter().filter(|(_, f)| crate::load::is_supported(f) && !moving.contains(f)).filter_map(|(_, f)| Some(f.file_stem()?.to_string_lossy().into_owned())).collect();
+            let all = Named::new(list(dir));
+            let staying = all.all.iter().filter(|(_, f)| crate::load::is_supported(f) && !moving.contains(f)).filter_map(|(_, f)| Some(f.file_stem()?.to_string_lossy().into_owned())).collect();
             (all, staying)
         });
         let mut new_stem = base.clone();
@@ -76,12 +87,38 @@ fn list(dir: &Path) -> Listing {
     std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| (e.file_name().to_string_lossy().to_string(), e.path())).collect()
 }
 
+/// A folder's listing, and its places in the order of their names: what begins with a photo's name lies together
+/// there, so it is found without going through the whole folder for every photo.
+struct Named {
+    all: Listing,
+    by_name: Vec<usize>,
+}
+
+impl Named {
+    fn new(all: Listing) -> Self {
+        let mut by_name: Vec<usize> = (0..all.len()).collect();
+        by_name.sort_unstable_by(|a, b| all[*a].0.cmp(&all[*b].0).then(a.cmp(b)));
+        Named { all, by_name }
+    }
+
+    /// The places of the names that begin with `prefix`, in the folder's own order.
+    fn beginning(&self, prefix: &str) -> Vec<usize> {
+        let first = self.by_name.partition_point(|i| self.all[*i].0.as_str() < prefix);
+        let mut places: Vec<usize> = self.by_name[first..].iter().copied().take_while(|i| self.all[*i].0.starts_with(prefix)).collect();
+        places.sort_unstable();
+        places
+    }
+}
+
 /// What is named after the whole file name of photo `a` (its sidecar, a damaged one, virtual copies), and where each
 /// goes when the photo becomes `b`.
-fn companions(listing: &Listing, a: &Path, b: &Path) -> Vec<(PathBuf, PathBuf)> {
+fn companions(listing: &Named, a: &Path, b: &Path) -> Vec<(PathBuf, PathBuf)> {
     let prefix = format!("{}.", a.file_name().unwrap_or_default().to_string_lossy());
     let new = b.file_name().unwrap_or_default().to_string_lossy();
-    let named: Vec<(&str, &PathBuf)> = listing.iter().filter_map(|(n, path)| Some((n.strip_prefix(&prefix)?, path))).collect();
+    let named: Vec<(&str, &PathBuf)> = listing.beginning(&prefix).into_iter().filter_map(|i| {
+        let (n, path) = &listing.all[i];
+        Some((n.strip_prefix(&prefix)?, path))
+    }).collect();
     // `IMG_1.NEF.jpg` beside `IMG_1.NEF` is a photo of its own, with companions of its own.
     let photos: Vec<&str> = named.iter().map(|n| n.0).filter(|n| crate::load::is_supported(Path::new(&format!("{prefix}{n}")))).collect();
     let another = |n: &str| photos.iter().any(|p| n.strip_prefix(p).is_some_and(|rest| rest.is_empty() || rest.starts_with('.')));
@@ -92,11 +129,11 @@ fn companions(listing: &Listing, a: &Path, b: &Path) -> Vec<(PathBuf, PathBuf)> 
 /// preview, or since the rename that is being undone. Left behind, it would be lost to the photo.
 fn complete(plan: &[(PathBuf, PathBuf)]) -> Vec<(PathBuf, PathBuf)> {
     let mut have: HashSet<PathBuf> = plan.iter().map(|(a, _)| a.clone()).collect();
-    let mut listings: std::collections::HashMap<PathBuf, Listing> = Default::default();
+    let mut listings: std::collections::HashMap<PathBuf, Named> = Default::default();
     let mut out = plan.to_vec();
     for (a, b) in plan.iter().filter(|(a, _)| crate::load::is_supported(a)) {
         let dir = a.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        let mut more = companions(listings.entry(dir.to_path_buf()).or_insert_with(|| list(dir)), a, b);
+        let mut more = companions(listings.entry(dir.to_path_buf()).or_insert_with(|| Named::new(list(dir))), a, b);
         let xmp = crate::xmp_path(a);
         if !xmp.as_os_str().is_empty() && xmp.exists() {
             more.push((xmp, b.with_extension("xmp")));
@@ -304,6 +341,124 @@ pub fn undo(dir: &Path) -> Result<Vec<(PathBuf, PathBuf)>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `plan` and `companions` as they were, with every photo looked for among all the groups and all the folder's
+    /// names, and read one after the other.
+    fn plan_plain(files: &[PathBuf], pattern: &str, roll: &str) -> Vec<(PathBuf, PathBuf)> {
+        let mut groups: Vec<(PathBuf, String, Vec<PathBuf>)> = vec![];
+        for f in files.iter().filter(|f| crate::load::copy_of(f).is_none()) {
+            let (dir, stem) = (f.parent().unwrap_or(Path::new("")).to_path_buf(), f.file_stem().unwrap_or_default().to_string_lossy().to_string());
+            match groups.iter_mut().find(|g| g.0 == dir && g.1 == stem) {
+                Some(g) => g.2.push(f.clone()),
+                None => groups.push((dir, stem, vec![f.clone()])),
+            }
+        }
+        let mut taken: HashSet<PathBuf> = HashSet::new();
+        let moving: HashSet<PathBuf> = groups.iter().flat_map(|g| g.2.iter().cloned()).collect();
+        let mut out = vec![];
+        let mut listings: std::collections::HashMap<PathBuf, (Listing, HashSet<String>)> = Default::default();
+        for (n, (dir, stem, members)) in groups.iter().enumerate() {
+            let first = &members[0];
+            let p = crate::params_for(first);
+            let shot = crate::lens::shot(first).unwrap_or_default();
+            let base = crate::output::file_name(pattern, first, n + 1, roll, &p, &shot);
+            let (listing, staying) = listings.entry(dir.clone()).or_insert_with(|| {
+                let all = list(dir);
+                let staying = all.iter().filter(|(_, f)| crate::load::is_supported(f) && !moving.contains(f)).filter_map(|(_, f)| Some(f.file_stem()?.to_string_lossy().into_owned())).collect();
+                (all, staying)
+            });
+            let mut new_stem = base.clone();
+            for k in 2.. {
+                let clash = taken.contains(&dir.join(&new_stem))
+                    || members.iter().any(|m| {
+                        let t = dir.join(with_stem(m, &new_stem));
+                        t.exists() && !moving.contains(&t)
+                    })
+                    || (new_stem != *stem && staying.contains(&new_stem));
+                if !clash {
+                    break;
+                }
+                new_stem = format!("{base}-{k}");
+            }
+            taken.insert(dir.join(&new_stem));
+            if new_stem == *stem {
+                continue;
+            }
+            let mut xmp_done = false;
+            for m in members {
+                let to = dir.join(with_stem(m, &new_stem));
+                out.push((m.clone(), to.clone()));
+                out.extend(companions_plain(listing, m, &to));
+                let xmp = crate::xmp_path(m);
+                if !xmp_done && !xmp.as_os_str().is_empty() && xmp.exists() {
+                    out.push((xmp, dir.join(format!("{new_stem}.xmp"))));
+                    xmp_done = true;
+                }
+            }
+        }
+        out
+    }
+
+    fn companions_plain(listing: &Listing, a: &Path, b: &Path) -> Vec<(PathBuf, PathBuf)> {
+        let prefix = format!("{}.", a.file_name().unwrap_or_default().to_string_lossy());
+        let new = b.file_name().unwrap_or_default().to_string_lossy();
+        let named: Vec<(&str, &PathBuf)> = listing.iter().filter_map(|(n, path)| Some((n.strip_prefix(&prefix)?, path))).collect();
+        let photos: Vec<&str> = named.iter().map(|n| n.0).filter(|n| crate::load::is_supported(Path::new(&format!("{prefix}{n}")))).collect();
+        let another = |n: &str| photos.iter().any(|p| n.strip_prefix(p).is_some_and(|rest| rest.is_empty() || rest.starts_with('.')));
+        named.iter().filter(|(n, _)| !another(n)).map(|(n, path)| (path.to_path_buf(), b.with_file_name(format!("{new}.{n}")))).collect()
+    }
+
+    #[test]
+    fn new_names_are_planned_as_they_were_before() {
+        let top = std::env::temp_dir().join(format!("ferrotype-rename-plan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&top);
+        let mut r = {
+            let mut s = 0x9E37_79B9_7F4A_7C15u64;
+            move |n: usize| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                (s % n as u64) as usize
+            }
+        };
+        let stems = ["A", "a", "A.1", "IMG_1", "IMG_10", "IMG_1.NEF", "roll-001", "roll-002", "roll-002-2", "b c", "é", "A-"];
+        let ends = ["NEF", "JPG", "jpg", "tif", "NEF.ferrotype.json", "JPG.ferrotype.json", "NEF.copy2.ferrotype.json", "NEF.copy.ferrotype.json", "xmp", "NEF.jpg", "NEF.jpg.ferrotype.json", "NEF.ferrotype.json.bad", "txt", "NEF.xmp"];
+        let mut moved = 0;
+        for round in 0..40 {
+            let dirs = [top.join(format!("{round}")), top.join(format!("{round}")).join("more")];
+            std::fs::create_dir_all(&dirs[1]).unwrap();
+            for _ in 0..10 + r(40) {
+                let f = dirs[r(2)].join(format!("{}.{}", stems[r(stems.len())], ends[r(ends.len())]));
+                // A sidecar with a rating in it now and then, so `{rating}` has something to say.
+                let text = if f.to_string_lossy().ends_with(".NEF.ferrotype.json") && r(2) == 0 { format!("{{\"rating\":{}}}", r(6)) } else { "x".into() };
+                std::fs::write(f, text).unwrap();
+            }
+            // The photos chosen: some of what is there, in an order of their own, now and then one twice, one that
+            // is not there, a virtual copy.
+            let mut there: Vec<PathBuf> = dirs.iter().flat_map(|d| list(d)).map(|l| l.1).filter(|f| crate::load::is_supported(f)).collect();
+            there.sort();
+            let mut files: Vec<PathBuf> = (0..there.len() + 2).filter_map(|_| there.get(r(there.len().max(1))).cloned()).collect();
+            files.push(dirs[0].join("gone.NEF"));
+            if let Some(f) = files.first().cloned() {
+                files.push(PathBuf::from(format!("{}.copy2", f.display())));
+            }
+            for (pattern, roll) in [("roll-{n}", ""), ("{name}", ""), ("{roll}-{n}", "Lisbon"), ("A", ""), ("{name}_{iso}{stock}{date}", ""), ("IMG_1", "")] {
+                let (new, old) = (plan(&files, pattern, roll), plan_plain(&files, pattern, roll));
+                assert_eq!(new, old, "round {round}, {pattern}");
+                moved += new.len();
+            }
+            // And every name's companions, in a folder of many.
+            for d in &dirs {
+                let (plain, named) = (list(d), Named::new(list(d)));
+                for (_, a) in &plain {
+                    let b = a.with_file_name("new.NEF");
+                    assert_eq!(companions(&named, a, &b), companions_plain(&plain, a, &b), "{}", a.display());
+                }
+            }
+        }
+        assert!(moved > 2000, "{moved}");
+        std::fs::remove_dir_all(&top).unwrap();
+    }
 
     #[test]
     fn rename_moves_sidecars_keeps_pairs_and_undoes() {

@@ -340,9 +340,55 @@ pub fn find(shot: &Shot) -> Option<&'static Lens> {
 }
 
 /// Lens and exposure details for a photo: rawler for RAW files, the EXIF block for everything else.
+///
+/// Read from the file once, and kept for as long as the file is the size it was and was last changed when it
+/// was (the rule the thumbnails on disk go by): a roll's new names, its search and its sort asked every photo
+/// again each time. Nothing is kept of a file changed in the last moments, whose next change might carry the
+/// same time (`SETTLED`), or of one that can't be read.
 pub fn shot(path: &Path) -> Option<Shot> {
     let real = crate::load::copy_of(path);
     let path = real.as_deref().unwrap_or(path);
+    let state = crate::app::stamp(path);
+    if let Some(state) = state
+        && let Some(kept) = KEPT.read().ok().and_then(|k| k.get(path).filter(|k| k.0 == state).map(|k| k.1.clone()))
+    {
+        return Some(kept);
+    }
+    #[cfg(test)]
+    READS.with(|r| r.set(r.get() + 1));
+    let read = shot_now(path)?;
+    if let Some(state) = state
+        && state.0.is_some_and(|changed| std::time::SystemTime::now().duration_since(changed).is_ok_and(|age| age > SETTLED))
+        && crate::app::stamp(path) == Some(state)
+        && let Ok(mut k) = KEPT.write()
+    {
+        if k.len() >= KEPT_MOST {
+            k.clear();
+        }
+        k.insert(path.to_path_buf(), (state, read.clone()));
+    }
+    Some(read)
+}
+
+/// The details read so far, each with the state of the file (its size and when it was last changed) they were
+/// read from.
+static KEPT: std::sync::RwLock<std::collections::BTreeMap<std::path::PathBuf, (crate::app::Stamp, Shot)>> = std::sync::RwLock::new(std::collections::BTreeMap::new());
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread read a file for its details.
+    static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Past this many photos the kept details start over, so a long day of big folders doesn't hold them all.
+const KEPT_MOST: usize = 200_000;
+
+/// How long a file has to have been left alone before its details are kept. File systems write times down to
+/// 2 seconds at the coarsest (memory cards), so a change made after this much time shows in the time.
+const SETTLED: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// `shot`, read from the file.
+fn shot_now(path: &Path) -> Option<Shot> {
     if crate::load::is_raw(path) {
         let src = crate::load::raw_source(path).ok()?;
         let read = || rawler::get_decoder(&src).ok()?.raw_metadata(&src, &rawler::decoders::RawDecodeParams::default()).ok();
@@ -454,6 +500,83 @@ pub fn detect(path: &Path) -> Option<(String, f32, f32, f32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn details_are_read_once_from_a_file_left_alone_and_again_from_one_that_changed() {
+        let dir = std::env::temp_dir().join(format!("ferrotype-shot-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let photo = |model: &str, iso: f32| {
+            let shot = Shot { make: "Nikon".into(), model: model.into(), iso, ..Default::default() };
+            let mut jpeg = vec![];
+            let px = image::RgbImage::from_pixel(8, 8, image::Rgb([90, 120, 150]));
+            image::codecs::jpeg::JpegEncoder::new(&mut jpeg).encode_image(&px).unwrap();
+            // The EXIF block goes right after the start-of-image marker.
+            let mut out = jpeg[..2].to_vec();
+            out.extend(crate::output::exif_segment(&shot, ""));
+            out.extend(&jpeg[2..]);
+            out
+        };
+        let reads = || READS.with(|r| r.get());
+        let long_ago = |secs: u64| std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
+        let set = |f: &Path, bytes: &[u8], changed: std::time::SystemTime| {
+            std::fs::write(f, bytes).unwrap();
+            std::fs::File::options().append(true).open(f).unwrap().set_modified(changed).unwrap();
+        };
+        let (z6, z7) = (photo("Z 6", 400.0), photo("Z 7", 800.0));
+        assert_eq!(z6.len(), z7.len(), "the two stand in for a file rewritten to the same size");
+        let f = dir.join("a.jpg");
+
+        // Left alone for a minute: read once, however often asked.
+        let then = long_ago(60);
+        set(&f, &z6, then);
+        let before = reads();
+        let first = shot(&f).unwrap();
+        assert_eq!((first.model.as_str(), first.iso), ("Z 6", 400.0));
+        for _ in 0..5 {
+            assert_eq!(shot(&f).unwrap(), first);
+        }
+        assert_eq!(reads() - before, 1);
+        // A virtual copy is its photo.
+        assert_eq!(shot(Path::new(&format!("{}.copy2", f.display()))).unwrap(), first);
+        assert_eq!(reads() - before, 1);
+
+        // Changed at another time (same size): read again, and the new details are the ones given from then on.
+        set(&f, &z7, long_ago(30));
+        assert_eq!(shot(&f).unwrap().model, "Z 7");
+        assert_eq!(shot(&f).unwrap().iso, 800.0);
+        assert_eq!(reads() - before, 2);
+        // Another size at the same time: read again.
+        let mut longer = z6.clone();
+        longer.extend([0u8; 16]);
+        set(&f, &longer, long_ago(30));
+        assert_eq!(shot(&f).unwrap().model, "Z 6");
+        assert_eq!(reads() - before, 3);
+
+        // Changed just now: its next change could carry the same time, so nothing is kept and each ask reads.
+        let g = dir.join("b.jpg");
+        std::fs::write(&g, &z6).unwrap();
+        let before = reads();
+        assert_eq!(shot(&g).unwrap().model, "Z 6");
+        std::fs::write(&g, &z7).unwrap();
+        assert_eq!(shot(&g).unwrap().model, "Z 7");
+        assert_eq!(reads() - before, 2);
+        // A time still to come (a camera's clock set wrong) is not trusted either.
+        set(&g, &z6, std::time::SystemTime::now() + std::time::Duration::from_secs(3600));
+        assert_eq!(shot(&g).unwrap().model, "Z 6");
+        assert_eq!(shot(&g).unwrap().model, "Z 6");
+        assert_eq!(reads() - before, 4);
+
+        // What can't be read is asked again, and what is gone gives nothing though it was kept.
+        let bad = dir.join("c.jpg");
+        set(&bad, b"not a photo", then);
+        let before = reads();
+        assert!(shot(&bad).is_none() && shot(&bad).is_none());
+        assert_eq!(reads() - before, 2);
+        std::fs::remove_file(&f).unwrap();
+        assert!(shot(&f).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn raw_gps_becomes_a_location() {

@@ -236,16 +236,27 @@ pub fn natural(a: &str, b: &str) -> Ordering {
     if a == b {
         return Ordering::Equal;
     }
+    natural_low(&low(a), &low(b)).then_with(|| a.cmp(b))
+}
+
+/// A name's letters in lower case, as `natural` compares them.
+fn low(s: &str) -> Vec<char> {
+    s.chars().flat_map(char::to_lowercase).collect()
+}
+
+/// `natural` for two names that differ, given in lower case (`low`), up to its last resort (the names as they
+/// are written). Sorting a folder asks this a few hundred thousand times: the lower case is made once per name
+/// there, not twice per question.
+fn natural_low(x: &[char], y: &[char]) -> Ordering {
     let digits = |s: &[char]| s.iter().take_while(|c| c.is_ascii_digit()).count();
-    let (x, y): (Vec<char>, Vec<char>) = (a.chars().flat_map(char::to_lowercase).collect(), b.chars().flat_map(char::to_lowercase).collect());
     let (mut i, mut j) = (0, 0);
     while i < x.len() && j < y.len() {
         let (n, m) = (digits(&x[i..]), digits(&y[j..]));
         let o = if n > 0 && m > 0 {
-            let bare = |s: &[char]| s[s.iter().take_while(|c| **c == '0').count()..].to_vec();
-            let (p, q) = (bare(&x[i..i + n]), bare(&y[j..j + m]));
+            let bare = |s: &'_ [char]| -> usize { s.iter().take_while(|c| **c == '0').count() };
+            let (p, q) = (&x[i..i + n][bare(&x[i..i + n])..], &y[j..j + m][bare(&y[j..j + m])..]);
             (i, j) = (i + n, j + m);
-            p.len().cmp(&q.len()).then(p.cmp(&q))
+            p.len().cmp(&q.len()).then(p.cmp(q))
         } else {
             (i, j) = (i + 1, j + 1);
             x[i - 1].cmp(&y[j - 1])
@@ -254,7 +265,7 @@ pub fn natural(a: &str, b: &str) -> Ordering {
             return o;
         }
     }
-    (x.len() - i).cmp(&(y.len() - j)).then_with(|| a.cmp(b))
+    (x.len() - i).cmp(&(y.len() - j))
 }
 
 /// Put photos in order. `vals` holds what each is ordered by (`Rolls::sort_value`; not used for Name): photos
@@ -263,21 +274,41 @@ pub fn natural(a: &str, b: &str) -> Ordering {
 pub fn order(files: &mut Vec<PathBuf>, sort: Sort, reversed: bool, vals: &std::collections::HashMap<PathBuf, i64>) {
     struct Key {
         val: Option<i64>,
-        dir: String,
+        /// The folder, as a place in `dirs`: most photos share one.
+        dir: usize,
         name: String,
+        name_low: Vec<char>,
         copy: u64,
     }
     let text = |s: &std::ffi::OsStr| s.to_string_lossy().to_string();
+    // Each folder once, with its lower case.
+    let mut dirs: Vec<(String, Vec<char>)> = vec![];
+    let mut dir_at: std::collections::HashMap<String, usize> = Default::default();
     let mut keyed: Vec<(Key, PathBuf)> = std::mem::take(files).into_iter().map(|p| {
         let real = crate::load::copy_of(&p);
         let copy = if real.is_some() { p.extension().and_then(|e| e.to_str()?.strip_prefix("copy")?.parse().ok()).unwrap_or(1) } else { 0 };
         let real = real.as_deref().unwrap_or(&p);
-        let k = Key { val: vals.get(&p).copied(), dir: text(real.parent().unwrap_or(Path::new("")).as_os_str()), name: text(real.file_name().unwrap_or_default()), copy };
+        let dir = text(real.parent().unwrap_or(Path::new("")).as_os_str());
+        let dir = match dir_at.get(&dir) {
+            Some(at) => *at,
+            None => {
+                dirs.push((dir.clone(), low(&dir)));
+                dir_at.insert(dir, dirs.len() - 1);
+                dirs.len() - 1
+            }
+        };
+        let name = text(real.file_name().unwrap_or_default());
+        let k = Key { val: vals.get(&p).copied(), dir, name_low: low(&name), name, copy };
         (k, p)
     }).collect();
+    // `natural` of two folders, then of two names, with the lower case of each made once (above).
+    let natural_kept = |a: &str, x: &[char], b: &str, y: &[char]| if a == b { Ordering::Equal } else { natural_low(x, y).then_with(|| a.cmp(b)) };
     keyed.sort_by(|(a, _), (b, _)| {
         let turn = |o: Ordering, back: bool| if back { o.reverse() } else { o };
-        let name = || natural(&a.dir, &b.dir).then_with(|| natural(&a.name, &b.name));
+        let name = || {
+            let folders = if a.dir == b.dir { Ordering::Equal } else { natural_kept(&dirs[a.dir].0, &dirs[a.dir].1, &dirs[b.dir].0, &dirs[b.dir].1) };
+            folders.then_with(|| natural_kept(&a.name, &a.name_low, &b.name, &b.name_low))
+        };
         if sort == Sort::Name {
             return turn(name(), reversed).then(a.copy.cmp(&b.copy));
         }
@@ -516,6 +547,115 @@ pub fn split_keywords(s: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `natural` and `order` as they were before the lower case of each name was made once, word for word.
+    fn natural_plain(a: &str, b: &str) -> Ordering {
+        if a == b {
+            return Ordering::Equal;
+        }
+        let digits = |s: &[char]| s.iter().take_while(|c| c.is_ascii_digit()).count();
+        let (x, y): (Vec<char>, Vec<char>) = (a.chars().flat_map(char::to_lowercase).collect(), b.chars().flat_map(char::to_lowercase).collect());
+        let (mut i, mut j) = (0, 0);
+        while i < x.len() && j < y.len() {
+            let (n, m) = (digits(&x[i..]), digits(&y[j..]));
+            let o = if n > 0 && m > 0 {
+                let bare = |s: &[char]| s[s.iter().take_while(|c| **c == '0').count()..].to_vec();
+                let (p, q) = (bare(&x[i..i + n]), bare(&y[j..j + m]));
+                (i, j) = (i + n, j + m);
+                p.len().cmp(&q.len()).then(p.cmp(&q))
+            } else {
+                (i, j) = (i + 1, j + 1);
+                x[i - 1].cmp(&y[j - 1])
+            };
+            if o != Ordering::Equal {
+                return o;
+            }
+        }
+        (x.len() - i).cmp(&(y.len() - j)).then_with(|| a.cmp(b))
+    }
+
+    fn order_plain(files: &mut Vec<PathBuf>, sort: Sort, reversed: bool, vals: &std::collections::HashMap<PathBuf, i64>) {
+        struct Key {
+            val: Option<i64>,
+            dir: String,
+            name: String,
+            copy: u64,
+        }
+        let text = |s: &std::ffi::OsStr| s.to_string_lossy().to_string();
+        let mut keyed: Vec<(Key, PathBuf)> = std::mem::take(files).into_iter().map(|p| {
+            let real = crate::load::copy_of(&p);
+            let copy = if real.is_some() { p.extension().and_then(|e| e.to_str()?.strip_prefix("copy")?.parse().ok()).unwrap_or(1) } else { 0 };
+            let real = real.as_deref().unwrap_or(&p);
+            let k = Key { val: vals.get(&p).copied(), dir: text(real.parent().unwrap_or(Path::new("")).as_os_str()), name: text(real.file_name().unwrap_or_default()), copy };
+            (k, p)
+        }).collect();
+        keyed.sort_by(|(a, _), (b, _)| {
+            let turn = |o: Ordering, back: bool| if back { o.reverse() } else { o };
+            let name = || natural_plain(&a.dir, &b.dir).then_with(|| natural_plain(&a.name, &b.name));
+            if sort == Sort::Name {
+                return turn(name(), reversed).then(a.copy.cmp(&b.copy));
+            }
+            let by_value = match (a.val, b.val) {
+                (Some(x), Some(y)) => turn(x.cmp(&y), (sort != Sort::Taken) != reversed),
+                (x, y) => y.is_some().cmp(&x.is_some()),
+            };
+            by_value.then_with(name).then(a.copy.cmp(&b.copy))
+        });
+        files.extend(keyed.into_iter().map(|(_, p)| p));
+    }
+
+    /// Numbers that look random and are the same on every run.
+    fn rng(seed: u64) -> impl FnMut(usize) -> usize {
+        let mut s = seed | 1;
+        move |n| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s % n as u64) as usize
+        }
+    }
+
+    #[test]
+    fn names_compare_as_they_did_when_the_lower_case_was_made_for_every_question() {
+        // Short names from few pieces, so many pairs agree for a while: digits with and without leading zeros,
+        // capitals, letters whose lower case is two letters or another length in bytes.
+        let pieces = ["a", "A", "b", "B", "0", "00", "1", "2", "10", "007", "7", " ", "_", ".", "é", "É", "İ", "ß", "ǅ", "scan", "Scan", "9", "99"];
+        let mut r = rng(17);
+        let names: Vec<String> = (0..260).map(|_| (0..r(6)).map(|_| pieces[r(pieces.len())]).collect()).collect();
+        let (mut less, mut equal) = (0, 0);
+        for a in &names {
+            for b in &names {
+                let o = natural(a, b);
+                assert_eq!(o, natural_plain(a, b), "{a:?} and {b:?}");
+                less += (o == Ordering::Less) as usize;
+                equal += (o == Ordering::Equal) as usize;
+            }
+        }
+        assert!(less > 20_000 && equal >= names.len());
+    }
+
+    #[test]
+    fn photos_are_put_in_the_order_they_were_before() {
+        let dirs = ["/p/Roll 2", "/p/roll 10", "/p/roll 2", "/p", "", "/p/Roll 2/sub", "/q"];
+        let ends = ["NEF", "nef", "jpg", "NEF.copy2", "NEF.copy10", "NEF.copy", "jpg.copy3", "tif"];
+        for seed in 1..=30u64 {
+            let mut r = rng(seed * 7919);
+            let mut files: Vec<PathBuf> = (0..40 + r(120)).map(|_| Path::new(dirs[r(dirs.len())]).join(format!("{}{}.{}", ["DSC_", "dsc_", "Scan ", "IMG"][r(4)], [1, 2, 10, 2, 100, 7, 7][r(7)] * (1 + r(3)), ends[r(ends.len())]))).collect();
+            // The same photo twice now and then: they stay in the order they came in.
+            let twice = files[r(files.len())].clone();
+            files.push(twice);
+            let vals: std::collections::HashMap<PathBuf, i64> = files.iter().filter_map(|f| (r(4) > 0).then(|| (f.clone(), r(6) as i64 - 2))).collect();
+            for sort in [Sort::Name, Sort::Taken, Sort::Rating, Sort::Edited] {
+                for back in [false, true] {
+                    let (mut a, mut b) = (files.clone(), files.clone());
+                    order(&mut a, sort, back, &vals);
+                    order_plain(&mut b, sort, back, &vals);
+                    assert_eq!(a, b, "seed {seed}, {sort:?}, reversed {back}");
+                    assert_eq!(a.iter().map(|f| f.as_os_str().to_owned()).collect::<Vec<_>>(), b.iter().map(|f| f.as_os_str().to_owned()).collect::<Vec<_>>());
+                }
+            }
+        }
+    }
 
     fn e() -> Entry {
         Entry { text: "dsc_0042.nef \u{1f} street \u{1f} lisbon \u{1f} nikon \u{1f} z 6 \u{1f} 35mm f/1.8 \u{1f} 2026-05-04".into(), iso: 3200.0, focal: 35.0, fnum: 1.8, rating: 4, date: "2026-05-04".into() }

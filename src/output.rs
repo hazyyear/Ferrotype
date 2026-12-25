@@ -5,6 +5,8 @@ use crate::lens::Shot;
 use image::Rgb32FImage;
 use std::path::Path;
 
+mod scale;
+
 /// Paper sizes in inches (short side, long side).
 pub const PAPERS: &[(&str, f32, f32)] = &[
     ("4 × 6 in", 4.0, 6.0),
@@ -65,6 +67,24 @@ pub fn fit_canvas(img: Rgb32FImage, mut w: u32, mut h: u32, turn: bool, white: b
         let (cw, ch) = (((w as f32 / k).ceil() as u32).clamp(1, iw), ((h as f32 / k).ceil() as u32).clamp(1, ih));
         let part = image::imageops::crop_imm(&img, (iw - cw) / 2, (ih - ch) / 2, cw, ch).to_image();
         return fit_canvas(part, w, h, false, white, fill);
+    }
+    let scaled = scale::catmull_rom(&img, sw, sh);
+    scale::laid_on(w, h, [if white { 1.0 } else { 0.0 }; 3], &scaled, (w as i64 - sw as i64) / 2, (h as i64 - sh as i64) / 2)
+}
+
+/// `fit_canvas` as it was, with the `image` crate's resize on one core: what the tests hold the new one to.
+#[cfg(test)]
+fn fit_canvas_plain(img: Rgb32FImage, mut w: u32, mut h: u32, turn: bool, white: bool, fill: bool) -> Rgb32FImage {
+    let (iw, ih) = img.dimensions();
+    if turn && (iw > ih) != (w > h) && w != h {
+        std::mem::swap(&mut w, &mut h);
+    }
+    let k = if fill { (w as f32 / iw as f32).max(h as f32 / ih as f32) } else { (w as f32 / iw as f32).min(h as f32 / ih as f32) };
+    let (sw, sh) = (((iw as f32 * k).round() as u32).max(1), ((ih as f32 * k).round() as u32).max(1));
+    if fill && sw as u64 * sh as u64 > 8 * w as u64 * h as u64 {
+        let (cw, ch) = (((w as f32 / k).ceil() as u32).clamp(1, iw), ((h as f32 / k).ceil() as u32).clamp(1, ih));
+        let part = image::imageops::crop_imm(&img, (iw - cw) / 2, (ih - ch) / 2, cw, ch).to_image();
+        return fit_canvas_plain(part, w, h, false, white, fill);
     }
     let scaled = image::imageops::resize(&img, sw, sh, image::imageops::FilterType::CatmullRom);
     let mut out = Rgb32FImage::from_pixel(w, h, image::Rgb([if white { 1.0 } else { 0.0 }; 3]));
@@ -331,16 +351,93 @@ pub fn sharpen_for_output(img: &mut Rgb32FImage, kind: u8, amt: u8, dpi: f32) {
     }
     // Sharpen brightness only, so edges don't pick up colour fringes. Not clipped here: a wide-gamut export
     // still holds colours outside sRGB (as values below 0 or above 1) until it is converted to its space.
-    let y: Vec<f32> = img.pixels().map(|p| crate::develop::luma(p.0)).collect();
+    use rayon::prelude::*;
+    let mut y = vec![0f32; w * h];
+    y.par_chunks_mut(w).zip(img.par_chunks(w * 3)).for_each(|(y, row)| {
+        for (y, p) in y.iter_mut().zip(row.chunks_exact(3)) {
+            *y = crate::develop::luma([p[0], p[1], p[2]]);
+        }
+    });
     let b = gauss(&y, w, h, sigma);
+    let rows = (&mut **img).par_chunks_mut(w * 3).zip(y.par_chunks(w)).zip(b.par_chunks(w));
+    rows.for_each(|((row, y), b)| {
+        for ((px, y), b) in row.chunks_exact_mut(3).zip(y).zip(b) {
+            let d = (*y - *b) * a;
+            px[0] += d;
+            px[1] += d;
+            px[2] += d;
+        }
+    });
+}
+
+/// A small Gaussian blur (the pipeline's `blur` is built for wide radii): along the rows, then down the columns,
+/// with the row's (or column's) end repeated past the edge.
+///
+/// Every number is the same sum in the same order as when each was worked out on its own (`gauss_plain`, which
+/// the tests hold this to): the weights are gone through one at a time, each over a whole row at once.
+fn gauss(v: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
+    let r = (sigma * 3.0).ceil().max(1.0) as usize;
+    let k: Vec<f32> = (-(r as i64)..=r as i64).map(|i| (-(i * i) as f32 / (2.0 * sigma * sigma)).exp()).collect();
+    let sum: f32 = k.iter().sum();
+    let k: Vec<f32> = k.iter().map(|x| x / sum).collect();
+    // What a sum starts from.
+    let nothing: f32 = std::iter::empty::<f32>().sum();
+    use rayon::prelude::*;
+    let mut across = vec![nothing; w * h];
+    across.par_chunks_mut(w.max(1)).zip(v.par_chunks(w.max(1))).for_each(|(out, src)| {
+        // Away from the ends no place is past an edge.
+        if w > 2 * r {
+            let inner = w - 2 * r;
+            for (j, kv) in k.iter().enumerate() {
+                for (o, s) in out[r..r + inner].iter_mut().zip(&src[j..j + inner]) {
+                    *o += *s * *kv;
+                }
+            }
+        }
+        for x in (0..r.min(w)).chain(w.saturating_sub(r).max(r.min(w))..w) {
+            let mut t = nothing;
+            for (j, kv) in k.iter().enumerate() {
+                t += src[(x + j).saturating_sub(r).min(w - 1)] * *kv;
+            }
+            out[x] = t;
+        }
+    });
+    let mut out = vec![nothing; w * h];
+    out.par_chunks_mut(w.max(1)).enumerate().for_each(|(y, out)| {
+        for (j, kv) in k.iter().enumerate() {
+            let from = (y + j).saturating_sub(r).min(h - 1) * w;
+            for (o, s) in out.iter_mut().zip(&across[from..from + w]) {
+                *o += *s * *kv;
+            }
+        }
+    });
+    out
+}
+
+/// `sharpen_for_output` and its blur as they were, one number at a time: what the tests hold the new ones to.
+#[cfg(test)]
+fn sharpen_for_output_plain(img: &mut Rgb32FImage, kind: u8, amt: u8, dpi: f32) {
+    let k = (dpi / 300.0).clamp(0.5, 2.0);
+    let (sigma, amounts) = match kind {
+        1 => (0.6, [0.25, 0.45, 0.7]),
+        2 => (1.1 * k, [0.5, 0.8, 1.2]),
+        _ => (0.8 * k, [0.4, 0.65, 1.0]),
+    };
+    let a = amounts[amt.min(2) as usize];
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    if w < 3 || h < 3 {
+        return;
+    }
+    let y: Vec<f32> = img.pixels().map(|p| crate::develop::luma(p.0)).collect();
+    let b = gauss_plain(&y, w, h, sigma);
     for (i, px) in img.pixels_mut().enumerate() {
         let d = (y[i] - b[i]) * a;
         px.0 = px.0.map(|v| v + d);
     }
 }
 
-/// A small Gaussian blur (the pipeline's `blur` is built for wide radii).
-fn gauss(v: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
+#[cfg(test)]
+fn gauss_plain(v: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
     let r = (sigma * 3.0).ceil().max(1.0) as i64;
     let k: Vec<f32> = (-r..=r).map(|i| (-(i * i) as f32 / (2.0 * sigma * sigma)).exp()).collect();
     let sum: f32 = k.iter().sum();
@@ -830,6 +927,72 @@ mod tests {
         assert!(s.contains("eXIf") && s.contains("XML:com.adobe.xmp") && s.contains("Leica M6"));
         assert_eq!(image::open(dir.join("a.png")).unwrap().to_rgb8().get_pixel(1, 1).0, [200, 100, 50]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Numbers that look random and are the same on every run, from 0 up to 1.
+    fn rng(seed: u64) -> impl FnMut() -> f32 {
+        let mut s = seed | 1;
+        move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s >> 40) as f32 / (1u64 << 24) as f32
+        }
+    }
+
+    fn bits(i: &Rgb32FImage) -> Vec<u32> {
+        i.as_raw().iter().map(|v| v.to_bits()).collect()
+    }
+
+    #[test]
+    fn the_small_blur_is_the_one_worked_out_a_number_at_a_time() {
+        let mut r = rng(7);
+        // Sizes narrower and lower than the blur reaches, and wide ones; zeros of both signs.
+        for (w, h) in [(1usize, 1usize), (2, 5), (5, 2), (3, 3), (7, 4), (8, 9), (13, 1), (1, 13), (40, 27), (129, 65)] {
+            let v: Vec<f32> = (0..w * h).map(|i| match i % 7 { 0 => 0.0, 1 => -0.0, 2 => -r(), _ => r() * 1.5 }).collect();
+            for sigma in [0.4f32, 0.6, 0.8, 1.1, 1.6, 2.2] {
+                let (new, old) = (gauss(&v, w, h, sigma), gauss_plain(&v, w, h, sigma));
+                assert!(new.iter().map(|x| x.to_bits()).eq(old.iter().map(|x| x.to_bits())), "{w}x{h}, sigma {sigma}");
+            }
+        }
+    }
+
+    #[test]
+    fn print_sharpening_gives_the_picture_it_gave_before() {
+        let mut r = rng(23);
+        let mut changed = 0;
+        for (w, h) in [(3u32, 3u32), (2, 9), (9, 2), (4, 7), (33, 20), (130, 61)] {
+            let img = Rgb32FImage::from_fn(w, h, |x, y| image::Rgb([if (x / 4 + y / 3) % 2 == 0 { 0.3 } else { r() }, r() * 1.4 - 0.2, if x % 5 == 0 { -0.0 } else { r() }]));
+            for kind in 0..=3u8 {
+                for amt in 0..=3u8 {
+                    for dpi in [72.0f32, 300.0, 600.0] {
+                        let (mut new, mut old) = (img.clone(), img.clone());
+                        sharpen_for_output(&mut new, kind, amt, dpi);
+                        sharpen_for_output_plain(&mut old, kind, amt, dpi);
+                        assert!(bits(&new) == bits(&old), "{w}x{h}, kind {kind}, amount {amt}, {dpi} dpi");
+                        changed += (bits(&new) != bits(&img)) as usize;
+                    }
+                }
+            }
+        }
+        assert!(changed > 100);
+    }
+
+    #[test]
+    fn a_photo_is_fitted_on_its_canvas_as_before() {
+        let mut r = rng(5);
+        let mut seen = 0;
+        for (iw, ih) in [(60u32, 40u32), (40, 60), (50, 50), (400, 20), (1, 1), (7, 90)] {
+            let img = Rgb32FImage::from_fn(iw, ih, |x, _| image::Rgb([r() * 1.3 - 0.1, if x % 3 == 0 { 0.0 } else { r() }, r()]));
+            for (w, h) in [(108u32, 135u32), (135, 108), (60, 40), (40, 60), (30, 30), (9, 5), (61, 41), (200, 30)] {
+                for (turn, white, fill) in [(false, true, false), (true, false, false), (false, false, true), (true, true, true)] {
+                    let (new, old) = (fit_canvas(img.clone(), w, h, turn, white, fill), fit_canvas_plain(img.clone(), w, h, turn, white, fill));
+                    assert!(new.dimensions() == old.dimensions() && bits(&new) == bits(&old), "{iw}x{ih} on {w}x{h}, turn {turn}, white {white}, fill {fill}");
+                    seen += 1;
+                }
+            }
+        }
+        assert_eq!(seen, 6 * 8 * 4);
     }
 
     #[test]
