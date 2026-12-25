@@ -138,6 +138,8 @@ enum View {
 enum Msg {
     /// Folder generation (so thumbs of a folder you left are dropped), photo, picture, and its sidecar summary.
     Thumb(usize, u64, PathBuf, ColorImage, Option<Meta>),
+    /// The same for a photo whose thumbnail is in the cache and isn't wanted in the window now: no picture.
+    ThumbKept(usize, u64, PathBuf, Option<Meta>),
     Loaded(PathBuf, Result<Box<Opened>, String>),
     /// A preview render finished on the render thread.
     Rendered(Box<RenderOut>),
@@ -901,6 +903,12 @@ fn thumb_cache(f: &Path, params: &Option<Params>) -> Option<PathBuf> {
     Some(crate::keys::dirs_cache()?.join("thumbs").join(format!("{}.jpg", crate::keys::cache_name(&key))))
 }
 
+/// A cached thumbnail was hit: that counts as a use, so start-up trimming drops thumbnails nobody looks at, not
+/// old ones. False when it isn't there.
+fn thumb_used(cached: &Path) -> bool {
+    std::fs::File::options().append(true).open(cached).and_then(|f| f.set_modified(std::time::SystemTime::now())).is_ok()
+}
+
 /// Where the picture is sharp: the strongest edges (Laplacian of luma), marked green on a transparent layer.
 fn focus_map(img: &Rgb32FImage) -> ColorImage {
     let (w, h) = (img.width() as usize, img.height() as usize);
@@ -1110,7 +1118,8 @@ impl App {
         let dir = self.folder.clone();
         self.library_opened(ctx, dir.as_deref(), same);
         self.keep_sorted(ctx);
-        self.spawn_thumbs(ctx, self.files.clone(), gen_now);
+        // The whole folder: past what the window holds, a thumbnail that is in the cache stays there.
+        self.spawn_thumbs_for(ctx, self.files.clone(), gen_now, Some(THUMB_KEEP.saturating_sub(self.thumbs.len())));
     }
 
     /// Build the search details for the photos shown, in the background, the first time they're searched.
@@ -1153,17 +1162,25 @@ impl App {
     /// rest in order. On threads of their own: as jobs on the shared workers they took turns before an opened
     /// photo's decode and render, which then waited for a whole folder.
     fn spawn_thumbs(&mut self, ctx: &egui::Context, files: Vec<PathBuf>, gen_now: usize) {
+        self.spawn_thumbs_for(ctx, files, gen_now, None);
+    }
+
+    /// `spawn_thumbs`. With `room`, the window holds that many more pictures: the photos after them only have
+    /// their marks read and their cached thumbnail counted as used, unless they are on screen or have none yet.
+    /// (The window dropped their pictures as they arrived: a folder of 20,000 opened again decoded 20,000
+    /// thumbnails to show 600.)
+    fn spawn_thumbs_for(&mut self, ctx: &egui::Context, files: Vec<PathBuf>, gen_now: usize, room: Option<usize>) {
         use std::sync::atomic::Ordering::Relaxed;
         self.thumb_asked += 1;
         let asked = self.thumb_asked;
         self.thumb_pending.extend(files.iter().map(|f| (f.clone(), asked)));
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(files.len());
-        let queue = Arc::new(Mutex::new(organise::ThumbQueue::new(files)));
+        let queue = Arc::new(Mutex::new(match room { Some(n) => organise::ThumbQueue::with_room(files, n), None => organise::ThumbQueue::new(files) }));
         for _ in 0..threads {
             let (tx, ctx2, gen_, queue, first) = (self.tx.clone(), ctx.clone(), self.thumb_gen.clone(), queue.clone(), self.lib.first.clone());
             std::thread::spawn(move || {
-                let next = || queue.lock().ok()?.next(&first.lock().ok()?);
-                while let Some(f) = next() {
+                let next = || queue.lock().ok()?.next_wanted(&first.lock().ok()?);
+                while let Some((f, wanted)) = next() {
                     if gen_.load(Relaxed) != gen_now {
                         return; // another folder was opened: stop decoding this one
                     }
@@ -1171,6 +1188,11 @@ impl App {
                     let meta = params.as_ref().map(Meta::of);
                     if let Some(t) = params.as_ref().and_then(organise::Texts::any) {
                         let _ = tx.send(Msg::Lib(organise::LibMsg::Texts(gen_now, f.clone(), t)));
+                    }
+                    if !wanted && thumb_cache(&f, &params).is_some_and(|c| thumb_used(&c)) {
+                        let _ = tx.send(Msg::ThumbKept(gen_now, asked, f, meta));
+                        ctx2.request_repaint();
+                        continue;
                     }
                     // One bad file loses only its own thumbnail, not the rest of the batch.
                     let made = caught(|| Ok(Self::thumb_of(&f, &params))).ok().flatten();
@@ -1186,8 +1208,7 @@ impl App {
     fn thumb_of(f: &Path, params: &Option<Params>) -> Option<ColorImage> {
         let cached = thumb_cache(f, params).and_then(|c| {
             let i = image::open(&c).ok()?;
-            // A hit counts as a use, so start-up trimming drops thumbnails nobody looks at, not old ones.
-            let _ = std::fs::File::options().append(true).open(c).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+            thumb_used(&c);
             Some(i)
         }).map(|i| {
             let i = i.to_rgb8();
@@ -1488,9 +1509,12 @@ impl App {
             match m {
                 Msg::Thumb(g, asked, p, img, meta) => {
                     if g == self.thumb_gen.load(std::sync::atomic::Ordering::Relaxed) {
-                        // An edit made while this was in flight is newer: keep it.
-                        if let Some(m) = meta {
-                            self.meta.entry(p.clone()).or_insert(m);
+                        // An edit made while this was in flight is newer: keep it. (Looked for first: borrowing
+                        // the marks to change them makes the lists that depend on them be worked out again.)
+                        if let Some(m) = meta
+                            && !self.meta.contains_key(&p)
+                        {
+                            self.meta.insert(p.clone(), m);
                         }
                         // The same for its picture. It is asked for again when it is in view.
                         if self.thumb_pending.get(&p) != Some(&asked) {
@@ -1509,6 +1533,22 @@ impl App {
                             }
                             self.thumb_ready.insert(p);
                         }
+                    }
+                }
+                Msg::ThumbKept(g, asked, p, meta) => {
+                    // As `Thumb` for a picture the window has no room for: its marks, and it is no longer waited for.
+                    if g == self.thumb_gen.load(std::sync::atomic::Ordering::Relaxed) {
+                        if let Some(m) = meta
+                            && !self.meta.contains_key(&p)
+                        {
+                            self.meta.insert(p.clone(), m);
+                        }
+                        if self.thumb_pending.get(&p) != Some(&asked) {
+                            continue;
+                        }
+                        self.thumb_pending.remove(&p);
+                        self.lib.failed.remove(&p);
+                        self.thumb_ready.insert(p);
                     }
                 }
                 Msg::Loaded(p, r) if Some(&p) == self.current.as_ref() => self.show_opened(ctx, r),

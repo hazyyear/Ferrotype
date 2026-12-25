@@ -153,11 +153,36 @@ pub(super) enum LibMsg {
 pub(super) struct ThumbQueue {
     order: std::collections::VecDeque<PathBuf>,
     left: HashSet<PathBuf>,
+    /// How many more pictures the window has room to hold (`THUMB_KEEP`). None: every one is wanted.
+    room: Option<usize>,
 }
 
 impl ThumbQueue {
     pub(super) fn new(files: Vec<PathBuf>) -> Self {
-        ThumbQueue { left: files.iter().cloned().collect(), order: files.into() }
+        ThumbQueue { left: files.iter().cloned().collect(), order: files.into(), room: None }
+    }
+
+    /// For a whole folder: the window holds `room` more pictures, and drops the rest as they arrive unless they
+    /// are on screen. So the rest needn't be read from the cache at all.
+    pub(super) fn with_room(files: Vec<PathBuf>, room: usize) -> Self {
+        ThumbQueue { room: Some(room), ..ThumbQueue::new(files) }
+    }
+
+    /// `next`, and whether the window will want the picture: it is on screen, or there is room for it.
+    pub(super) fn next_wanted(&mut self, first: &[PathBuf]) -> Option<(PathBuf, bool)> {
+        if let Some(f) = first.iter().find(|f| self.left.contains(*f)) {
+            return self.left.take(f).map(|f| (f, true));
+        }
+        let f = self.next(first)?;
+        let wanted = match &mut self.room {
+            None => true,
+            Some(0) => false,
+            Some(n) => {
+                *n -= 1;
+                true
+            }
+        };
+        Some((f, wanted))
     }
 
     pub(super) fn next(&mut self, first: &[PathBuf]) -> Option<PathBuf> {
