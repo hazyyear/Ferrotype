@@ -246,4 +246,28 @@ fn bench_screens() {
     }
     app.finish_jobs();
     crate::saver::at_exit();
+    // The open again, a step at a time with nothing else running: where its time goes.
+    if want("open") && files.len() > 9 {
+        let f = &files[9];
+        let least = |name: &str, step: &mut dyn FnMut()| {
+            let t = (0..15).map(|_| { let s = Instant::now(); step(); ms(s) }).fold(f64::MAX, f64::min);
+            line(name, t, "(least of 15)");
+        };
+        least("open, a step alone: the file to linear light", &mut || { load::load(f).unwrap(); });
+        let full = load::load(f).unwrap();
+        least("open, a step alone: the preview and the draft", &mut || { load::fit(&load::fit(&full, PREVIEW), DRAFT); });
+        let preview = load::fit(&full, PREVIEW);
+        least("open, a step alone: the camera's curve", &mut || { load::camera_curve_from(&full, None); });
+        let cam = load::camera_curve_from(&full, None);
+        least("open, a step alone: the Before picture", &mut || {
+            let mut shown = preview.clone();
+            develop::apply_cam_curve(&mut shown, &cam);
+            to_color_image(&encode(&shown));
+        });
+        least("open, a step alone: the film base", &mut || { negative::auto_base(&preview); });
+        least("open, every step: all of the above", &mut || { Opened::read(f).unwrap(); });
+        let o = Opened::read(f).unwrap();
+        let p = o.first_settings(f);
+        least("open, a step alone: the first picture", &mut || { o.first_picture(&p); });
+    }
 }
