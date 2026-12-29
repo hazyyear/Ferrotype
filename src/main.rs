@@ -146,7 +146,7 @@ fn from_other_apps(path: &Path) -> Option<Params> {
     let mut beside = path.as_os_str().to_owned();
     beside.push(".xmp");
     let x = read_lossy(&xmp_path(path)).or_else(|| read_lossy(Path::new(&beside))).or_else(|| load::embedded_xmp(path))?;
-    Some(xmp::parse_for(&x, Params::for_file(path), &|| load::orientation(path)).1)
+    Some(xmp::parse_with(&x, Params::for_file(path), &|| load::orientation(path), &|| load::shot_wb(path)).1)
 }
 
 /// The photo's saved edits, or where an unedited one starts (`Params::for_file`).
@@ -1184,7 +1184,7 @@ fn cli_import(args: &[String]) -> Result<(), Stop> {
     for e in &errs {
         note!("{e}");
     }
-    say!("Imported {} files into {}", done.len(), o.dest);
+    say!("Imported {} {} into {}", done.len(), if done.len() == 1 { "file" } else { "files" }, o.dest);
     if errs.is_empty() { Ok(()) } else { Err(Stop::Failed(format!("{} files could not be copied", errs.len()))) }
 }
 

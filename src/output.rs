@@ -66,8 +66,12 @@ pub fn fit_canvas(img: Rgb32FImage, mut w: u32, mut h: u32, turn: bool, white: b
     // A long panorama filling a small print is mostly cut off: do that first, or the whole of it is enlarged.
     if fill && sw as u64 * sh as u64 > 8 * w as u64 * h as u64 {
         let (cw, ch) = (((w as f32 / k).ceil() as u32).clamp(1, iw), ((h as f32 / k).ceil() as u32).clamp(1, ih));
-        let part = image::imageops::crop_imm(&img, (iw - cw) / 2, (ih - ch) / 2, cw, ch).to_image();
-        return fit_canvas(part, w, h, false, white, fill);
+        // Cut down to nothing smaller (a picture of a pixel or two on a long canvas): scaled as it is, or this
+        // came back here for ever.
+        if (cw, ch) != (iw, ih) {
+            let part = image::imageops::crop_imm(&img, (iw - cw) / 2, (ih - ch) / 2, cw, ch).to_image();
+            return fit_canvas(part, w, h, false, white, fill);
+        }
     }
     let scaled = scale::catmull_rom(&img, sw, sh);
     scale::laid_on(w, h, [if white { 1.0 } else { 0.0 }; 3], &scaled, (w as i64 - sw as i64) / 2, (h as i64 - sh as i64) / 2)
@@ -884,6 +888,17 @@ mod tests {
     }
 
     use super::*;
+
+    /// A tiny picture filling a long canvas once came back to `fit_canvas` for ever: cutting it down left it as it was.
+    #[test]
+    fn fill_of_a_tiny_picture_ends() {
+        for (iw, ih, w, h) in [(1, 1, 43, 5), (2, 1, 49, 2), (1, 1, 3, 32), (2, 1, 23, 1)] {
+            let img = Rgb32FImage::from_pixel(iw, ih, image::Rgb([0.5, 0.25, 0.125]));
+            let out = fit_canvas(img, w, h, false, false, true);
+            assert_eq!(out.dimensions(), (w, h));
+            assert!(out.pixels().all(|p| (p.0[0] - 0.5).abs() < 1e-3), "{iw}x{ih} on {w}x{h}");
+        }
+    }
 
     #[test]
     fn copyright_and_contact_are_written() {

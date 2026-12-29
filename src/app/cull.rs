@@ -17,6 +17,8 @@ struct Look {
     bins: [[f32; 128]; 3],
     /// Clipped share of the picture per channel, in percent.
     clipped: [f32; 3],
+    /// Made from the camera's own JPEG inside the RAW, whose brightest tones Develop's picture doesn't match.
+    camera: bool,
 }
 
 /// Pixels for a `Look`, made off the UI thread.
@@ -27,6 +29,7 @@ pub(super) struct LookData {
     sharp: u8,
     bins: [[f32; 128]; 3],
     clipped: [f32; 3],
+    camera: bool,
 }
 
 /// A whole photo at full size, for looking at it closely. Only the part in view is on the graphics card.
@@ -245,7 +248,7 @@ fn look(f: &Path) -> Result<LookData, String> {
     let (w, h) = load::full_size(f).unwrap_or(img.dimensions());
     let (w, h) = if (w > h) == (img.width() > img.height()) { (w, h) } else { (h, w) };
     let (w, h) = develop::output_size(w, h, &p);
-    Ok(LookData { focus: focus_map(&out), sharp: crate::sharp::score(&img), full: [w as f32, h as f32], bins: histogram_bins(&out), clipped, img: to_color_image(&out) })
+    Ok(LookData { focus: focus_map(&out), sharp: crate::sharp::score(&img), full: [w as f32, h as f32], bins: histogram_bins(&out), clipped, camera: toned, img: to_color_image(&out) })
 }
 
 /// A frame at full size, as edited.
@@ -579,7 +582,7 @@ impl App {
                 c.last_full = d.full;
                 if c.here {
                     let tex = ctx.load_texture(format!("cull {}", f.display()), d.img, TextureOptions::LINEAR);
-                    c.cache.insert(f, Look { tex, focus: d.focus, focus_tex: None, full: d.full, bins: d.bins, clipped: d.clipped });
+                    c.cache.insert(f, Look { tex, focus: d.focus, focus_tex: None, full: d.full, bins: d.bins, clipped: d.clipped, camera: d.camera });
                 }
             }
             Done::Stats(f, s) => {
@@ -909,6 +912,16 @@ impl App {
         let name = p.layout_job(name);
         let end = left + name.size().x;
         p.galley(pos2(left, y - name.size().y / 2.0), name, TEXT);
+        let mut end = end;
+        // Said, so a frame that looks brighter here than in Develop isn't a surprise.
+        if self.cull.cache.get(f).is_some_and(|l| l.camera) {
+            let g = p.layout_no_wrap("camera preview".into(), FontId::monospace(11.5), TEXT3);
+            if end + 12.0 + g.size().x < x {
+                let w = g.size().x;
+                p.galley(pos2(end + 12.0, y - g.size().y / 2.0), g, TEXT3);
+                end += 12.0 + w;
+            }
+        }
         if let Some(v) = self.cull.sharp.get(f) {
             let soft = self.cull.skip_soft && self.cull.is_soft(f);
             // No colour for soft: the word says it (and reads for colour-blind users too).

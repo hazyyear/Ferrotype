@@ -276,8 +276,8 @@ fn place(w: usize, h: usize, slack: f32, x: &Lanes, y: &Lanes, p: &mut Places) {
         let inside = !(px < -slack || py < -slack || px > wmax + slack || py > hmax + slack);
         let (px, py) = (hold(px, wmax), hold(py, hmax));
         // NaN gets past that test, as it does in `resample_plain`, where `as u32` then makes 0 of it.
-        let tx = if inside && px == px { px } else { 0.0 };
-        let ty = if inside && py == py { py } else { 0.0 };
+        let tx = if inside && !px.is_nan() { px } else { 0.0 };
+        let ty = if inside && !py.is_nan() { py } else { 0.0 };
         // SAFETY: both are between 0 and the picture's size less one, which fits (checked in `run_with`).
         let (x0, y0) = unsafe { (tx.to_int_unchecked::<i32>(), ty.to_int_unchecked::<i32>()) };
         fx[l] = px - x0 as f32;

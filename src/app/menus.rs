@@ -620,6 +620,14 @@ impl App {
         const CANVAS: &str = "Only in Develop and Negative";
         const SEVERAL: &str = "Select two or more frames in the Library first (Ctrl/Cmd-click or Shift-click)";
         const MERGING: &str = "Another merge is still running";
+        // A frame that could not be read has no picture to edit, and its settings were never seen to copy.
+        if one_open
+            && self.open_error.is_some()
+            && matches!(c, Cmd::Copy | Cmd::Reset | Cmd::Rotate(_) | Cmd::Paste | Cmd::PasteSome | Cmd::PastePrevious | Cmd::Sync | Cmd::Snapshot | Cmd::Flip(_)
+                | Cmd::SavePreset | Cmd::CropPicture | Cmd::Crop | Cmd::Heal | Cmd::Mask(_) | Cmd::Target | Cmd::Sample | Cmd::PickWb | Cmd::FindDust)
+        {
+            return Some("This frame could not be opened");
+        }
         match c {
             Cmd::ForgetRecent => no(self.lib.prefs.recent.is_empty(), "No rolls opened yet"),
             Cmd::Import => no(self.import_busy, "An import is still running"),

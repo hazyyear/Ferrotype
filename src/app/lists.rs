@@ -446,7 +446,8 @@ impl App {
         Some(self.lists.selected.get(at, || self.lib_multi.iter().cloned().collect()))
     }
 
-    /// Whether `f` is one of the photos selected together.
+    /// Whether `f` is one of the photos selected together. (The window asks the set itself; the tests ask this.)
+    #[cfg(test)]
     pub(super) fn in_multi(&self, f: &PathBuf) -> bool {
         match self.multi_set() {
             Some(set) => set.contains(f),

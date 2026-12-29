@@ -1424,6 +1424,9 @@ impl App {
                 } else {
                     format!("{} × {}", full.width(), full.height())
                 };
+                if let Some(c) = &self.current {
+                    self.lib.damaged.remove(c);
+                }
                 self.photo = Some(Photo { full: full.clone(), orig: full, delta, nr_applied: 0.0, ir_base: None, has_ir: None, ir_busy: false, ir_applied: 0.0, preview, draft, auto_base });
                 // The previous photo's picture must not show under this one's name.
                 self.tex = None;
@@ -1434,6 +1437,9 @@ impl App {
             Err(e) => {
                 self.status = format!("Could not open: {e}");
                 self.open_error = Some(e);
+                if let Some(c) = &self.current {
+                    self.lib.damaged.insert(c.clone());
+                }
                 // Or the spinner went on for ever where the last photo's picture was.
                 self.tex = None;
             }
@@ -1851,6 +1857,10 @@ impl App {
     /// Write the current settings to the sidecar and refresh this photo's thumbnail from the last render.
     fn save(&mut self) {
         let Some(cur) = self.current.clone() else { return };
+        // A frame that could not be read keeps the edits it has: none made here were seen.
+        if self.open_error.is_some() {
+            return;
+        }
         // On a thread, so a slow disk doesn't hold up the window (`saver`). `disk_poll` tells when it fails.
         crate::saver::save(&cur, &self.params);
         if self.batch_running() && !self.menu.saved.contains(&cur) {
@@ -3113,6 +3123,11 @@ impl App {
                 // Marks, so a culled roll reads at a glance: stars, label dot, rejects dimmed.
                 let m = self.meta.get(f).copied().unwrap_or_default();
                 let p = ui.painter_at(rect);
+                if self.lib.damaged.contains(f) || self.cull.failed.contains(f) {
+                    let d = Rect::from_min_size(rect.min + vec2(4.0, 4.0), vec2(16.0, 16.0));
+                    p.rect_filled(d, 3.0, WARN);
+                    p.text(d.center(), Align2::CENTER_CENTER, "!", FontId::monospace(11.0), INK);
+                }
                 if m.flag < 0 {
                     p.rect_filled(rect, 3.0, Color32::from_black_alpha(150));
                     p.text(rect.center(), Align2::CENTER_CENTER, "×", FontId::proportional(20.0), TEXT2);
@@ -3705,7 +3720,15 @@ impl App {
                             let g = ui.painter().layout_no_wrap(ext_of(load::copy_of(f).as_deref().unwrap_or(f)), FontId::monospace(10.0), TEXT);
                             let b = Rect::from_min_size(r.min + vec2(6.0, 6.0), g.size() + vec2(12.0, 4.0));
                             ui.painter().rect_filled(b, 4.0, Color32::from_rgba_unmultiplied(20, 20, 22, 215));
+                            let badge_right = b.right();
                             ui.painter().galley(b.min + vec2(6.0, 2.0), g, TEXT);
+                            // The thumbnail is the camera's JPEG and reads; the picture itself didn't.
+                            if self.lib.damaged.contains(f) || self.cull.failed.contains(f) {
+                                let g = ui.painter().layout_no_wrap("DAMAGED".into(), FontId::monospace(10.0), INK);
+                                let d = Rect::from_min_size(pos2(badge_right + 4.0, b.top()), g.size() + vec2(12.0, 4.0));
+                                ui.painter().rect_filled(d, 4.0, WARN);
+                                ui.painter().galley(d.min + vec2(6.0, 2.0), g, INK);
+                            }
                             let m = self.meta.get(f).copied().unwrap_or_default();
                             if m.flag < 0 {
                                 ui.painter().rect_filled(r, 6.0, Color32::from_black_alpha(150)); // rejected: dimmed
@@ -5578,8 +5601,9 @@ impl eframe::App for App {
                 if panels { egui::Panel::left("left").exact_size(260.0).resizable(false)
                     .frame(if neg { side(PANEL) } else { pad(PANEL, 12, 16) })
                     .show(ui, |ui| if neg { self.negative_left(ui) } else { self.develop_left(ui) }); }
-                // With no frame open the controls would edit nothing, so they are shown dimmed.
-                let open = self.current.is_some();
+                // With no frame open, or one that could not be read, the controls would edit nothing (or edits
+                // nobody can see, which Copy and Sync would then pass on), so they are shown dimmed.
+                let open = self.current.is_some() && self.open_error.is_none();
                 if panels { egui::Panel::right("right").exact_size(RIGHT_W).resizable(false).frame(side(PANEL)).show(ui, |ui| {
                     egui::Panel::bottom("right_footer").frame(pad(PANEL, 16, 10)).show(ui, |ui| ui.add_enabled_ui(open, |ui| if neg { self.negative_footer(ui) } else { self.develop_footer(ui) }));
                     egui::Panel::top("hist").frame(pad(PANEL, 16, 12)).show(ui, |ui| self.histogram_block(ui));

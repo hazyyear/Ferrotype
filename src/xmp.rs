@@ -1,7 +1,8 @@
 //! Lightroom / Camera Raw interchange: reads the `crs:` settings from an .xmp sidecar or preset, and keeps rating,
 //! label, keywords, title and caption in step with other apps.
 //! shortcut: values map slider-for-slider; Ferrotype's maths differs from Adobe's, so results are close, not identical.
-//! White balance is only taken from presets' relative Temp/Tint (absolute kelvin needs the camera's as-shot value).
+//! White balance: relative Temp/Tint (presets, JPEG and TIFF edits) map straight across. A RAW's absolute kelvin and
+//! tint are taken as a change from the camera's as-shot white balance (`parse_with`), which only the photo can say.
 //! Develop settings are never written back: Lightroom keeps its own edits in this file.
 use crate::develop::Params;
 use std::ops::Range;
@@ -155,12 +156,18 @@ pub fn parse(x: &str) -> (Option<String>, Params) {
 /// `parse` for the photo it belongs to: `start` is what an unedited photo of its kind starts from, `shot` how the
 /// file says the camera was held (EXIF orientation, 1 to 8), asked only when it matters.
 pub fn parse_for(x: &str, start: Params, shot: &dyn Fn() -> u16) -> (Option<String>, Params) {
+    parse_with(x, start, shot, &|| None)
+}
+
+/// `parse_for`, with `wb` giving the camera's as-shot white balance (kelvin and Adobe-style tint) for a RAW, asked
+/// only when the XMP holds an absolute one (Lightroom's `crs:Temperature` and `crs:Tint`).
+pub fn parse_with(x: &str, start: Params, shot: &dyn Fn() -> u16, wb: &dyn Fn() -> Option<(f32, f32)>) -> (Option<String>, Params) {
     let d = &Doc::new(x);
     let mut p = start;
     let is = |name: &str, v: &str| d.get(name).is_some_and(|x| x.eq_ignore_ascii_case(v));
     // A picture Lightroom saved with its edits already in the pixels lists them too: they mustn't be applied again.
     if !is("crs:AlreadyApplied", "true") && !is("crs:HasSettings", "false") {
-        settings(d, &mut p, shot);
+        settings(d, &mut p, shot, wb);
     }
     let name = d.get("crs:Name").filter(|n| !n.is_empty());
     Meta::from_doc(d).apply(&mut p);
@@ -168,7 +175,7 @@ pub fn parse_for(x: &str, start: Params, shot: &dyn Fn() -> u16) -> (Option<Stri
     (name, p)
 }
 
-fn settings(d: &Doc, p: &mut Params, shot: &dyn Fn() -> u16) {
+fn settings(d: &Doc, p: &mut Params, shot: &dyn Fn() -> u16, wb: &dyn Fn() -> Option<(f32, f32)>) {
     let set = |v: &mut f32, name: &str| {
         if let Some(n) = d.num(name) {
             *v = n;
@@ -191,6 +198,15 @@ fn settings(d: &Doc, p: &mut Params, shot: &dyn Fn() -> u16) {
     }
     if let Some(t) = d.num("IncrementalTemperature") {
         p.temp = 5500.0 + t * 30.0;
+    } else if let Some(k) = d.num("Temperature").filter(|k| k.is_finite() && *k > 0.0)
+        && !d.get("crs:WhiteBalance").is_some_and(|w| w.eq_ignore_ascii_case("As Shot"))
+        && let Some((shot_k, shot_tint)) = wb()
+    {
+        // Lightroom's numbers for a RAW are absolute; Ferrotype's start from the camera's as-shot white balance.
+        p.temp = crate::develop::temp_from_shot(shot_k, k);
+        if let Some(t) = d.num("Tint").filter(|t| t.is_finite()) {
+            p.tint = ((t - shot_tint) * crate::develop::ADOBE_TINT).clamp(-150.0, 150.0);
+        }
     }
     p.t_rot += d.num("PerspectiveRotate").unwrap_or(0.0);
     for (b, name) in ["Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple", "Magenta"].into_iter().enumerate() {
@@ -608,6 +624,40 @@ pub fn update(existing: Option<&str>, p: &Params, before: Option<(&Meta, &Meta)>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A RAW's white balance from Lightroom is absolute, and Ferrotype's starts from the camera's: the change between
+    /// the camera's and Lightroom's is what carries over.
+    #[test]
+    fn lightroom_raw_white_balance_is_a_change_from_as_shot() {
+        let lr = |wb: &str, k: f32, t: f32| format!(r#"<rdf:Description crs:WhiteBalance="{wb}" crs:Temperature="{k}" crs:Tint="{t:+}"/>"#);
+        let shot = || Some((5000.0, 10.0));
+        let at = |x: &str| parse_with(x, Params::default(), &|| 1, &shot).1;
+        // Lightroom's numbers equal to the camera's: as shot.
+        let same = at(&lr("Custom", 5000.0, 10.0));
+        assert!((same.temp - 5500.0).abs() < 15.0 && same.tint.abs() < 0.01, "{} {}", same.temp, same.tint);
+        // Warmer and more magenta in Lightroom: warmer and more magenta here.
+        let warm = at(&lr("Custom", 6500.0, 25.0));
+        assert!(warm.temp > 6000.0 && (warm.tint - 15.0 * crate::develop::ADOBE_TINT).abs() < 0.01, "{} {}", warm.temp, warm.tint);
+        let cool = at(&lr("Custom", 3200.0, 10.0));
+        assert!(cool.temp < 4500.0, "{}", cool.temp);
+        // "As Shot", or a camera that doesn't say: left as shot.
+        assert_eq!(at(&lr("As Shot", 6500.0, 25.0)).temp, 5500.0);
+        assert_eq!(parse_with(&lr("Custom", 6500.0, 25.0), Params::default(), &|| 1, &|| None).1.temp, 5500.0);
+        // Relative white balance (a JPEG's, a preset's) still wins.
+        assert_eq!(at(r#"<rdf:Description crs:IncrementalTemperature="+10" crs:Temperature="6500"/>"#).temp, 5800.0);
+    }
+
+    #[test]
+    fn colour_temperature_of_light() {
+        // D65 and illuminant A, in CIE XYZ: about 6504 K and 2856 K, on (or right by) the curve.
+        let (k, t) = crate::develop::temp_tint_of_xyz([0.95047, 1.0, 1.08883]).unwrap();
+        assert!((k - 6504.0).abs() < 60.0 && t.abs() < 12.0, "{k} {t}");
+        let (k, t) = crate::develop::temp_tint_of_xyz([1.09850, 1.0, 0.35585]).unwrap();
+        assert!((k - 2856.0).abs() < 30.0 && t.abs() < 3.0, "{k} {t}");
+        // Greener light than daylight is a positive tint (corrected towards magenta).
+        let (_, t) = crate::develop::temp_tint_of_xyz([0.90, 1.0, 1.0]).unwrap();
+        assert!(t > 0.0, "{t}");
+    }
 
     #[test]
     fn keywords_rewrite_survives_a_stray_closing_tag() {

@@ -564,6 +564,7 @@ fn from_uv(p: Projection, u: f64, v: f64) -> V3 {
 /// Boundary warp: stretch each column so the picture reaches the top and bottom of the frame, then each row so
 /// it reaches the sides. `mask` is where the panorama has picture, at a lower resolution (`lw`×`lh`). The outline
 /// is smoothed first, so straight lines bend gently instead of following every step of the edge.
+#[cfg(test)]
 pub fn boundary_warp(img: &Rgb32FImage, mask: &[bool], lw: usize, lh: usize) -> Rgb32FImage {
     boundary_warp_how(img, mask, lw, lh, true)
 }
