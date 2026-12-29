@@ -117,6 +117,8 @@ pub(super) struct Lib {
     pub(super) labels: [bool; 5],
     /// Photos whose file can't be read, so have no thumbnail.
     pub(super) failed: HashSet<PathBuf>,
+    /// Photos whose thumbnail (the camera's own JPEG inside a RAW) reads, but whose picture didn't when opened.
+    pub(super) damaged: HashSet<PathBuf>,
     /// Photos on screen without a thumbnail yet: made first.
     pub(super) first: Arc<Mutex<Vec<PathBuf>>>,
     texts: HashMap<PathBuf, Texts>,
@@ -1080,7 +1082,7 @@ impl App {
         let rows = [
             ("Type", if load::is_raw(&real) { format!("{} raw", ext_of(&real)) } else { ext_of(&real) }),
             ("Size", [d.size.map_or(String::new(), |(w, h)| format!("{w} × {h}")), bytes].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("  ")),
-            ("Status", match mm { Some(m) if m.neg => "Film scan".into(), Some(m) if m.edited => "Edited".into(), _ => if real != f { "Virtual copy".into() } else { "Unedited".into() } }),
+            ("Status", match mm { _ if self.lib.damaged.contains(f) || self.cull.failed.contains(f) => "Damaged: its picture can't be read".into(), Some(m) if m.neg => "Film scan".into(), Some(m) if m.edited => "Edited".into(), _ => if real != f { "Virtual copy".into() } else { "Unedited".into() } }),
             ("Camera", camera),
             ("Lens", shot.lens.trim().to_string()),
             ("Exposure", exposure),

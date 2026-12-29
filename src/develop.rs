@@ -1110,6 +1110,84 @@ pub fn wb_gains(temp: f32, tint: f32) -> [f32; 3] {
     g.map(|v| v / l)
 }
 
+/// Ferrotype tint units for one unit of Adobe's (Lightroom's `crs:Tint`): Adobe's tint is 3000 × the distance from
+/// the daylight curve in CIE 1960 uv, and a shift of 0.01 there moves green against red and blue in linear sRGB as
+/// much as about 69 of Ferrotype's (see `adobe_tint_scale`).
+pub const ADOBE_TINT: f32 = 2.3;
+
+/// The Ferrotype Temp that warms or cools the picture as much as Lightroom moving from the camera's as-shot `shot`
+/// kelvin to `to` kelvin: the gains `wb_gains` gives match those between the two colours of light.
+pub fn temp_from_shot(shot: f32, to: f32) -> f32 {
+    let (a, b) = (kelvin_rgb(shot), kelvin_rgb(to));
+    let want = [0, 1, 2].map(|i| (a[i] / b[i]).ln());
+    let err = |t: f32| {
+        let g = wb_gains(t, 0.0).map(f32::ln);
+        // Only the colour counts: brightness is put back by `wb_gains` anyway.
+        let d = [0, 1, 2].map(|i| (g[i] - g[1]) - (want[i] - want[1]));
+        d[0] * d[0] + d[2] * d[2]
+    };
+    // In mireds, where equal steps look alike, from 1000 K to 50,000 K, then finer around the best.
+    let (mut best, mut at) = (f32::MAX, 5500.0);
+    for i in 0..=980 {
+        let t = 1e6 / (20.0 + i as f32);
+        let e = err(t);
+        if e < best {
+            (best, at) = (e, t);
+        }
+    }
+    let m = 1e6 / at;
+    for i in -100..=100 {
+        let t = 1e6 / (m + i as f32 * 0.01);
+        let e = err(t);
+        if e < best {
+            (best, at) = (e, t);
+        }
+    }
+    at.clamp(1000.0, 50000.0)
+}
+
+/// The colour temperature (kelvin) and Adobe-style tint of light with this CIE XYZ colour: the nearest point on
+/// the Planckian locus (Krystek's fit) and how far off it, in CIE 1960 uv. None outside 1000 to 25,000 K.
+pub fn temp_tint_of_xyz(xyz: [f32; 3]) -> Option<(f32, f32)> {
+    let [x, y, z] = xyz.map(|v| v as f64);
+    let d = x + 15.0 * y + 3.0 * z;
+    if !(d.is_finite() && d > 0.0 && y > 0.0) {
+        return None;
+    }
+    let (u, v) = (4.0 * x / d, 6.0 * y / d);
+    let locus = |t: f64| {
+        let u = (0.860117757 + 1.54118254e-4 * t + 1.28641212e-7 * t * t) / (1.0 + 8.42420235e-4 * t + 7.08145163e-7 * t * t);
+        let v = (0.317398726 + 4.22806245e-5 * t + 4.20481691e-8 * t * t) / (1.0 - 2.89741816e-5 * t + 1.61456053e-7 * t * t);
+        (u, v)
+    };
+    let dist = |t: f64| {
+        let (lu, lv) = locus(t);
+        (u - lu).powi(2) + (v - lv).powi(2)
+    };
+    let (mut best, mut at) = (f64::MAX, 5500.0);
+    for i in 0..=960 {
+        let t = 1e6 / (40.0 + i as f64);
+        if dist(t) < best {
+            (best, at) = (dist(t), t);
+        }
+    }
+    let m = 1e6 / at;
+    for i in -100..=100 {
+        let t = 1e6 / (m + i as f64 * 0.01);
+        if dist(t) < best {
+            (best, at) = (dist(t), t);
+        }
+    }
+    if !(1000.0..=25000.0).contains(&at) {
+        return None;
+    }
+    // Which side of the curve: above it (greener light) is a positive tint, which Lightroom corrects towards magenta.
+    let ((u0, v0), (u1, v1)) = (locus(at), locus(at + 1.0));
+    let (tu, tv) = (u1 - u0, v1 - v0);
+    let side = -(tu * (v - v0) - tv * (u - u0)).signum();
+    Some((at as f32, (side * best.sqrt() * 3000.0) as f32))
+}
+
 /// White balance (temp, tint) that makes this linear colour neutral grey: the eyedropper.
 pub fn solve_wb(c: [f32; 3]) -> (f32, f32) {
     let err = |t: f32, ti: f32| {

@@ -768,7 +768,8 @@ impl App {
                 }
             }
             if crops.len() < 2 {
-                crops = vec![scan::auto_crop(&g, self.params.neg.enabled || orange).unwrap_or([0.0; 4])];
+                let neg = self.params.neg.enabled || orange;
+                crops = vec![scan::auto_crop(&g, neg).filter(|c| holder_crop(c, neg)).unwrap_or([0.0; 4])];
             }
             let old: Vec<[f32; 4]> = made.iter().map(|m| m.crop).collect();
             let is = strip_boxes::same_boxes(&crops, &old);
@@ -2220,5 +2221,23 @@ mod tests {
         assert!(!c.exposure.0, "{}", c.exposure.1);
         let fine = Rgb32FImage::from_fn(200, 140, |x, y| { let v = 0.2 + 0.1 * ((x / 7 + y / 5) % 3) as f32; image::Rgb([v, v * 0.9, v * 0.8]) });
         assert!(check_frame(&fine, &fine, &Params::default()).exposure.0);
+    }
+}
+
+/// Whether a crop found on one picture is a holder or slide mount around it, worth offering. On a positive that has
+/// none (a camera photo with a dark sky or foreground) the dark part was taken for holder and cut off: a mount or a
+/// holder frames the picture on three sides at least.
+fn holder_crop(c: &[f32; 4], neg: bool) -> bool {
+    neg || c.iter().filter(|v| **v > 0.0).count() >= 3
+}
+
+#[cfg(test)]
+mod holder_tests {
+    #[test]
+    fn a_positive_cut_on_one_side_is_no_holder() {
+        assert!(!super::holder_crop(&[0.0, 0.0, 0.0, 0.31], false));
+        assert!(!super::holder_crop(&[0.0, 0.1, 0.0, 0.2], false));
+        assert!(super::holder_crop(&[0.05, 0.06, 0.05, 0.07], false));
+        assert!(super::holder_crop(&[0.0, 0.0, 0.0, 0.31], true));
     }
 }

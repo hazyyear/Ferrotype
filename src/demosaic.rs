@@ -151,6 +151,43 @@ fn srgb_matrix(raw: &RawImage) -> Option<([[f32; 3]; 3], [f32; 4])> {
     Some((cam2rgb, wb))
 }
 
+/// The CIE XYZ colour of the light the camera's as-shot white balance makes neutral, through its colour matrix.
+/// With matrices for both daylight (D65) and tungsten (A), as most cameras have, they are blended by the light's
+/// own temperature, found again until it settles, as the DNG specification does.
+pub fn shot_xyz(raw: &RawImage) -> Option<[f32; 3]> {
+    use rawler::imgop::matrix::{pseudo_inverse, transform_1d};
+    use rawler::imgop::xyz::Illuminant;
+    let w = raw.wb_coeffs;
+    if !w[..3].iter().all(|v| v.is_finite() && *v > 0.0) {
+        return None;
+    }
+    let matrix = |i: Illuminant| raw.color_matrix.get(&i).filter(|m| m.len() == 9).and_then(|m| transform_1d::<3, 3>(m));
+    let (day, warm) = (matrix(Illuminant::D65), matrix(Illuminant::A));
+    let first = match day {
+        Some(m) => m,
+        None => {
+            let (_, m) = raw.color_matrix_find_first([Illuminant::D55, Illuminant::D50, Illuminant::Daylight, Illuminant::D75, Illuminant::Flash, Illuminant::C, Illuminant::B, Illuminant::A])?;
+            transform_1d::<3, 3>(m.get(..9)?)?
+        }
+    };
+    let n = [1.0 / w[0], 1.0 / w[1], 1.0 / w[2]];
+    let through = |xyz2cam: [[f32; 3]; 3]| {
+        let c = pseudo_inverse(xyz2cam);
+        [0, 1, 2].map(|i| c[i][0] * n[0] + c[i][1] * n[1] + c[i][2] * n[2])
+    };
+    let mut xyz = through(first);
+    if let (Some(d), Some(a)) = (day, warm) {
+        for _ in 0..4 {
+            let Some((k, _)) = crate::develop::temp_tint_of_xyz(xyz) else { break };
+            // By inverse temperature, from A (2856 K) to D65 (6504 K).
+            let t = ((1.0 / k - 1.0 / 2856.0) / (1.0 / 6504.0 - 1.0 / 2856.0)).clamp(0.0, 1.0);
+            let m = std::array::from_fn(|r| std::array::from_fn(|c| a[r][c] + (d[r][c] - a[r][c]) * t));
+            xyz = through(m);
+        }
+    }
+    xyz.iter().all(|v| v.is_finite() && *v > 0.0).then_some(xyz)
+}
+
 /// White balance (the camera's as-shot), then camera RGB → linear sRGB, as rawler does, but keeping negative
 /// channels (colours sRGB can't show).
 fn to_srgb(planes: &[Vec<f32>; 3], w: usize, (cx, cy, cw, ch): (usize, usize, usize, usize), m: [[f32; 3]; 3], wb: [f32; 4]) -> Vec<f32> {

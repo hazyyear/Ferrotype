@@ -187,7 +187,11 @@ fn whole_raw(path: &Path) -> Result<RawSource, String> {
 fn load_raw(path: &Path) -> Result<Rgb32FImage, String> {
     let src = whole_raw(path)?;
     let dec = rawler::get_decoder(&src).map_err(raw_error)?;
-    let raw = dec.raw_image(&src, &RawDecodeParams::default(), false).map_err(raw_error)?;
+    // rawler stops with a panic when the data runs out or makes no sense (a file cut short by a pulled card, a bad
+    // copy): that is a damaged file, not a fault in the app, and is said so in words.
+    let raw = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dec.raw_image(&src, &RawDecodeParams::default(), false)))
+        .map_err(|_| "the RAW data is damaged or cut short".to_string())?
+        .map_err(raw_error)?;
     let orient = upright(orientation(path));
     // Our own demosaicing (RCD, X-Trans) and colour where we handle the sensor; rawler's develop otherwise.
     if let Some(img) = crate::demosaic::develop(&raw) {
@@ -432,6 +436,30 @@ pub fn load_quick_toned(path: &Path, size: u32) -> Result<(Rgb32FImage, bool), S
         return Ok((linear_small(&img), true));
     }
     Ok((quick_full(path, size)?, false))
+}
+
+/// The camera's as-shot white balance of a RAW, as kelvin and Adobe-style tint: the colour its white balance makes
+/// neutral, through the camera's colour matrix. Read from the header (nothing is decoded) and kept, as it never
+/// changes. None for other files and cameras without the numbers.
+pub fn shot_wb(path: &Path) -> Option<(f32, f32)> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static KEPT: Mutex<Option<HashMap<std::path::PathBuf, Option<(f32, f32)>>>> = Mutex::new(None);
+    if let Some(v) = KEPT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().get(path) {
+        return *v;
+    }
+    let v = (|| {
+        let real = copy_of(path);
+        let file = real.as_deref().unwrap_or(path);
+        if !is_raw(file) {
+            return None;
+        }
+        let src = raw_source(file).ok()?;
+        let raw = rawler::get_decoder(&src).ok()?.raw_image(&src, &RawDecodeParams::default(), true).ok()?;
+        crate::demosaic::shot_xyz(&raw).and_then(crate::develop::temp_tint_of_xyz)
+    })();
+    KEPT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(path.to_path_buf(), v);
+    v
 }
 
 /// The size of the whole photo, from the file's header: nothing is decoded. An upright photo may come out lying down.

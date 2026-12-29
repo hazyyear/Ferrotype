@@ -56,7 +56,7 @@ impl<'a> Cam<'a> {
     fn gains(&self, y: &Lanes, n: usize, k: &mut Lanes) {
         let cc = self.cc;
         // A curve that doesn't rise, or a brightness that isn't a number: one by one, as the plain code.
-        let numbers = y.iter().fold(true, |ok, v| ok & (*v == *v));
+        let numbers = y.iter().fold(true, |ok, v| ok & !v.is_nan());
         if !self.rising || !numbers {
             for l in 0..n {
                 k[l] = cam_gain(cc, y[l]);
